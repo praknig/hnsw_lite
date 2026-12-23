@@ -237,6 +237,11 @@ public:
     /// matches() (and liveness): an `and` with unindexed parts returns a superset.
     std::optional<std::vector<NodeId>> candidates() const { return candidates_of(root_); }
 
+    /// Packs live matching slots in [0, rows) into a 1-bit-per-slot bitset (1 = eligible).
+    /// Uses posting lists when available, otherwise vectorized matches_all().
+    void fill_bitset(NodeId rows, const IdMap& ids, NodeId exclude,
+                     std::vector<std::uint64_t>& bits) const;
+
 
 private:
     enum class K { True, False, Num, NumBetween, NumIn, Key, KeyIn, Bool, Tag, AnyTag, AllTags, Exists, And, Or, Not, GeoRadius, GeoBox, IntCmp, FloatCmp };
@@ -584,9 +589,12 @@ struct Eligibility {
     NodeId exclude = kEmpty;  // a node to leave out (the old version during an update)
 
     const std::vector<NodeId>* rows = nullptr;  ///< SearchOptions::among, as rows: an exact search of these only
+    /// Optional 1-bit/slot pre-evaluated filter bitset (already incorporates liveness and exclude).
+    const std::uint64_t* filter_bits = nullptr;
     /// Linking only: a batch's pending nodes are candidates (for readers they do not exist).
     bool include_pending = false;
     bool operator()(NodeId n) const {
+        if (filter_bits) return (filter_bits[n >> 6] >> (n & 63)) & 1u;
         if (n == exclude || (include_pending ? ids->is_retired_unchecked(n) : ids->is_deleted_unchecked(n))) return false;
         if (filter && !filter->matches(n)) return false;
         if (predicate && !(*predicate)(ids->external_unchecked(n))) return false;

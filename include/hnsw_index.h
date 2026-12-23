@@ -625,7 +625,7 @@ private:
     /// Level 0 the ACORN way (filtered searches): only eligible nodes are scored
     /// and kept; an ineligible neighbor is looked through to its own neighbors.
     std::vector<Candidate> acorn_level0(const float* query, const Candidate& entry, std::size_t ef,
-                                        const Eligibility& eligible, SearchStats* stats,
+                                        VisitedList& visited, const Eligibility& eligible, SearchStats* stats,
                                         std::size_t budget = 0, bool* over_budget = nullptr) const;
     /// The distance from one query to stored nodes, its path decided once when it is
     /// made: full vectors, the code table of the search running on this thread, or

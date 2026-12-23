@@ -440,25 +440,28 @@ void RaBitQCodec::encode(std::span<const float> v, std::uint8_t* code) const {
     // The residual in double: in float, values near float's limit overflow (3e38 - -3e38),
     // and infinity / infinity would make the code NaN. The unit residual (every value in
     // [-1, 1]) is rotated; the length is stored capped at float's maximum.
-    std::vector<double> r(dim());
+    thread_local std::vector<double> r;
+    thread_local std::vector<float> u;
+    const std::size_t d = dim();
+    r.resize(d);
     double norm2 = 0;
-    for (std::size_t j = 0; j < dim(); ++j) {
+    for (std::size_t j = 0; j < d; ++j) {
         r[j] = double(v[j]) - double(centroid_[j]);
         norm2 += r[j] * r[j];
     }
     const double norm = std::sqrt(norm2);
-    std::vector<float> u(dim(), 0.0f);
+    u.assign(d, 0.0f);
     if (norm > 0)
-        for (std::size_t j = 0; j < dim(); ++j) u[j] = static_cast<float>(r[j] / norm);
+        for (std::size_t j = 0; j < d; ++j) u[j] = static_cast<float>(r[j] / norm);
     rotate(u);
     std::fill(code, code + bit_bytes(), std::uint8_t(0));
     double ip = 0;  // <x, u>: the bits as a unit vector against the unit residual
     if (norm > 0) {
-        for (std::size_t j = 0; j < dim(); ++j) {
+        for (std::size_t j = 0; j < d; ++j) {
             if (u[j] > 0) code[j / 8] = static_cast<std::uint8_t>(code[j / 8] | (1u << (j % 8)));
             ip += std::abs(double(u[j]));
         }
-        ip /= std::sqrt(double(dim()));
+        ip /= std::sqrt(double(d));
     }
     const float length = static_cast<float>(std::min(norm, double(std::numeric_limits<float>::max())));
     const float factors[2] = {length, norm > 0 ? static_cast<float>(std::min(ip, 1.0)) : 1.0f};
@@ -471,11 +474,13 @@ void RaBitQCodec::decode(const std::uint8_t* code, std::span<float> out) const {
     float factors[2];
     std::memcpy(factors, code + bit_bytes(), sizeof factors);
     // The least-squares reconstruction along the bits' direction: c + |r| <x, u> P^-1 x.
-    std::vector<float> x(dim());
-    const float unit = 1.0f / std::sqrt(static_cast<float>(dim()));
-    for (std::size_t j = 0; j < dim(); ++j) x[j] = ((code[j / 8] >> (j % 8)) & 1u) ? unit : -unit;
+    thread_local std::vector<float> x;
+    const std::size_t d = dim();
+    x.resize(d);
+    const float unit = 1.0f / std::sqrt(static_cast<float>(d));
+    for (std::size_t j = 0; j < d; ++j) x[j] = ((code[j / 8] >> (j % 8)) & 1u) ? unit : -unit;
     unrotate(x);
-    for (std::size_t j = 0; j < dim(); ++j) out[j] = centroid_[j] + factors[0] * factors[1] * x[j];
+    for (std::size_t j = 0; j < d; ++j) out[j] = centroid_[j] + factors[0] * factors[1] * x[j];
 }
 
 void RaBitQCodec::prepare(std::span<const float> query, std::vector<float>& table) const {
@@ -485,17 +490,19 @@ void RaBitQCodec::prepare(std::span<const float> query, std::vector<float>& tabl
     // plus <c, q> for the centroid's part. Table: the rotated unit query (D values), then
     // its sum, the query's length, and <c, q>.
     // In double, then the unit vector rotated (as in encode): no overflow to NaN.
-    std::vector<double> base(dim());
+    thread_local std::vector<double> base;
+    const std::size_t d = dim();
+    base.resize(d);
     double norm2 = 0, cq = 0;
-    for (std::size_t j = 0; j < dim(); ++j) {
+    for (std::size_t j = 0; j < d; ++j) {
         base[j] = metric() == Metric::L2 ? double(query[j]) - double(centroid_[j]) : double(query[j]);
         norm2 += base[j] * base[j];
         cq += double(centroid_[j]) * double(query[j]);
     }
     const double norm = std::sqrt(norm2);
-    table.assign(dim(), 0.0f);
+    table.assign(d, 0.0f);
     if (norm > 0)
-        for (std::size_t j = 0; j < dim(); ++j) table[j] = static_cast<float>(base[j] / norm);
+        for (std::size_t j = 0; j < d; ++j) table[j] = static_cast<float>(base[j] / norm);
     rotate(table);
     double sum = 0;
     for (const float t : table) sum += t;

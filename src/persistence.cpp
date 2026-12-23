@@ -553,7 +553,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
                 const auto links = graph.links(n, l);
                 const std::size_t count = GraphStorage::count(links);
                 w.put<std::uint32_t>(static_cast<std::uint32_t>(count));
-                for (std::size_t i = 0; i < count; ++i) w.put<std::uint32_t>(links[i]);
+                w.put_u32s(links.data(), count);
             }
         }
     });
@@ -564,7 +564,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
         w.put<std::uint32_t>(entry_);
         w.put<std::int32_t>(max_level_);
         w.put<std::uint64_t>(free_slots_.size());
-        for (NodeId s : free_slots_) w.put<std::uint32_t>(s);
+        w.put_u32s(free_slots_.data(), free_slots_.size());
         w.put<std::uint64_t>(rng_.state);  // the whole generator state: portable by construction
     });
     persist::write_section(out, kMeta, [&](Writer& w) { metadata_.save(w); });
@@ -621,6 +621,9 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
         std::vector<std::uint8_t> removed(static_cast<std::size_t>(n));
         std::vector<int> levels(static_cast<std::size_t>(n));
         Storage& st = index->storage_;
+        st.ids().reserve_slots(static_cast<std::size_t>(n));
+        st.ids().reserve_entries(static_cast<std::size_t>(n));
+        st.graph().reserve(static_cast<std::size_t>(n));
         for (NodeId slot = 0; slot < n; ++slot) {
             const auto id = r.get<std::uint64_t>();
             const auto is_removed = r.get<std::uint8_t>();
@@ -641,12 +644,12 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
                 const auto count = r.get<std::uint32_t>();
                 if (count > (l == 0 ? M0 : params.M)) throw FormatError("a link list is longer than its capacity");
                 links.resize(count);
+                r.get_u32s(links.data(), count);
                 for (std::uint32_t i = 0; i < count; ++i) {
-                    const auto nb = r.get<std::uint32_t>();
+                    const NodeId nb = links[i];
                     if (nb >= n || nb == slot) throw FormatError("a link points outside the index or to itself");
-                    if (std::find(links.begin(), links.begin() + i, nb) != links.begin() + i)
-                        throw FormatError("a repeated link");
-                    links[i] = nb;
+                    for (std::uint32_t j = 0; j < i; ++j)
+                        if (links[j] == nb) throw FormatError("a repeated link");
                 }
                 st.graph().set_links(slot, l, links);
             }

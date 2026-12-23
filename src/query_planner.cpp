@@ -252,6 +252,45 @@ void CompiledFilter::matches_all(NodeId rows, std::vector<std::uint8_t>& out) co
     if (rows > 0) eval_all(root_, rows, out.data());
 }
 
+void CompiledFilter::fill_bitset(NodeId rows, const IdMap& ids, NodeId exclude,
+                                 std::vector<std::uint64_t>& bits) const {
+    const std::size_t words = (std::size_t(rows) + 63) / 64;
+    bits.assign(words, 0);
+    // Direct posting-list scatter for single indexed equality/tag filters (no temp vector allocation).
+    const CNode& root = nodes_[static_cast<std::size_t>(root_)];
+    const MetadataStore& s = *store_;
+    std::span<const NodeId> posting;
+    bool direct = false;
+    if (root.kind == K::Bool && root.op == CompareOp::Eq && s.is_indexed(root.field)) {
+        posting = s.posting(root.field, root.b ? 1u : 0u);
+        direct = true;
+    } else if (root.kind == K::Key && root.op == CompareOp::Eq && s.is_indexed(root.field)) {
+        posting = s.posting(root.field, root.id);
+        direct = true;
+    } else if (root.kind == K::Tag && s.is_indexed(root.field)) {
+        posting = s.posting(root.field, root.ids[0]);
+        direct = true;
+    }
+    if (direct) {
+        for (NodeId slot : posting)
+            if (slot < rows && slot != exclude && !ids.is_deleted_unchecked(slot))  // GCOVR_EXCL_BR_LINE: posting slots are always < rows
+                bits[slot >> 6] |= std::uint64_t{1} << (slot & 63);
+        return;
+    }
+    // General path: vectorized column evaluation packed into 1 bit per slot.
+    thread_local std::vector<std::uint8_t> tl_bytes;
+    matches_all(rows, tl_bytes);
+    const std::uint8_t* m = tl_bytes.data();
+    for (std::size_t w = 0; w < words; ++w) {
+        const NodeId base = static_cast<NodeId>(w << 6);
+        const NodeId end = static_cast<NodeId>(std::min<std::size_t>(std::size_t(base) + 64, rows));
+        std::uint64_t word = 0;
+        for (NodeId r = base; r < end; ++r)
+            if (m[r] && r != exclude && !ids.is_deleted_unchecked(r)) word |= std::uint64_t{1} << (r - base);
+        bits[w] = word;
+    }
+}
+
 void CompiledFilter::eval_all(int index, NodeId rows, std::uint8_t* out) const {
     const CNode& c = nodes_[static_cast<std::size_t>(index)];
     const MetadataStore& s = *store_;
