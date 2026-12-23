@@ -8205,12 +8205,30 @@ TEST(persistence, p53_save_during_a_search) {
 }
 
 TEST(persistence, p54_unseekable_stream_rejected) {
+    const auto h = tiny_hnsw();
+    const std::string expected = save_bytes(*h);
     struct OneWay : std::streambuf {  // a stream that cannot seek (like a pipe)
         std::string data;
         explicit OneWay(std::string d) : data(std::move(d)) { setg(data.data(), data.data(), data.data() + data.size()); }
-    } buffer(save_bytes(*tiny_hnsw()));
+    } buffer(expected);
     std::istream in(&buffer);
     CHECK_THROWS_AS(FormatError, HnswIndex::load(in));
+
+    // Saving to a non-seekable ostream falls back to two-pass counting and yields identical bytes.
+    struct OneWayOut : std::streambuf {
+        std::string out;
+        int_type overflow(int_type ch) override {
+            if (ch != traits_type::eof()) out.push_back(static_cast<char>(ch));
+            return ch;
+        }
+        std::streamsize xsputn(const char* s, std::streamsize n) override {
+            out.append(s, static_cast<std::size_t>(n));
+            return n;
+        }
+    } out_buf;
+    std::ostream out(&out_buf);
+    h->save(out);
+    CHECK(out_buf.out == expected);
 }
 
 TEST(persistence, p55_other_metadata_damage) {

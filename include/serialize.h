@@ -261,10 +261,34 @@ inline void write_header(std::ostream& out, IndexKind kind) {
     if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
 }
 
-/// Writes a section: `body(writer)` is called twice, first only to count the
-/// payload's bytes, then to write them.
+/// Writes a section: on seekable streams (files and stringstreams), writes the
+/// payload in a single pass and patches the 8-byte length header via seekp();
+/// falls back to a two-pass count-then-write on non-seekable streams.
 template <class Body>
 void write_section(std::ostream& out, std::uint32_t section_tag, Body&& body) {
+    const std::ostream::pos_type start = out.tellp();
+    if (start != std::ostream::pos_type(-1)) {
+        unsigned char head[12];
+        to_little_endian(section_tag, head);
+        to_little_endian(std::uint64_t{0}, head + 4);
+        out.write(reinterpret_cast<const char*>(head), sizeof head);
+        if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+        Writer w(&out);
+        body(w);
+        w.flush();
+        unsigned char crc[4];
+        to_little_endian(w.crc(), crc);
+        out.write(reinterpret_cast<const char*>(crc), sizeof crc);
+        if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+        const std::ostream::pos_type end = out.tellp();
+        unsigned char len[8];
+        to_little_endian(w.count(), len);
+        out.seekp(start + std::ostream::off_type(4));
+        out.write(reinterpret_cast<const char*>(len), sizeof len);
+        out.seekp(end);
+        if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+        return;
+    }
     Writer counter(nullptr);
     body(counter);
     unsigned char head[12];
