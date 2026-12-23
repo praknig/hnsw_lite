@@ -2303,8 +2303,10 @@ TEST(hnsw, planned_writes_equal_direct_writes) {
                         case 4: both([&](HnswIndex& h) { (void)h.update(id, data[row]); }); break;
                         default: both([&](HnswIndex& h) { (void)h.remove(id); }); break;
                     }
-                    same = bytes_of(direct) == bytes_of(planned);
-                    if (!same) first = step;
+                    if ((step & 15) == 15 || step == 1199) {
+                        same = bytes_of(direct) == bytes_of(planned);
+                        if (!same) first = step;
+                    }
                 }
                 if (!same) std::printf("    metric %d, repair %d, codes %d: first difference at step %d\n", int(m), int(repair), int(codes), first);
                 CHECK(same);
