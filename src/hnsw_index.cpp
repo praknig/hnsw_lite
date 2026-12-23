@@ -295,6 +295,12 @@ inline void prefetch_vector(const float* ptr, std::size_t stride) noexcept {
     if (stride > 32) prefetch_read(ptr + 32);
     if (stride > 48) prefetch_read(ptr + 48);
 }
+inline void prefetch_bytes(const std::uint8_t* ptr, std::size_t n) noexcept {
+    prefetch_read(ptr);
+    if (n > 64) prefetch_read(ptr + 64);
+    if (n > 128) prefetch_read(ptr + 128);
+    if (n > 192) prefetch_read(ptr + 192);
+}
 }  // namespace
 
 std::vector<Candidate> HnswIndex::search_level(const float* query,
@@ -382,6 +388,57 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                 if (i + 3 < todo_n) prefetch_vector(vectors->row_unchecked(todo[i + 3]), stride);
                 const NodeId nb = todo[i];
                 const float d = index_distance(fn(query, vectors->row_unchecked(nb), stride), cosine);
+                if (results.full() && d >= results.worst_distance()) continue;
+                candidates.push({d, nb});
+                if (all_eligible || eligible(nb)) results.push({d, nb});
+            }
+            if (budget && computed >= budget) {
+                if (over_budget) *over_budget = true;  // GCOVR_EXCL_BR_LINE
+                break;
+            }
+        }
+    } else if (level == 0 && !locks &&
+               (dist.path == NodeDistance::Path::Direct || dist.path == NodeDistance::Path::Codes) && m0 <= 64) {
+        // Specialized hot path for unlocked quantized level-0 search (F16/BF16 direct
+        // and SQ8/RaBitQ/PQ/Binary coded): two-phase visited + code-row prefetching
+        // hides DRAM latency when codes exceed L3 cache.
+        const VectorCodec* const codec = dist.codec;
+        const std::vector<float>* const table = dist.table;
+        const std::uint8_t* const codes = dist.codes;
+        const std::size_t cs = dist.code_size;
+        const bool is_direct = dist.path == NodeDistance::Path::Direct;
+        NodeId raw[64];
+        NodeId todo[64];
+        while (!candidates.empty()) {
+            if ((++steps & 31) == 0 && detail::search_should_stop()) break;
+            const Candidate current = candidates.top();
+            if (results.full() && current.distance > results.worst_distance()) break;
+            candidates.pop();
+            if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top().id));
+            ++expanded;
+
+            const NodeId* const lp = graph.layer0_unchecked(current.id);
+            std::size_t deg = 0;
+            for (; deg < m0; ++deg) {
+                const NodeId nb = lp[deg];
+                if (nb == kEmpty) break;
+                raw[deg] = nb;
+                prefetch_write(visited.mark_ptr(nb));
+            }
+            std::size_t todo_n = 0;
+            for (std::size_t i = 0; i < deg; ++i) {
+                const NodeId nb = raw[i];
+                if (visited.visit(nb)) {
+                    todo[todo_n++] = nb;
+                    if (todo_n <= 4) prefetch_bytes(codes + std::size_t(nb) * cs, cs);
+                }
+            }
+            computed += todo_n;
+            for (std::size_t i = 0; i < todo_n; ++i) {
+                if (i + 4 < todo_n) prefetch_bytes(codes + std::size_t(todo[i + 4]) * cs, cs);
+                const NodeId nb = todo[i];
+                const std::uint8_t* const code = codes + std::size_t(nb) * cs;
+                const float d = is_direct ? codec->distance_direct(query, code) : codec->distance(*table, code);
                 if (results.full() && d >= results.worst_distance()) continue;
                 candidates.push({d, nb});
                 if (all_eligible || eligible(nb)) results.push({d, nb});
@@ -576,7 +633,8 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
     const bool cosine = metric_ == Metric::Cosine;
     const std::size_t cs = (fast_code_build || fast_direct_build) ? codec_->code_size() : 0;
     const std::uint8_t* const code_base = (fast_code_build || fast_direct_build) ? codes_.data() : nullptr;
-    thread_local std::vector<float> tl_code_buf, tl_code_table;
+    thread_local std::vector<float> tl_code_buf, tl_kept_dec, tl_kept_self;
+    thread_local std::vector<std::vector<float>> tl_kept_tables;
     auto dist_pair = [&](NodeId a, NodeId b) -> float {
         if (fast_dist) return index_distance(fn(vs.row_unchecked(a), vs.row_unchecked(b), stride), cosine);
         return distance_between(a, b);
@@ -630,38 +688,54 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
         bool diverse = true;
         std::optional<float> self;  // c's distance to itself: exactly what a copy of c is at
         const float* const c_row = fast_dist ? vs.row_unchecked(c.id) : nullptr;
-        const float* c_dec = nullptr;
-        if (fast_code_build && !distinct.empty()) {
-            const auto decoded = stored_padded(c.id, tl_code_buf);
-            codec_->prepare(decoded.first(indexed_dim()), tl_code_table);
-        } else if (fast_direct_build && !distinct.empty()) {
-            c_dec = stored_padded(c.id, tl_code_buf).data();
-        }
+        const std::uint8_t* const c_code = code_base ? code_base + std::size_t(c.id) * cs : nullptr;
         for (std::size_t i = 0; i < distinct.size(); ++i) {
             const NodeId k = distinct[i];
             const float between = fast_dist
                 ? index_distance(fn(c_row, vs.row_unchecked(k), stride), cosine)
                 : fast_code_build
-                    ? codec_->distance(tl_code_table, code_base + std::size_t(k) * cs)
+                    ? codec_->distance(tl_kept_tables[i], c_code)
                     : fast_direct_build
-                        ? codec_->distance_direct(c_dec, code_base + std::size_t(k) * cs)
+                        ? codec_->distance_direct(tl_kept_dec.data() + i * stride, c_code)
                         : distance_between(c.id, k);
             const bool closer = angular ? -between * base_norm > -c.distance * kept_norms[i] : between < c.distance;
             // An exact copy of k gives the kernel the very inputs of c with itself, so the
             // same float: only then can the vectors be the same, and only then are they
             // compared (comparing every pair was 18% of an update's work). The same decision.
-            if (!closer && !self)
-                self = metric_ == Metric::L2 ? 0.0f
-                     : fast_code_build ? codec_->distance(tl_code_table, code_base + std::size_t(c.id) * cs)
-                     : fast_direct_build ? codec_->distance_direct(c_dec, code_base + std::size_t(c.id) * cs)
-                                         : dist_pair(c.id, c.id);
-            if (closer || (between == *self && same_vector(c.id, k))) {
+            float self_d = 0.0f;
+            if (!closer) {
+                if (fast_code_build || fast_direct_build) {
+                    self_d = tl_kept_self[i];
+                } else {
+                    if (!self) self = metric_ == Metric::L2 ? 0.0f : dist_pair(c.id, c.id);
+                    self_d = *self;
+                }
+            }
+            if (closer || (between == self_d && same_vector(c.id, k))) {
                 diverse = false;
                 break;
             }
         }
         if (diverse) {
+            const std::size_t slot_i = distinct.size();
             distinct.push_back(c.id);
+            if (distinct.size() + copy_room < max) {
+                if (fast_code_build) {
+                    if (tl_kept_tables.size() <= slot_i) tl_kept_tables.resize(slot_i + 1);
+                    if (tl_kept_self.size() <= slot_i) tl_kept_self.resize(slot_i + 1);
+                    const auto decoded = stored_padded(c.id, tl_code_buf);
+                    codec_->prepare(decoded.first(indexed_dim()), tl_kept_tables[slot_i]);
+                    tl_kept_self[slot_i] = metric_ == Metric::L2 ? 0.0f
+                        : codec_->distance(tl_kept_tables[slot_i], c_code);
+                } else if (fast_direct_build) {
+                    if (tl_kept_dec.size() < (slot_i + 1) * stride) tl_kept_dec.resize((slot_i + 1) * stride);
+                    if (tl_kept_self.size() <= slot_i) tl_kept_self.resize(slot_i + 1);
+                    const auto decoded = stored_padded(c.id, tl_code_buf);
+                    std::copy_n(decoded.data(), stride, tl_kept_dec.data() + slot_i * stride);
+                    tl_kept_self[slot_i] = metric_ == Metric::L2 ? 0.0f
+                        : codec_->distance_direct(tl_kept_dec.data() + slot_i * stride, c_code);
+                }
+            }
             if (angular) kept_norms.push_back(std::sqrt(std::max(0.0, -double(dist_pair(c.id, c.id)))));
         }
     }
