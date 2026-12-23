@@ -362,7 +362,7 @@ The `Wheels` workflow (`.github/workflows/wheels.yml`) builds and tests every wh
 
 **Each release.**
 
-1. Change `__version__` in `python/hnsw_lite_lib/__init__.py` (the only place the version is written: `pyproject.toml`, `CMakeLists.txt` and `conanfile.py` read it), set the same version in `ports/hnsw-lite/vcpkg.json`, and merge.
+1. Change `__version__` in `python/hnsw_lite_lib/__init__.py` (the only place the version is written: `pyproject.toml`, `CMakeLists.txt` and `conanfile.py` read it), set the same version in `ports/hnsw-lite/vcpkg.json`, describe the release (with its date) in `CHANGELOG.md`, and merge.
 2. Tag the merged commit and push the tag:
 
    ```bash

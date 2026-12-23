@@ -3,7 +3,7 @@
 How hnsw-lite is tested: the test suite and its runner, code coverage, the CI pipeline, and the bugs testing has found.
 
 
-The Python package has its own pytest suite in `python/tests` (51 tests: conversions of every NumPy dtype and layout, ID checks, metadata types, every filter, both indexes against brute force, saving, loading, durability, parallel searches from Python threads, collections, pandas loading and results, scans and facets, group-by, recommendations and reranking, Arrow and Parquet round trips, the importers (with hnswlib files damaged at every byte), and the hnswlib-compatible module, whose differential tests run the same code against hnswlib itself when it is installed). CI's `python` job builds the package and runs it on Linux, macOS and Windows, with Python 3.9 and 3.13: `pip install ".[test]"` and `python -m pytest`. The `Wheels` workflow builds all 25 wheels (Linux x86-64 and ARM64, macOS Intel and Apple Silicon, Windows; CPython 3.9 to 3.13) with cibuildwheel and runs the same suite against each one installed in a clean environment, on pull requests touching the library or the package.
+The Python package has its own pytest suite in `python/tests` (51 tests: conversions of every NumPy dtype and layout, ID checks, metadata types, every filter, both indexes against brute force, saving, loading, durability, parallel searches from Python threads, collections, pandas loading and results, scans and facets, group-by, recommendations and reranking, Arrow and Parquet round trips, the importers (with hnswlib files damaged at every byte), and the hnswlib-compatible module, whose differential tests run the same code against hnswlib itself when it is installed). CI builds the package and runs it on Linux and Windows (the `python` job) and macOS (steps of the macOS build job), with Python 3.9 and 3.13: `pip install ".[test]"` and `python -m pytest`. The `Wheels` workflow builds all 25 wheels (Linux x86-64 and ARM64, macOS Intel and Apple Silicon, Windows; CPython 3.9 to 3.13) with cibuildwheel and runs the same suite against each one installed in a clean environment, on pull requests touching the library or the package.
 
 ## Fuzzing
 
@@ -225,7 +225,7 @@ A Debug build runs the comprehensive suite many times slower than Release, and s
 - **CPUs:** all tests pass on every CPU type below. Each kernel rounds slightly differently, so each CPU builds a slightly different graph; passing on all of them shows the HNSW tests do not depend on one exact graph.
 
   | CPU | Kernel versions tested | Version chosen |
-    |---|---|---|
+  |---|---|---|
   | Modern x86-64 with AVX-512 | scalar, AVX2, AVX-512 | AVX-512 |
   | Emulated Intel Haswell (2013) | scalar, AVX2 | AVX2 |
   | Emulated Intel Nehalem (2008) | scalar | scalar |
@@ -573,7 +573,7 @@ It does not run on pushes to a branch without a pull request; that would run eve
 |---|---|---|
 | Linux / GCC | Release | Full test suite, plus both benchmarks as a smoke test |
 | Linux / Clang | Release | Full test suite with a second compiler |
-| macOS ARM / Apple Clang | Release | Full test suite on **real ARM hardware** (Apple Silicon, the `macos-15` runner: GitHub retired macOS 14 images on 2026-11-02), using the NEON kernels |
+| macOS ARM / Apple Clang | Release | Full test suite on **real ARM hardware** (Apple Silicon, the `macos-15` runner: GitHub retired macOS 14 images on 2026-11-02), using the NEON kernels; then the Python package, as in the Python row, on the same machine. "CI passed" tolerates this job if GitHub had no macOS machine for it (it is then abandoned without running, and a warning says so) |
 | Windows / MSVC | Release | Full test suite with Microsoft's compiler, including the MSVC-specific CPU detection |
 | Windows / MinGW GCC | Release | Full test suite with the MinGW toolchain, including the out-of-memory tests on Windows |
 | Linux / ASan + UBSan | Debug | Memory errors, leaks and undefined behavior (out-of-memory tests report SKIP) |
@@ -583,7 +583,7 @@ It does not run on pushes to a branch without a pull request; that would run eve
 | Linux / emulated Nehalem and Haswell | Release | The plain C++ and AVX2 distance code on emulated CPUs (QEMU), which GitHub's machines (AVX2 or better) never exercise; skips the two exhaustive file-corruption sweeps, the stress group and seven heavy measurement tests, which are slow under emulation |
 | Linux / ThreadSanitizer | RelWithDebInfo | Data races in the concurrency, helpers, deletion, add_batch, codec, sq8, matryoshka, lean, review, codes_only, binary, pq, ivf, disk, health, upkeep, rebuild, wal, durable, sparse, collection, maintenance, presets, features, scoring and reorder groups (26), plus the race tests and the adversarial concurrency tests |
 | Linux / Fuzzing | Clang, libFuzzer | Every file loader fuzzed for 60 seconds ([fuzz.sh](../.github/scripts/fuzz.sh)) |
-| Python (Linux, Windows, macOS; Python 3.9 and 3.13) | Release | The package built from source and its 51 pytest tests |
+| Python (Linux, Windows, macOS; Python 3.9 and 3.13) | Release | The package built from source and its 51 pytest tests; on macOS these are steps of the macOS job, so that one scarce macOS machine is enough |
 | Packaging | Release | `cmake --install` into a prefix, then `test_package` built against it with `find_package` (the build tree deleted first); `conan create` with C++20, which builds and runs `test_package` |
 | Linux / Coverage | Debug | Line and branch coverage; fails if it drops below 99% of lines or 97% of branches, and uploads an HTML report |
 

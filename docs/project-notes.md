@@ -86,7 +86,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Collections: scanning every document, and exporting to a DataFrame (`scan()`, `documents()`, `to_pandas()`)
 - [x] Faceted search: counts by field over the top hits and the whole corpus, filtered counts, numeric ranges
 - [x] A command-line tool: `inspect`, `verify`, `health` and `export` for any file
-- [ ] A first release on PyPI (v0.1.0), with a changelog
+- [x] A first release on PyPI (v0.4.0), with a [changelog](../CHANGELOG.md) (from v0.4.1)
 - [ ] LangChain and LlamaIndex integrations; an ann-benchmarks adapter
 - [x] Integer SIMD kernels for SQ8 distances (inner product and cosine)
 - [x] Half precision for the disk index (float16, bfloat16)
