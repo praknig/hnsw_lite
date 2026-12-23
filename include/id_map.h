@@ -53,18 +53,27 @@ public:
     }
 
     std::uint64_t external(NodeId id) const { return to_external_.at(id); }
+    std::uint64_t external_unchecked(NodeId id) const noexcept { return to_external_[id]; }
 
     // Deleting only sets a flag ("tombstone"); memory is not reclaimed.
     void mark_deleted(NodeId id) { deleted_.at(id) = 1; }
     bool is_deleted(NodeId id) const { return deleted_.at(id) != 0; }  // removed, or pending: not visible
+    bool is_deleted_unchecked(NodeId id) const noexcept { return deleted_[id] != 0; }
 
     /// Removed from the graph (not merely pending): what linking and pruning skip.
     bool is_retired(NodeId id) const { return deleted_.at(id) == 1; }
+    bool is_retired_unchecked(NodeId id) const noexcept { return deleted_[id] == 1; }
     /// A slot of a batch still being linked: live for the batch's own linking, invisible to
     /// readers (is_deleted) until publish(). Its ID stays unmapped meanwhile. Never throws.
     void mark_pending(NodeId slot) noexcept { deleted_[slot] = 2; }
     void publish(NodeId slot) noexcept { deleted_[slot] = 0; }
     bool is_pending(NodeId slot) const { return deleted_.at(slot) == 2; }
+
+    /// Pre-allocates slot arrays for `total_slots` to avoid 2x vector overshoot in bulk loads.
+    void reserve_slots(std::size_t total_slots) {
+        if (total_slots > to_external_.capacity()) to_external_.reserve(total_slots);
+        if (total_slots > deleted_.capacity()) deleted_.reserve(total_slots);
+    }
 
     /// Real deletion: frees the user ID so it can be added again, and marks its
     /// slot as free (deleted) so the slot can be reused. Returns the freed slot,

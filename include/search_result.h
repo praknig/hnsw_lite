@@ -102,6 +102,13 @@ public:
     /// Memory is reserved for at most 1024 up front, so a huge k is safe.
     explicit TopK(std::size_t k) : k_(k) { heap_.reserve(std::min<std::size_t>(k, 1024)); }
 
+    /// Creates an empty heap reusing `backing`'s allocated memory to avoid per-search allocations.
+    TopK(std::size_t k, std::vector<Candidate>&& backing) : k_(k), heap_(std::move(backing)) {
+        heap_.clear();
+        const std::size_t want = std::min<std::size_t>(k, 1024);
+        if (heap_.capacity() < want) heap_.reserve(want);
+    }
+
     /// Offers a candidate. Returns true if it was kept.
     bool push(Candidate c) {
         if (k_ == 0) return false;
@@ -152,6 +159,21 @@ public:
         }
         return out;
     }
+
+    /// Sorts the best `sorted` results in place and copies them into `out`,
+    /// preserving the internal heap buffer for reuse. sorted == 0 copies all elements unsorted.
+    void copy_best_into(std::size_t sorted, std::vector<Candidate>& out) {
+        if (sorted >= heap_.size()) {
+            std::sort_heap(heap_.begin(), heap_.end());
+        } else if (sorted > 0) {
+            std::partial_sort(heap_.begin(), heap_.begin() + static_cast<std::ptrdiff_t>(sorted), heap_.end());
+        }
+        const std::size_t n = (sorted == 0 || sorted >= heap_.size()) ? heap_.size() : sorted;
+        out.assign(heap_.begin(), heap_.begin() + static_cast<std::ptrdiff_t>(n));
+    }
+
+    /// Moves the backing storage out (for returning to a thread-local scratch buffer).
+    std::vector<Candidate> release_storage() noexcept { return std::move(heap_); }
 
     std::vector<Candidate> take_sorted() {
         std::vector<Candidate> out = std::move(heap_);

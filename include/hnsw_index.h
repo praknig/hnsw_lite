@@ -590,7 +590,7 @@ private:
     /// closest first. Ineligible nodes (removed, or failing the filter) are
     /// traversed but never returned. `exclude` (a node being inserted) is never
     /// visited. Counts work in `stats` if given.
-    std::vector<Candidate> search_level(const float* query, const std::vector<Candidate>& entries,
+    std::vector<Candidate> search_level(const float* query, std::span<const Candidate> entries,
                                         std::size_t ef, int level, VisitedList& visited,
                                         NodeId exclude, const Eligibility& eligible,
                                         SearchStats* stats = nullptr, LinkLocks* locks = nullptr,
@@ -612,7 +612,8 @@ private:
     /// The search itself for one prepared query: plans, then runs exact or graph search.
     std::vector<SearchResult> search_impl(const float* query, std::size_t k, std::size_t ef,
                                           const Eligibility& eligible, Strategy strategy,
-                                          const PlannerParams& params, SearchStats& stats) const;
+                                          const PlannerParams& params, SearchStats& stats,
+                                          VisitedList* reused_visited = nullptr) const;
 
     /// Exact top-k over every eligible node.
     std::vector<Candidate> exact_scan(const float* query, std::size_t k, const Eligibility& eligible,
@@ -771,7 +772,7 @@ private:
     /// links (shrinking full lists). Parallel linking does all of the first before
     /// any of the second.
     void set_own_links(NodeId node, const std::vector<NodeId>& neighbors, int level, LinkLocks* locks);
-    void link_back(NodeId node, const std::vector<NodeId>& neighbors, int level, LinkLocks* locks);
+    void link_back(NodeId node, std::span<const NodeId> neighbors, int level, LinkLocks* locks);
 
     /// Before `node` is removed: each live neighbor re-chooses its links from
     /// its own links plus `node`'s links, minus `node`, on every level.
