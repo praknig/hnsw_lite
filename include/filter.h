@@ -587,9 +587,9 @@ struct Eligibility {
     /// Linking only: a batch's pending nodes are candidates (for readers they do not exist).
     bool include_pending = false;
     bool operator()(NodeId n) const {
-        if (n == exclude || (include_pending ? ids->is_retired(n) : ids->is_deleted(n))) return false;
+        if (n == exclude || (include_pending ? ids->is_retired_unchecked(n) : ids->is_deleted_unchecked(n))) return false;
         if (filter && !filter->matches(n)) return false;
-        if (predicate && !(*predicate)(ids->external(n))) return false;
+        if (predicate && !(*predicate)(ids->external_unchecked(n))) return false;
         return true;
     }
     bool filtered() const { return filter != nullptr || predicate != nullptr; }

@@ -185,37 +185,41 @@ jobs:
   emulated-cpus:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Linux / emulated ${{ matrix.cpu }} (${{ matrix.kernel }})
+    name: Linux / emulated ${{ matrix.cpu }} (${{ matrix.kernel }}, ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - cpu: Nehalem  # no AVX at all
-            qemu_cpu: Nehalem
-            kernel: plain C++ kernels
+          - {cpu: Nehalem, qemu_cpu: Nehalem, kernel: plain C++ kernels, shard: 1, shards: 2}
+          - {cpu: Nehalem, qemu_cpu: Nehalem, kernel: plain C++ kernels, shard: 2, shards: 2}
           # AVX2 without AVX-512. Haswell's TSX (hle, rtm) is switched off: QEMU
           # cannot emulate it and warns at every thread start, burying the output;
-          # hnsw-lite does not use it.
-          - cpu: Haswell
-            qemu_cpu: Haswell,-hle,-rtm
-            kernel: AVX2 kernels
+          # hnsw-lite does not use it. Emulating AVX2 is up to ~8x slower on some
+          # runner hosts (matching nightly.yml), so Haswell runs across 4 shards.
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 1, shards: 4}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 2, shards: 4}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 3, shards: 4}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 4, shards: 4}
     steps:
       - uses: actions/checkout@v5
 
       - name: Install QEMU
         run: sudo apt-get update && sudo apt-get install -y qemu-user
 
+      - name: Host CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
+
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel --target test_comprehensive
 
       # Emulation is slow, so the two exhaustive file-corruption sweeps and the
       # long-running stress group are left to the native jobs.
-      - name: Test on the emulated CPU
+      - name: Test on the emulated CPU (${{ matrix.shard }}/${{ matrix.shards }})
         # Measurements of algorithms (recall, churn, partitioning), not of
         # instruction sets: they run natively on every other platform, and under
         # emulation took 300 to 1,700 s each (pq06 alone 28 minutes), pushing the
@@ -223,12 +227,14 @@ jobs:
         env:
           HEAVY: --exclude pq06_ --exclude pq12_ --exclude uk01_ --exclude uk06_ --exclude dk15_ --exclude dk30_ --exclude dk34_
         # CTest's own entries (shards included, read from `ctest -N -V`, so they
-        # follow CMakeLists.txt), each under QEMU, four at a time, sharded entries
-        # first; stress is left out. Any failure fails the step.
+        # follow CMakeLists.txt), sharded entries first and strided across runners
+        # so heavy groups spread evenly; stress is left out. Any failure fails the step.
         run: |
+          set -o pipefail
           ctest --test-dir build -N -V | sed -n 's/^[0-9]*: Test command: [^ ]*test_comprehensive //p' | tr -d '"' |
             grep -vx -- '--group stress' |
             awk '/--shard/ {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}' |
+            awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR - 1) % n == (s - 1)' |
             xargs -P 4 -L 1 qemu-x86_64 -cpu ${{ matrix.qemu_cpu }} ./build/test_comprehensive --exclude p20_ --exclude p21_ $HEAVY
 
   # The toolchain used for local development on Windows (MinGW-w64 GCC).
@@ -263,13 +269,18 @@ jobs:
         run: ctest --test-dir build --output-on-failure
 
   # Memory errors and undefined behavior. The out-of-memory tests report SKIP
-  # here, because AddressSanitizer installs its own allocator.
+  # here, because AddressSanitizer installs its own allocator. Sharded across
+  # two runners so ASan finishes alongside TSan and QEMU (~10 min instead of ~19).
   address-sanitizer:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Linux / ASan + UBSan
+    name: Linux / ASan + UBSan (${{ matrix.shard }}/2)
     runs-on: ubuntu-24.04
     timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2]
     env:
       # Five frames per allocation (not 30) are enough to place a leak or a bad free.
       ASAN_OPTIONS: detect_leaks=1:halt_on_error=1:malloc_context_size=5
@@ -282,29 +293,29 @@ jobs:
       - uses: actions/checkout@v5
 
       - name: Configure
-        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DHNSW_LITE_SANITIZE=ON
+        run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DHNSW_LITE_SANITIZE=ON -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli
 
-      - name: Test
-        # Every CTest entry (groups, the heaviest split into shards), four at a
-        # time on the runner's 4 cores.
-        run: ctest --test-dir build --output-on-failure -j 4
+      - name: Test (shard ${{ matrix.shard }}/2)
+        # Half of CTest's entries (strided, so heavy shards spread evenly), four at a time.
+        run: ctest --test-dir build --output-on-failure -j 4 -I ${{ matrix.shard }},,2
 
-  # Line and branch coverage of the library: fails below 99% of lines or 97% of
-  # branches, and uploads a browsable HTML report. --merge-lines combines
-  # template instantiations; atomic counters keep the counts exact while the
-  # concurrency tests run several threads.
-  coverage:
+  # Line and branch coverage of the library: runs all 971+ tests across 6 parallel
+  # shards (preserving exact -O0 -fno-inline -fprofile-update=atomic instrumentation),
+  # then merges their gcovr JSON tracefiles in the `coverage` job below and enforces
+  # >= 99% line and >= 97% branch coverage. Cuts wall-clock time from ~70 min to ~13 min.
+  coverage-shard:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Linux / Coverage
+    name: Linux / Coverage (shard ${{ matrix.shard }}/6)
     runs-on: ubuntu-24.04
-    # Unoptimized and instrumented, with atomic counters (-fprofile-update=atomic, for the
-    # threaded tests): the suite runs about 50 times slower than in Release, about 85 minutes
-    # on four cores. CTest sets no per-test limit (enable_testing() without include(CTest)).
-    timeout-minutes: 120
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4, 5, 6]
     steps:
       - uses: actions/checkout@v5
 
@@ -314,40 +325,75 @@ jobs:
       - name: Configure
         run: >
           cmake -B build -DCMAKE_BUILD_TYPE=Debug
+          -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
           "-DCMAKE_CXX_FLAGS=--coverage -O0 -fno-inline -fprofile-update=atomic"
           -DCMAKE_EXE_LINKER_FLAGS=--coverage
 
       - name: Build
         run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli
 
-      - name: Test
-        # Four groups at a time; GCC locks .gcda files while merging, so parallel
-        # processes add up their counts correctly.
-        run: ctest --test-dir build --output-on-failure -j 4
+      - name: Test (shard ${{ matrix.shard }}/6)
+        # Strided across CTest entries so heavy sharded groups spread evenly across all 6 runners;
+        # GCC locks .gcda files while merging, so parallel processes add up their counts cleanly.
+        run: ctest --test-dir build --output-on-failure -j 4 -I ${{ matrix.shard }},,6
 
-      - name: Coverage report
+      - name: Collect shard coverage JSON
         run: |
-          mkdir -p coverage
-          # A SIMD kernel can only run on a CPU that supports it, so kernels this
-          # runner cannot execute are excluded (GitHub's runners usually lack
-          # AVX-512). They are still tested wherever the hardware supports them.
-          SKIP_KERNELS=""
+          mkdir -p shard-out
+          : > shard-out/missing-isa-${{ matrix.shard }}.txt
           for isa in avx512f avx2; do
             if ! grep -qw "$isa" /proc/cpuinfo; then
-              file="src/distance_${isa%f}.cpp"
-              echo "This runner's CPU has no $isa: excluding $file from coverage"
-              SKIP_KERNELS="$SKIP_KERNELS --exclude $PWD/$file"
+              echo "src/distance_${isa%f}.cpp" >> shard-out/missing-isa-${{ matrix.shard }}.txt
             fi
           done
-          # Hit counts above 2^32 are real here (the distance kernels run billions of
-          # times), not gcov bug 68080's garbage (near 2^64): gcovr's suspicious-hit
-          # check is kept, with its threshold raised to 2^40.
           gcovr -r . build \
-            --filter "$PWD/include/" --filter "$PWD/src/" --exclude "$PWD/src/distance_neon.cpp" $SKIP_KERNELS \
+            --filter "$PWD/include/" --filter "$PWD/src/" --exclude "$PWD/src/distance_neon.cpp" \
             --exclude-unreachable-branches --exclude-throw-branches \
             --gcov-ignore-parse-errors=negative_hits.warn_once_per_file --merge-lines \
             --gcov-suspicious-hits-threshold 1099511627776 \
             -j 4 \
+            --json shard-out/coverage-shard-${{ matrix.shard }}.json
+
+      - name: Upload shard coverage
+        uses: actions/upload-artifact@v6
+        with:
+          name: coverage-shard-${{ matrix.shard }}
+          path: shard-out/
+          retention-days: 1
+
+  coverage:
+    needs: [changes, coverage-shard]
+    if: needs.changes.outputs.code == 'true'
+    name: Linux / Coverage
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install gcovr
+        run: pipx install gcovr
+
+      - name: Download shard coverage
+        uses: actions/download-artifact@v6
+        with:
+          pattern: coverage-shard-*
+          path: coverage-shards
+          merge-multiple: true
+
+      - name: Coverage report
+        run: |
+          mkdir -p coverage
+          # Exclude any SIMD kernel file unsupported on at least one shard runner, so a
+          # kernel that ran on only a subset of shards is not under-counted.
+          SKIP_KERNELS=""
+          for file in $(sort -u coverage-shards/missing-isa-*.txt); do
+            echo "At least one shard lacked hardware support for $file: excluding from coverage"
+            SKIP_KERNELS="$SKIP_KERNELS --exclude $PWD/$file"
+          done
+          gcovr -r . \
+            --add-tracefile "coverage-shards/coverage-shard-*.json" \
+            --filter "$PWD/include/" --filter "$PWD/src/" --exclude "$PWD/src/distance_neon.cpp" $SKIP_KERNELS \
+            --merge-lines \
             --print-summary --html-details coverage/index.html \
             --fail-under-line 99 --fail-under-branch 97
 
@@ -487,7 +533,7 @@ jobs:
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, docs, build-and-test, emulated-cpus, windows-mingw, address-sanitizer, coverage, thread-sanitizer, python, fuzz, packaging]
+    needs: [changes, docs, build-and-test, emulated-cpus, windows-mingw, address-sanitizer, coverage-shard, coverage, thread-sanitizer, python, fuzz, packaging]
     runs-on: ubuntu-24.04
     permissions:
       actions: read  # to list this run's jobs: which never got a machine, and for which system

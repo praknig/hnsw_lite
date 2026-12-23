@@ -128,7 +128,8 @@ UpkeepStats HnswIndex::upkeep_unlocked(const UpkeepOptions& upkeep_options, cons
                 auto visited = visited_pool_.acquire(n);
                 Eligibility others = live;
                 others.exclude = u;
-                const auto hosts = search_level(q, {current}, params_.ef_construction, 0, *visited, kEmpty, others, nullptr);
+                const Candidate start_entry[1] = {current};
+                const auto hosts = search_level(q, start_entry, params_.ef_construction, 0, *visited, kEmpty, others, nullptr);
                 bool linked = false;
                 for (const Candidate& h : hosts) {  // a free slot, nearest first
                     if (!reached[h.id]) continue;

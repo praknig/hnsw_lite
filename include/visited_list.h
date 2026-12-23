@@ -39,21 +39,24 @@ public:
     }
 
     /// Marks `id` as visited. Returns true on the first visit in this search.
-    bool visit(NodeId id) {
+    bool visit(NodeId id) noexcept {
         if (marks_[id] == epoch_) return false;
         marks_[id] = epoch_;
         return true;
     }
 
     /// True if `id` was visited in this search.
-    bool visited(NodeId id) const { return marks_[id] == epoch_; }
+    bool visited(NodeId id) const noexcept { return marks_[id] == epoch_; }
+
+    /// Address of `id`'s mark slot, for software prefetching in hot search loops.
+    const std::uint16_t* mark_ptr(NodeId id) const noexcept { return &marks_[id]; }
 
     /// Sets the epoch directly. Only for testing the wrap-around case.
-    void set_epoch_for_testing(std::uint32_t epoch) { epoch_ = epoch; }
+    void set_epoch_for_testing(std::uint32_t epoch) { epoch_ = static_cast<std::uint16_t>(epoch); }
 
 private:
-    std::vector<std::uint32_t> marks_;
-    std::uint32_t epoch_ = 0;
+    std::vector<std::uint16_t> marks_;
+    std::uint16_t epoch_ = 0;
 };
 
 /**
