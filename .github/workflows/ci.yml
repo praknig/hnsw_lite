@@ -185,37 +185,41 @@ jobs:
   emulated-cpus:
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    name: Linux / emulated ${{ matrix.cpu }} (${{ matrix.kernel }})
+    name: Linux / emulated ${{ matrix.cpu }} (${{ matrix.kernel }}, ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 60
     strategy:
       fail-fast: false
       matrix:
         include:
-          - cpu: Nehalem  # no AVX at all
-            qemu_cpu: Nehalem
-            kernel: plain C++ kernels
+          - {cpu: Nehalem, qemu_cpu: Nehalem, kernel: plain C++ kernels, shard: 1, shards: 2}
+          - {cpu: Nehalem, qemu_cpu: Nehalem, kernel: plain C++ kernels, shard: 2, shards: 2}
           # AVX2 without AVX-512. Haswell's TSX (hle, rtm) is switched off: QEMU
           # cannot emulate it and warns at every thread start, burying the output;
-          # hnsw-lite does not use it.
-          - cpu: Haswell
-            qemu_cpu: Haswell,-hle,-rtm
-            kernel: AVX2 kernels
+          # hnsw-lite does not use it. Emulating AVX2 is up to ~8x slower on some
+          # runner hosts (matching nightly.yml), so Haswell runs across 4 shards.
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 1, shards: 4}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 2, shards: 4}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 3, shards: 4}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 4, shards: 4}
     steps:
       - uses: actions/checkout@v5
 
       - name: Install QEMU
         run: sudo apt-get update && sudo apt-get install -y qemu-user
 
+      - name: Host CPU
+        run: lscpu | grep -E 'Model name|^CPU\(s\)|Flags' | cut -c1-200
+
       - name: Configure
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel --target test_comprehensive
 
       # Emulation is slow, so the two exhaustive file-corruption sweeps and the
       # long-running stress group are left to the native jobs.
-      - name: Test on the emulated CPU
+      - name: Test on the emulated CPU (${{ matrix.shard }}/${{ matrix.shards }})
         # Measurements of algorithms (recall, churn, partitioning), not of
         # instruction sets: they run natively on every other platform, and under
         # emulation took 300 to 1,700 s each (pq06 alone 28 minutes), pushing the
@@ -223,12 +227,14 @@ jobs:
         env:
           HEAVY: --exclude pq06_ --exclude pq12_ --exclude uk01_ --exclude uk06_ --exclude dk15_ --exclude dk30_ --exclude dk34_
         # CTest's own entries (shards included, read from `ctest -N -V`, so they
-        # follow CMakeLists.txt), each under QEMU, four at a time, sharded entries
-        # first; stress is left out. Any failure fails the step.
+        # follow CMakeLists.txt), sharded entries first and strided across runners
+        # so heavy groups spread evenly; stress is left out. Any failure fails the step.
         run: |
+          set -o pipefail
           ctest --test-dir build -N -V | sed -n 's/^[0-9]*: Test command: [^ ]*test_comprehensive //p' | tr -d '"' |
             grep -vx -- '--group stress' |
             awk '/--shard/ {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}' |
+            awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR - 1) % n == (s - 1)' |
             xargs -P 4 -L 1 qemu-x86_64 -cpu ${{ matrix.qemu_cpu }} ./build/test_comprehensive --exclude p20_ --exclude p21_ $HEAVY
 
   # The toolchain used for local development on Windows (MinGW-w64 GCC).
