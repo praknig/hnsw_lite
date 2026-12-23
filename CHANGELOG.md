@@ -2,7 +2,7 @@
 
 Notable changes in each release, newest first. While the version is 0.x, a new minor version may change the API; a patch version does not.
 
-## 0.4.1 (unreleased)
+## 0.4.1 (2026-12-23)
 
 ### Fixed
 
