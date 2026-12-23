@@ -149,6 +149,36 @@ jobs:
           ./build/bench_distance
           ./build/bench_search
 
+      # The Python package on macOS, here rather than in the python job: GitHub's ARM
+      # Macs run short, and a job that gets none within 15 minutes is cancelled unrun.
+      # One machine for all of this waits once; a job per Python version waited three times.
+      # These steps run even if the C++ tests failed, so both results are seen.
+      - name: Set up Python 3.9 (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.9"
+
+      - name: Python 3.9, build, install and test (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          python --version
+          python -m pip install ".[test]"
+          python -m pytest -q
+
+      - name: Set up Python 3.13 (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.13"
+
+      - name: Python 3.13, build, install and test (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        run: |
+          python --version
+          python -m pip install ".[test]"
+          python -m pytest -q
+
   # Older x86 CPUs, emulated with QEMU. GitHub's machines all support AVX2 or
   # better, so without this the plain C++ distance code never runs in CI. The
   # build uses runtime dispatch (no -march), so the same binary runs on both.
@@ -428,8 +458,8 @@ jobs:
           conan create . -s compiler.cppstd=20 --build=missing
 
   # The Python package: built from source with pip (scikit-build-core and
-  # pybind11), then tested with pytest, on every platform, with the oldest and
-  # newest supported Python.
+  # pybind11), then tested with pytest, on Linux and Windows, with the oldest and
+  # newest supported Python. On macOS the build-and-test job does the same.
   python:
     name: Python ${{ matrix.python }} / ${{ matrix.os }}
     needs: changes
@@ -437,7 +467,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, macos-15, windows-2022]
+        os: [ubuntu-24.04, windows-2022]
         python: ["3.9", "3.13"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
