@@ -85,6 +85,7 @@ hnsw-lite/
 ├── .gitignore                  # Ignores IDE settings and build output
 ├── LICENSE                     # MIT License
 ├── SECURITY.md                 # Security policy
+├── CHANGELOG.md                # What changed in each release
 ├── CMakeLists.txt              # Builds the library, tests, benchmarks, examples and the tool; installs the package
 ├── cmake/
 │   └── hnsw_liteConfig.cmake.in  # The installed CMake package: find_package(hnsw_lite)
