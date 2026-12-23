@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <bit>
 #include <cstdlib>
 #include <cmath>
 #include <cstring>
@@ -436,50 +437,92 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
 }
 
 std::vector<Candidate> HnswIndex::acorn_level0(const float* query, const Candidate& entry, std::size_t ef,
-                                               const Eligibility& eligible, SearchStats* stats, std::size_t budget, bool* over_budget) const {
+                                               VisitedList& visited, const Eligibility& eligible, SearchStats* stats,
+                                               std::size_t budget, bool* over_budget) const {
     const NodeDistance dist = node_distance(query);
     // ACORN-1 (Patel et al., SIGMOD 2024), on the existing graph: the beam holds
     // eligible nodes only, so no distance is spent on vectors a filter rejects; a
     // rejected neighbor is looked through to its own neighbors, which keeps the
     // graph connected as the filter sees it. The start (the descent's end) is only
     // traversed if it is rejected.
-    auto visited = visited_pool_.acquire(storage_.size());
+    visited.reset(storage_.size());
     const GraphStorage& graph = storage_.graph();
     const std::size_t m0 = graph.M0();
-    std::priority_queue<Candidate, std::vector<Candidate>, std::greater<>> candidates;
-    TopK results(ef);
-    visited->visit(entry.id);
+
+    thread_local std::vector<Candidate> cand_storage;
+    thread_local std::vector<Candidate> res_storage;
+    thread_local std::vector<NodeId> todo_storage;
+    using Heap = std::priority_queue<Candidate, std::vector<Candidate>, std::greater<>>;
+    cand_storage.clear();
+    Heap candidates(std::greater<>{}, std::move(cand_storage));
+    TopK results(ef, std::move(res_storage));
+    std::vector<NodeId> todo = std::move(todo_storage);
+    struct GiveBack {
+        Heap& heap;
+        TopK& topk;
+        std::vector<NodeId>& td;
+        ~GiveBack() {
+            struct Access : Heap {
+                static std::vector<Candidate>& of(Heap& q) { return q.*&Access::c; }
+            };
+            cand_storage = std::move(Access::of(heap));
+            res_storage = topk.release_storage();
+            todo_storage = std::move(td);
+        }
+    } give_back{candidates, results, todo};
+
+    visited.visit(entry.id);
     candidates.push(entry);
     if (eligible(entry.id)) results.push(entry);
     std::size_t expanded = 0, computed = 0, steps = 0;
-    const auto consider = [&](NodeId n) {
-        if (!visited->visit(n)) return;
-        const float d = dist(n);
-        ++computed;
-        if (results.full() && d >= results.worst_distance()) return;
-        candidates.push({d, n});
-        results.push({d, n});
-    };
+
+    const bool fast_vec = dist.path == NodeDistance::Path::Vectors;
+    const VectorStore* const vectors = dist.vectors;
+    const DistanceFn fn = dist.fn;
+    const std::size_t stride = dist.stride;
+    const bool cosine = dist.cosine;
+
     while (!candidates.empty()) {
         if ((++steps & 31) == 0 && detail::search_should_stop()) break;  // deadline or cancel: best so far
         const Candidate current = candidates.top();
         if (results.full() && current.distance > results.worst_distance()) break;
         candidates.pop();
+        if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top().id));
         ++expanded;
+        todo.clear();
         const NodeId* const lp = graph.layer0_unchecked(current.id);
         for (std::size_t i = 0; i < m0; ++i) {
             const NodeId neighbor = lp[i];
             if (neighbor == kEmpty) break;
+            if (visited.visited(neighbor)) continue;
             if (eligible(neighbor)) {
-                consider(neighbor);
-            } else if (visited->visit(neighbor)) {  // look through it once, unscored
+                visited.visit(neighbor);
+                todo.push_back(neighbor);
+                if (fast_vec && todo.size() <= 3) prefetch_vector(vectors->row_unchecked(neighbor), stride);
+            } else {  // look through it once, unscored
+                visited.visit(neighbor);
                 const NodeId* const lp2 = graph.layer0_unchecked(neighbor);
                 for (std::size_t j = 0; j < m0; ++j) {
                     const NodeId second = lp2[j];
                     if (second == kEmpty) break;
-                    if (eligible(second)) consider(second);
+                    if (visited.visited(second)) continue;
+                    if (eligible(second)) {
+                        visited.visit(second);
+                        todo.push_back(second);
+                        if (fast_vec && todo.size() <= 3) prefetch_vector(vectors->row_unchecked(second), stride);
+                    }
                 }
             }
+        }
+        const std::size_t todo_n = todo.size();
+        computed += todo_n;
+        for (std::size_t i = 0; i < todo_n; ++i) {
+            if (fast_vec && i + 3 < todo_n) prefetch_vector(vectors->row_unchecked(todo[i + 3]), stride);
+            const NodeId n = todo[i];
+            const float d = fast_vec ? index_distance(fn(query, vectors->row_unchecked(n), stride), cosine) : dist(n);
+            if (results.full() && d >= results.worst_distance()) continue;
+            candidates.push({d, n});
+            results.push({d, n});
         }
         if (budget && computed >= budget) {  // the caller falls back to an exact scan
             if (over_budget) *over_budget = true;  // GCOVR_EXCL_BR_LINE: defensive: every caller passing a budget passes over_budget
@@ -524,10 +567,16 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
     // Fast direct distance helper bypassing TLS lookups and CodeQueryScope when
     // full vectors are stored and no repair memo is active (the common build path).
     const bool fast_dist = (t_memo.owner != this && !codes_only());
+    const bool fast_code_build = (t_memo.owner != this && codes_only() &&
+                                  (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ));
+    const bool fast_direct_build = (t_memo.owner != this && codes_only() && codec_->direct());
     const VectorStore& vs = storage_.vectors();
     const DistanceFn fn = distance_;
     const std::size_t stride = stride_;
     const bool cosine = metric_ == Metric::Cosine;
+    const std::size_t cs = (fast_code_build || fast_direct_build) ? codec_->code_size() : 0;
+    const std::uint8_t* const code_base = (fast_code_build || fast_direct_build) ? codes_.data() : nullptr;
+    thread_local std::vector<float> tl_code_buf, tl_code_table;
     auto dist_pair = [&](NodeId a, NodeId b) -> float {
         if (fast_dist) return index_distance(fn(vs.row_unchecked(a), vs.row_unchecked(b), stride), cosine);
         return distance_between(a, b);
@@ -581,16 +630,31 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
         bool diverse = true;
         std::optional<float> self;  // c's distance to itself: exactly what a copy of c is at
         const float* const c_row = fast_dist ? vs.row_unchecked(c.id) : nullptr;
+        const float* c_dec = nullptr;
+        if (fast_code_build && !distinct.empty()) {
+            const auto decoded = stored_padded(c.id, tl_code_buf);
+            codec_->prepare(decoded.first(indexed_dim()), tl_code_table);
+        } else if (fast_direct_build && !distinct.empty()) {
+            c_dec = stored_padded(c.id, tl_code_buf).data();
+        }
         for (std::size_t i = 0; i < distinct.size(); ++i) {
             const NodeId k = distinct[i];
             const float between = fast_dist
                 ? index_distance(fn(c_row, vs.row_unchecked(k), stride), cosine)
-                : distance_between(c.id, k);
+                : fast_code_build
+                    ? codec_->distance(tl_code_table, code_base + std::size_t(k) * cs)
+                    : fast_direct_build
+                        ? codec_->distance_direct(c_dec, code_base + std::size_t(k) * cs)
+                        : distance_between(c.id, k);
             const bool closer = angular ? -between * base_norm > -c.distance * kept_norms[i] : between < c.distance;
             // An exact copy of k gives the kernel the very inputs of c with itself, so the
             // same float: only then can the vectors be the same, and only then are they
             // compared (comparing every pair was 18% of an update's work). The same decision.
-            if (!closer && !self) self = metric_ == Metric::L2 ? 0.0f : dist_pair(c.id, c.id);
+            if (!closer && !self)
+                self = metric_ == Metric::L2 ? 0.0f
+                     : fast_code_build ? codec_->distance(tl_code_table, code_base + std::size_t(c.id) * cs)
+                     : fast_direct_build ? codec_->distance_direct(c_dec, code_base + std::size_t(c.id) * cs)
+                                         : dist_pair(c.id, c.id);
             if (closer || (between == *self && same_vector(c.id, k))) {
                 diverse = false;
                 break;
@@ -632,12 +696,18 @@ void HnswIndex::link_back(NodeId node, std::span<const NodeId> neighbors, int le
     const IdMap& ids = storage_.ids();
     const std::size_t capacity = level == 0 ? graph.M0() : graph.M();
     const bool fast_dist = (t_memo.owner != this && !codes_only());
+    const bool fast_code_build = (t_memo.owner != this && codes_only() &&
+                                  (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ));
+    const bool fast_direct_build = (t_memo.owner != this && codes_only() && codec_->direct());
     const VectorStore& vs = storage_.vectors();
     const DistanceFn fn = distance_;
     const std::size_t stride = stride_;
     const bool cosine = metric_ == Metric::Cosine;
+    const std::size_t cs = (fast_code_build || fast_direct_build) ? codec_->code_size() : 0;
+    const std::uint8_t* const code_base = (fast_code_build || fast_direct_build) ? codes_.data() : nullptr;
 
     thread_local std::vector<Candidate> tl_options;
+    thread_local std::vector<float> tl_nb_buf, tl_nb_table;
     std::vector<Candidate> options = std::move(tl_options);
     struct ReturnOptions {
         std::vector<Candidate>& o;
@@ -661,8 +731,17 @@ void HnswIndex::link_back(NodeId node, std::span<const NodeId> neighbors, int le
         options.clear();
         options.reserve(count + 1);
         const float* const nb_row = fast_dist ? vs.row_unchecked(neighbor) : nullptr;
+        const float* nb_dec = nullptr;
+        if (fast_code_build) {
+            const auto decoded = stored_padded(neighbor, tl_nb_buf);
+            codec_->prepare(decoded.first(indexed_dim()), tl_nb_table);
+        } else if (fast_direct_build) {
+            nb_dec = stored_padded(neighbor, tl_nb_buf).data();
+        }
         auto dist_nb = [&](NodeId other) -> float {
             if (fast_dist) return index_distance(fn(nb_row, vs.row_unchecked(other), stride), cosine);
+            if (fast_code_build) return codec_->distance(tl_nb_table, code_base + std::size_t(other) * cs);
+            if (fast_direct_build) return codec_->distance_direct(nb_dec, code_base + std::size_t(other) * cs);
             return distance_between(neighbor, other);
         };
         options.push_back({dist_nb(node), node});
@@ -1172,6 +1251,14 @@ std::vector<std::vector<NodeId>> HnswIndex::decide_levels(NodeId node, int level
     // chosen as a neighbor, since it is about to be removed.
     Eligibility eligible{&storage_.ids(), nullptr, nullptr, ignore};
     eligible.include_pending = true;  // a batch's pending nodes are candidates too
+    const bool fast_code_build = codes_only() && (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ);
+    thread_local std::vector<float> tl_build_table;
+    CodeQuery code_query{this, codec_.get(), &tl_build_table, codes_.data(), fast_code_build ? codec_->code_size() : 0};
+    std::optional<CodeQueryScope> code_scope;
+    if (fast_code_build) {
+        codec_->prepare(std::span<const float>(query, indexed_dim()), tl_build_table);
+        code_scope.emplace(&code_query);
+    }
     // 4. Greedy descent through the levels above the new node's level.
     Candidate current{distance_to(query, entry), entry};
     for (int l = top; l > level; --l) current = greedy_closest(query, current, l, node, locks);
@@ -1209,7 +1296,6 @@ std::vector<std::vector<NodeId>> HnswIndex::decide_levels(NodeId node, int level
         if (!found.empty()) entries = std::move(found);  // empty only when updating the only vector
     }
     return chosen;
-
 }
 
 void HnswIndex::link_levels(NodeId node, int level, NodeId ignore, const float* query, NodeId entry, int top,
@@ -1944,6 +2030,20 @@ std::vector<Candidate> HnswIndex::exact_scan(const float* query, std::size_t k, 
             if ((i & 255) == 255 && detail::search_should_stop()) break;
             visit((*eligible.rows)[i]);
         }
+    } else if (eligible.filter_bits) {  // pre-evaluated batch bitset: skip non-matching words directly
+        const std::size_t n = storage_.size();
+        const std::size_t words = (n + 63) / 64;
+        for (std::size_t w = 0; w < words; ++w) {
+            if ((w & 3) == 3 && detail::search_should_stop()) break;
+            std::uint64_t bits = eligible.filter_bits[w];
+            while (bits != 0) {
+                const NodeId row = static_cast<NodeId>(w * 64 + static_cast<std::size_t>(std::countr_zero(bits)));
+                bits &= bits - 1;
+                ++stats.distance_computations;
+                top.push({dist(row), row});
+            }
+            visited = std::min(n, (w + 1) * 64);
+        }
     } else if (const auto rows = eligible.filter ? eligible.filter->candidates() : std::nullopt) {  // posting lists: only rows that can match
         for (std::size_t i = 0; i < rows->size() && (*rows)[i] < storage_.size(); ++i) {
             if ((i & 255) == 255 && detail::search_should_stop()) break;
@@ -2035,11 +2135,30 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         for (int l = max_level_; l > 0; --l) current = greedy_closest(query, current, l, kEmpty);
         return current;
     };
+    // Pre-evaluate a compact 1-bit/slot bitset for filtered ACORN traversal when its
+    // one-time cost beats per-visit filter checks: always for indexed filters (O(matches)
+    // posting scatter), and for unindexed filters when selectivity <= 20% (where 2-hop
+    // ACORN probes far more edges than a full column scan). Batch searches build it once
+    // in search_batch() and share it across all queries.
+    Eligibility run_eligible = eligible;
+    thread_local std::vector<std::uint64_t> tl_filter_bits;
+    if (run == Strategy::ForceAcorn &&
+        eligible.filter && !eligible.predicate && !eligible.filter_bits &&
+        storage_.size() > 0 && (stats.exact_count || stats.selectivity <= 0.20)) {
+        eligible.filter->fill_bitset(static_cast<NodeId>(storage_.size()), storage_.ids(),
+                                     eligible.exclude, tl_filter_bits);
+        run_eligible.filter_bits = tl_filter_bits.data();
+    }
     std::optional<Candidate> start;
     if (run == Strategy::ForceAcorn) {
         stats.ef = ef;
         start = descend();
-        found = acorn_level0(query, *start, ef, eligible, &stats, budget, &over_budget);
+        if (reused_visited) {
+            found = acorn_level0(query, *start, ef, *reused_visited, run_eligible, &stats, budget, &over_budget);
+        } else {
+            auto visited = visited_pool_.acquire(storage_.size());
+            found = acorn_level0(query, *start, ef, *visited, run_eligible, &stats, budget, &over_budget);
+        }
         if (!over_budget && found.size() < k) {
             // The matches are scattered beyond two hops of where the search went:
             // fall back to the ordinary filtered search, with a widened beam.
@@ -2054,7 +2173,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         const std::size_t sorted = rerank ? 0 : k;
         auto run_level0 = [&](VisitedList& visited) {
             const Candidate first_entry[1] = {current};
-            found = search_level(query, first_entry, ef, 0, visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted);
+            found = search_level(query, first_entry, ef, 0, visited, kEmpty, run_eligible, &stats, nullptr, budget, &over_budget, sorted);
             if (!over_budget && found.size() < k) {
                 // The descent ended where few eligible nodes are reachable (possible
                 // after many removals without repair, or with a selective filter; links
@@ -2062,7 +2181,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
                 // always live.
                 const Candidate retry_entries[2] = {current, {distance_to(query, entry_), entry_}};
                 found = search_level(query, retry_entries, ef, 0,
-                                     visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted);
+                                     visited, kEmpty, run_eligible, &stats, nullptr, budget, &over_budget, sorted);
             }
         };
         if (reused_visited) {
@@ -2107,6 +2226,12 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
     const PlannerParams& params = options.planner ? *options.planner : planner_;
     std::vector<std::vector<SearchResult>> results(nq);
     if (nq == 0 || k == 0 || live_ == 0) return results;
+    std::vector<std::uint64_t> batch_bits;
+    if (eligible.filter && !eligible.predicate && !eligible.rows && storage_.size() > 0 && nq >= 2) {
+        eligible.filter->fill_bitset(static_cast<NodeId>(storage_.size()), storage_.ids(),
+                                     eligible.exclude, batch_bits);
+        eligible.filter_bits = batch_bits.data();
+    }
     std::atomic<bool> any_stopped{false};
     std::atomic<std::size_t> next{0};
     auto worker_loop = [&](std::size_t) {

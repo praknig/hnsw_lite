@@ -21564,6 +21564,62 @@ TEST(acorn, ac05_collections_use_it_through_their_filters) {
     CHECK(hits / 300.0 >= 0.97);
 }
 
+TEST(acorn, ac06_indexed_bitset_and_batch_acorn_and_exact) {
+    // Exercises pre-evaluated filter bitsets across indexed Bool (true & false),
+    // Key, and Tag fields as well as batch ACORN (reused VisitedList) and batch exact scan.
+    auto data = clustered(1200, 16, 8, 4306);
+    HnswIndex h(16, Metric::L2);
+    for (std::uint64_t i = 0; i < 1200; ++i) {
+        Metadata m;
+        m.set("flag", i % 10 == 0);
+        m.set("grp", std::string("g") + std::to_string(i % 10));
+        m.set("tags", std::vector<std::string>{std::string("t") + std::to_string(i % 10)});
+        h.add(i, data[i], m);
+    }
+    h.remove(0);  // ensure deleted-slot checks run inside bitset scatter
+    h.create_payload_index("flag");
+    h.create_payload_index("grp");
+    h.create_payload_index("tags");
+
+    const auto queries = flatten(Vectors(data.begin(), data.begin() + 12));
+    const std::vector<Filter> filters = {
+        Filter::eq("flag", true),
+        Filter::eq("flag", false),
+        Filter::ne("flag", true),
+        Filter::eq("grp", std::string("g1")),
+        Filter::ne("grp", std::string("g1")),
+        Filter::has_tag("tags", std::string("t2")),
+    };
+    for (const Filter& flt : filters) {
+        SearchOptions ao;
+        ao.filter = flt;
+        ao.strategy = Strategy::ForceAcorn;
+        const auto abatch = h.search_batch(queries, 10, 64, 2, ao);
+        bool same_a = abatch.size() == 12;
+        for (std::size_t i = 0; i < 12 && same_a; ++i) same_a = same_results(abatch[i], h.search(data[i], 10, 64, ao));
+        CHECK(same_a);
+
+        // search_by_id with exclude != kEmpty on indexed ACORN bitset
+        const auto by_id = h.search_by_id(10, 10, 64, ao);
+        CHECK(by_id && by_id->size() == 10 && std::none_of(by_id->begin(), by_id->end(), [](const SearchResult& x) { return x.id == 10; }));
+
+        SearchOptions eo;
+        eo.filter = flt;
+        eo.strategy = Strategy::ForceExact;
+        const auto ebatch = h.search_batch(queries, 10, 64, 2, eo);
+        bool same_e = ebatch.size() == 12;
+        for (std::size_t i = 0; i < 12 && same_e; ++i) same_e = same_results(ebatch[i], h.search(data[i], 10, 64, eo));
+        CHECK(same_e);
+    }
+    // Expired deadline on exact_scan batch bitset path
+    SearchOptions expired;
+    expired.filter = Filter::eq("flag", true);
+    expired.strategy = Strategy::ForceExact;
+    expired.deadline = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    const auto stopped = h.search_batch(queries, 10, 64, 2, expired);
+    CHECK(stopped.size() == 12);
+}
+
 // ===========================================================================
 // Reordering the graph for locality (RO1-RO6)
 // ===========================================================================

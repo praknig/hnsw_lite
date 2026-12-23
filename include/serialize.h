@@ -143,11 +143,27 @@ public:
 
     void bytes(const void* p, std::size_t n) {
         if (out_) {
-            out_->write(static_cast<const char*>(p), static_cast<std::streamsize>(n));
-            if (!*out_) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
-            crc_ = crc32(crc_, p, n);
+            if (n <= kBufSize - buf_pos_) {
+                if (n > 0) std::memcpy(buf_ + buf_pos_, p, n);
+                buf_pos_ += n;
+            } else {
+                flush();
+                if (n >= kBufSize) {
+                    write_raw(p, n);
+                } else {
+                    std::memcpy(buf_, p, n);
+                    buf_pos_ = n;
+                }
+            }
         }
         count_ += n;
+    }
+
+    void flush() {
+        if (buf_pos_ > 0) {
+            write_raw(buf_, buf_pos_);
+            buf_pos_ = 0;
+        }
     }
 
     template <class T>
@@ -167,9 +183,21 @@ public:
     void put_floats(const float* p, std::size_t n) {
         if constexpr (std::endian::native == std::endian::little) {
             bytes(p, n * sizeof(float));
+            // GCOVR_EXCL_START: big-endian machines only; CI machines are little-endian
         } else {
             for (std::size_t i = 0; i < n; ++i) put(p[i]);
         }
+        // GCOVR_EXCL_STOP
+    }
+
+    void put_u32s(const std::uint32_t* p, std::size_t n) {
+        if constexpr (std::endian::native == std::endian::little) {
+            bytes(p, n * sizeof(std::uint32_t));
+            // GCOVR_EXCL_START: big-endian machines only; CI machines are little-endian
+        } else {
+            for (std::size_t i = 0; i < n; ++i) put(p[i]);
+        }
+        // GCOVR_EXCL_STOP
     }
 
     std::uint64_t count() const { return count_; }
@@ -178,9 +206,19 @@ public:
     std::uint32_t crc() const { return crc_; }
 
 private:
+    static constexpr std::size_t kBufSize = 16384;
+
+    void write_raw(const void* p, std::size_t n) {
+        out_->write(static_cast<const char*>(p), static_cast<std::streamsize>(n));
+        if (!*out_) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+        crc_ = crc32(crc_, p, n);
+    }
+
     std::ostream* out_;
     std::uint64_t count_ = 0;
     std::uint32_t crc_ = 0;
+    std::size_t buf_pos_ = 0;
+    unsigned char buf_[kBufSize];
 };
 
 /**
@@ -236,6 +274,7 @@ void write_section(std::ostream& out, std::uint32_t section_tag, Body&& body) {
     if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
     Writer w(&out);
     body(w);
+    w.flush();
     if (w.count() != counter.count()) throw std::logic_error("section length changed while writing");  // GCOVR_EXCL_BR_LINE: defensive
     unsigned char crc[4];
     to_little_endian(w.crc(), crc);
@@ -289,6 +328,9 @@ public:
         const auto length = from_little_endian<std::uint64_t>(head + 4);
         if (length > file_left_) throw FormatError(std::string("section ") + name + " is longer than the file");
         section_left_ = length;
+        stream_section_left_ = length;
+        buf_pos_ = 0;
+        buf_len_ = 0;
         crc_ = 0;
         name_ = name;
     }
@@ -309,9 +351,33 @@ public:
 
     void bytes(void* p, std::size_t n) {
         if (n > section_left_) throw FormatError(std::string("section ") + name_ + " ends early");
-        raw(p, n, name_);
         section_left_ -= n;
-        crc_ = crc32(crc_, p, n);
+        auto* dst = static_cast<unsigned char*>(p);
+        const std::size_t avail = buf_len_ - buf_pos_;
+        if (n <= avail) {
+            if (n > 0) std::memcpy(dst, buf_ + buf_pos_, n);
+            buf_pos_ += n;
+            return;
+        }
+        if (avail > 0) {
+            std::memcpy(dst, buf_ + buf_pos_, avail);
+            dst += avail;
+            n -= avail;
+            buf_pos_ = buf_len_ = 0;
+        }
+        if (n >= kBufSize) {
+            raw(dst, n, name_);
+            stream_section_left_ -= n;
+            crc_ = crc32(crc_, dst, n);
+            return;
+        }
+        const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(kBufSize, stream_section_left_));
+        raw(buf_, chunk, name_);
+        stream_section_left_ -= chunk;
+        crc_ = crc32(crc_, buf_, chunk);
+        std::memcpy(dst, buf_, n);
+        buf_pos_ = n;
+        buf_len_ = chunk;
     }
 
     template <class T>
@@ -352,12 +418,25 @@ public:
             if (!std::isfinite(out[i])) throw FormatError("a stored vector contains NaN or infinity");
     }
 
+    void get_u32s(std::uint32_t* out, std::size_t n) {
+        if constexpr (std::endian::native == std::endian::little) {
+            if (n > section_left_ / sizeof(std::uint32_t)) throw FormatError(std::string("section ") + name_ + " ends early");  // GCOVR_EXCL_BR_LINE: checked by caller
+            bytes(out, n * sizeof(std::uint32_t));
+            // GCOVR_EXCL_START: big-endian machines only; CI machines are little-endian
+        } else {
+            for (std::size_t i = 0; i < n; ++i) out[i] = get<std::uint32_t>();
+        }
+        // GCOVR_EXCL_STOP
+    }
+
     std::uint64_t section_left() const { return section_left_; }
 
     /// The file's format version (after read_header).
     std::uint32_t version() const { return version_; }
 
 private:
+    static constexpr std::size_t kBufSize = 16384;
+
     void raw(void* p, std::size_t n, const char* where) {
         if (n > file_left_) throw FormatError(std::string("the file ends early (in ") + where + ")");
         in_.read(static_cast<char*>(p), static_cast<std::streamsize>(n));
@@ -369,9 +448,13 @@ private:
     StreamErrorsThrow errors_;  // running out of memory while reading is reported as such
     std::uint64_t file_left_ = 0;
     std::uint64_t section_left_ = 0;
+    std::uint64_t stream_section_left_ = 0;
     std::uint32_t crc_ = 0;
     const char* name_ = "header";
     std::uint32_t version_ = 0;
+    std::size_t buf_pos_ = 0;
+    std::size_t buf_len_ = 0;
+    unsigned char buf_[kBufSize];
 };
 
 }  // namespace persist
