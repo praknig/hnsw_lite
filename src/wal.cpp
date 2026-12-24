@@ -136,6 +136,32 @@ bool sync_file(std::intptr_t h) {
 
 // ---------------------------------------------------------------- reading
 
+/// Whether a complete, valid record follows the invalid one at `pos` (where record
+/// `expected` should be). A crash cuts only the end of the log short, so a later
+/// record proves damage. It is needed because a record's checksum does not cover its
+/// length: a damaged length can point past the end of the file, like a torn write.
+bool later_record_exists(const std::string& path, std::uint64_t pos, std::uint64_t file_size, std::uint64_t expected) {
+    std::vector<unsigned char> tail(static_cast<std::size_t>(file_size - pos));  // at most a header and kMaxPayload
+    std::ifstream in(path, std::ios::binary);
+    in.seekg(static_cast<std::streamoff>(pos));
+    if (!in.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(tail.size())))
+        throw std::runtime_error("cannot read log segment " + path);  // GCOVR_EXCL_LINE: a real disk error
+    constexpr std::size_t kHead = wal::kRecordHeaderSize;
+    for (std::size_t at = kHead; at + kHead <= tail.size(); ++at) {
+        const unsigned char* const r = tail.data() + at;
+        const std::uint64_t lsn = get<std::uint64_t>(r + 8);
+        if (lsn <= expected || lsn - expected > at / kHead) continue;  // no more records than fit before it
+        const std::size_t length = get<std::uint32_t>(r);
+        if (r[16] == 0 || length > tail.size() - at - kHead) continue;
+        // Before the checksum, the cheap test: what follows is the next record, or the
+        // end. It keeps this linear when a payload holds many small integers (IDs).
+        const std::size_t next = at + kHead + length;
+        if (tail.size() - next >= kHead && get<std::uint64_t>(tail.data() + next + 8) != lsn + 1) continue;
+        if (!persist::kVerifyChecksums || get<std::uint32_t>(r + 4) == persist::crc32(0, r + 8, 9 + length)) return true;  // GCOVR_EXCL_BR_LINE: a mismatch here needs a payload imitating a record
+    }
+    return false;
+}
+
 /// Reads a segment; `keep` false skips storing payloads (for reopening).
 WalScan scan(const std::string& path, bool keep) {
     std::ifstream in(path, std::ios::binary);
@@ -174,7 +200,10 @@ WalScan scan(const std::string& path, bool keep) {
             if (zeros_to_end(pos)) break;  // GCOVR_EXCL_BR_LINE: zeros make a length of 0, never too large
             throw FormatError("log segment corrupt (invalid record length) at offset " + std::to_string(pos));
         }
-        if (end > s.file_size) break;  // extends past the end: torn tail
+        if (end > s.file_size) {  // extends past the end: torn tail, unless its length is damaged
+            if (!later_record_exists(path, pos, s.file_size, expected)) break;
+            throw FormatError("log segment corrupt (record length) at offset " + std::to_string(pos));
+        }
         payload.resize(length);
         if (length > 0) in.read(reinterpret_cast<char*>(payload.data()), length);
         std::uint32_t crc = persist::crc32(0, r + 8, 9);
@@ -183,7 +212,8 @@ WalScan scan(const std::string& path, bool keep) {
         const std::uint8_t type = r[16];
         const bool valid = (!persist::kVerifyChecksums || crc == get<std::uint32_t>(r + 4)) && lsn == expected && type != 0;
         if (!valid) {
-            if (end == s.file_size || zeros_to_end(pos)) break;  // a torn last record, or zero-filled space
+            // A torn last record, or zero-filled space.
+            if (end == s.file_size ? !later_record_exists(path, pos, s.file_size, expected) : zeros_to_end(pos)) break;
             throw FormatError(std::string("log segment corrupt (") + (crc != get<std::uint32_t>(r + 4) ? "checksum" : "sequence") +
                               ") at offset " + std::to_string(pos));
         }
@@ -204,17 +234,23 @@ WalScan wal::read_segment(const std::string& path) { return scan(path, true); }
 
 // ---------------------------------------------------------------- writing
 
-WalWriter WalWriter::create(const std::string& path, std::uint64_t identity, std::uint64_t first_lsn) {
-    WalWriter w;
-    w.path_ = path;
-    w.handle_ = open_file(path, true);
+namespace {
+bool write_header(std::intptr_t handle, std::uint64_t identity, std::uint64_t first_lsn) {
     unsigned char h[wal::kHeaderSize] = {};
     std::memcpy(h, kMagic, 8);
     put<std::uint32_t>(h + 8, kVersion);
     put<std::uint64_t>(h + 16, identity);
     put<std::uint64_t>(h + 24, first_lsn);
     put<std::uint32_t>(h + 36, persist::crc32(0, h, 36));
-    if (write_at(w.handle_, 0, h, sizeof h) != sizeof h) {
+    return write_at(handle, 0, h, sizeof h) == sizeof h;
+}
+}  // namespace
+
+WalWriter WalWriter::create(const std::string& path, std::uint64_t identity, std::uint64_t first_lsn) {
+    WalWriter w;
+    w.path_ = path;
+    w.handle_ = open_file(path, true);
+    if (!write_header(w.handle_, identity, first_lsn)) {
         w.close();
         std::error_code ignored;
         std::filesystem::remove(path, ignored);
@@ -291,6 +327,15 @@ void WalWriter::sync() {
         broken_ = true;  // after a failed sync the operating system may have dropped the data
         throw std::runtime_error("cannot sync log segment " + path_ + " (broken: reopen it)");
     }
+}
+
+void WalWriter::restart(std::uint64_t identity) {
+    if (size_ != wal::kHeaderSize) throw std::logic_error("WalWriter::restart: log segment " + path_ + " holds records");
+    broken_ = true;  // until every step has succeeded
+    // The header again too: a failed sync may have lost it.
+    if (!truncate_to(handle_, wal::kHeaderSize) || !write_header(handle_, identity, next_lsn_) || !sync_file(handle_))
+        throw std::runtime_error("cannot restart log segment " + path_);
+    broken_ = false;
 }
 
 // ---------------------------------------------------------------- files and directories

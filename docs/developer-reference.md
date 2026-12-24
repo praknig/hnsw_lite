@@ -1098,7 +1098,7 @@ Filled by `open_durable` and `Collection::open` when you pass a pointer:
 
 ### 8.3 What recovery accepts and refuses
 
-- A record cut short **at the very end** of the log (a crash in the middle of a write) is discarded: normal after a crash.
+- A record cut short **at the very end** of the log (a crash in the middle of a write) is discarded: normal after a crash. If a complete record follows it, it was not cut short but damaged, and is refused.
 - If the newest snapshot cannot be read, the previous one is used, with the log since it.
 - **Refused** with `FormatError`, because a crash cannot cause them: damage in the middle of the log, a missing log segment, a segment from another index, a damaged directory identity file. Such damage means the storage itself is failing or files were changed by hand.
 
@@ -1131,6 +1131,7 @@ For tools, and for logging a non-durable index yourself. Most applications never
 | `index.detach_log()` | Stops logging; returns the log. |
 | `index.replay(records)` | Applies records in order, skipping aborted ones, as recovery does. No log may be attached (`std::logic_error`). Returns `true` if a failing **final** record was dropped as unfinished; a failure anywhere else throws `FormatError` (the log does not match the index). |
 | `WalWriter::create(path, identity, first_lsn)`, `WalWriter::open(path, identity)` | Create a log segment, or open one for appending (cutting off a torn tail). |
+| `writer.restart(identity)` | Makes a broken writer usable again if its segment holds no records. Throws `std::logic_error` if it holds any, `std::runtime_error` if the disk still fails. |
 | `writer.append(type, payload)`, `writer.sync()` | Append a record (returns its sequence number); force appended records onto the disk. A failed write is cut back; if that or a sync fails, the writer refuses further work (`broken()`). |
 | `wal::read_segment(path)` | Reads a segment: `WalScan { std::uint64_t identity; std::uint64_t first_lsn; std::vector<WalRecord> records; std::uint64_t valid_end; std::uint64_t file_size; }`. `first_lsn` is the segment's first sequence number; `valid_end` is the byte offset just after the last valid record; `torn_tail()` is true when bytes after it were discarded. Each `WalRecord` is `{ std::uint64_t lsn; std::uint8_t type; std::vector<unsigned char> payload; }`. Throws `FormatError` for corruption. |
 | `writer.next_lsn()`, `writer.size()`, `writer.broken()`, `writer.path()` | The sequence number the next record will get; the segment's size in bytes; whether the writer refuses work after a failure; its file. |
@@ -2487,6 +2488,7 @@ class WalWriter {
     WalWriter(WalWriter&& other) noexcept;
     std::uint64_t append(std::uint8_t type, std::span<const unsigned char> payload);
     void sync();
+    void restart(std::uint64_t identity);
     std::uint64_t next_lsn() const;
     std::uint64_t size() const;
     bool broken() const;

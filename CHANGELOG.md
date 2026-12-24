@@ -2,6 +2,14 @@
 
 Notable changes in each release, newest first. While the version is 0.x, a new minor version may change the API; a patch version does not.
 
+## Unreleased
+
+### Fixed
+
+- **A damaged log could silently lose acknowledged changes.** If a log record's length was damaged so that it pointed past the end of the file, recovery took it for a write cut short by a crash and deleted it with every record after it. It is now refused with `FormatError`, and nothing is cut off. The file format is unchanged.
+- **A durable directory whose creation was refused or interrupted could not be opened again** ("no snapshot in ... can be read"), for example after a first `open_durable()` with invalid settings. `DURABLE` is now written last, so the next attempt starts again. A directory left this way by an earlier version holds nothing but `DURABLE` and `LOCK`: delete it.
+- **`checkpoint()` could return without healing a failed log,** if the log failed on its first change after a checkpoint or creation; every later change was still refused. New: `WalWriter::restart()`.
+
 ## 0.4.1 (2026-12-23)
 
 ### Fixed

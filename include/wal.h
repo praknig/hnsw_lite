@@ -20,6 +20,8 @@
  *  - an incomplete header, or a record extending past the end: torn tail;
  *  - an invalid record that ends exactly at the end of the file: torn tail (a
  *    partial write left garbage in place);
+ *  - but in both cases, a complete valid record somewhere after it: corruption
+ *    (the length, which the checksum does not cover, is damaged);
  *  - only zero bytes from the invalid point to the end: torn tail (file systems
  *    can leave zero-filled space after a crash);
  *  - an invalid record followed by more data, or an LSN out of sequence:
@@ -90,7 +92,8 @@ private:
 /// way, the file is cut back to the end of the last complete record, so later
 /// records never follow garbage. If that cut, or a sync, fails, the writer is
 /// broken: every further append or sync throws std::runtime_error, and the
-/// segment must be reopened (which discards any torn tail).
+/// segment must be reopened (which discards any torn tail), or restarted if it
+/// holds no records.
 class WalWriter {
 public:
     /// Creates a new segment (the file must not exist).
@@ -115,6 +118,11 @@ public:
     /// macOS, FlushFileBuffers on Windows). A failure breaks the writer: after a
     /// failed sync the operating system may already have dropped the data.
     void sync();
+    /// Makes a broken writer usable again if its segment holds no records: cuts the
+    /// file back to its header, writes the header again and syncs it. Throws
+    /// std::logic_error if there are records, std::runtime_error if the disk still
+    /// fails (the writer stays broken).
+    void restart(std::uint64_t identity);
 
     std::uint64_t next_lsn() const { return next_lsn_; }
     std::uint64_t size() const { return size_.load(); }
