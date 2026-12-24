@@ -210,7 +210,9 @@ std::uint16_t port_of(const Socket& s) {
 /// Wakes the polling thread: a datagram socket connected to itself, which every system has.
 class Waker {
 public:
-    Waker() : s_(::socket(AF_INET, SOCK_DGRAM, 0)) {
+    Waker() {
+        start_sockets();  // here, as this is the server's first socket: a member, opened before Impl's constructor runs
+        s_ = Socket(::socket(AF_INET, SOCK_DGRAM, 0));
         Address a = address_of("127.0.0.1", 0);
         if (!s_ || ::bind(s_.get(), reinterpret_cast<const sockaddr*>(&a.at), a.size) != 0) socket_failed("cannot open a socket");  // GCOVR_EXCL_BR_LINE: needs a system without sockets left
         a = address_of("127.0.0.1", port_of(s_));
@@ -385,7 +387,6 @@ struct Server::Impl {
     static inline thread_local const Impl* inside = nullptr;  // the server a thread answers for
 
     explicit Impl(ServerOptions options) : o(std::move(options)) {
-        start_sockets();
         address = address_of(o.host, o.port);
         if (!address.local && o.api_key.empty() && !o.allow_open_access)
             throw std::invalid_argument("Server: listening on " + o.host + " without an API key would let anyone who reaches it read and delete everything: set one, or allow_open_access");
