@@ -512,7 +512,7 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 141. **Collections with more than 4 GB of vectors could not be saved.** One length was 32 bits, so `save()` and checkpoints threw. Larger parts are now written in a form with a 64-bit length; smaller ones are written as before.
 142. **A reloaded collection forgot its codec's settings,** so `maintain()` never checked it for drift. Test `nv06`.
 143. **Python: a list of IDs on both sides of 2^63 was refused,** as NumPy makes floats of it; IDs of string keys are such numbers. Test `test_ids_on_both_sides_of_two_to_the_63`.
-144. **Two mistakes in new code that only their tests under load, or sanitizers, showed:** the server could lose a wake-up between two threads and then never answer (`sv10`, one run in some twenty), and the Python module returned a collection through the wrong kind of pointer, which corrupted memory without a compiler warning.
+144. **Mistakes in new code that only tests under load, sanitizers or another system showed:** the server could lose a wake-up between two threads and then never answer (`sv10`, one run in some twenty); it froze for good when the system refused a single datagram, and never started on Windows, as Winsock was started after its first socket was opened (both found by running the Windows build's tests under Wine); and the Python module returned a collection through the wrong kind of pointer, which corrupted memory without a compiler warning.
 
 ## Adversarial tests
 

@@ -220,7 +220,18 @@ public:
     }
     Handle get() const { return s_.get(); }
     void wake() const {
-        if (!pending_.exchange(true)) (void)::send(s_.get(), "w", 1, kSendFlags);
+        if (pending_.exchange(true)) return;
+        // A send can fail for a moment (no buffer free; seen on Windows). Left at that, the flag
+        // would stay on with nothing sent, and nobody would be woken ever after.
+        for (int tries = 0; ::send(s_.get(), "w", 1, kSendFlags) != 1; ++tries) {  // GCOVR_EXCL_BR_LINE: needs a system short of buffers
+            // GCOVR_EXCL_START: as above
+            if (tries == 100) {
+                pending_ = false;  // the next one tries again; the polling thread looks every second anyway
+                return;
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            // GCOVR_EXCL_STOP
+        }
     }
     void clear() const {
         char buf[16];
@@ -992,7 +1003,7 @@ struct Server::Impl {
             whose.push_back(&c);
         }
         const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(next - Clock::now()).count() + 1;
-        const int n = poll_all(fds, static_cast<int>(std::clamp<long long>(wait, 0, 60000)));
+        const int n = poll_all(fds, static_cast<int>(std::clamp<long long>(wait, 0, 1000)));  // a second at most: see Waker::wake
         if (n < 0) {
             if (interrupted(last_error())) return true;
             throw std::bad_alloc();  // GCOVR_EXCL_LINE: what else can fail
