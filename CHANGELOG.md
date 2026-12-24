@@ -4,6 +4,11 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ## Unreleased
 
+### Added
+
+- **L1 and Hamming metrics.** `Metric::L1` (Manhattan distance) works with every index in memory, with SQ8, PQ, binary, float16 and bfloat16 codes, and with inverted files. `Metric::Hamming` is for binary embeddings: vectors of 0s and 1s, stored packed (24 dimensions in 4 bytes, about 21 times smaller than floats) and compared with popcount instructions. `bits_from_bytes()` unpacks embeddings that arrive as bytes.
+- **Kernels for newer CPUs, chosen at run time:** AVX-512 VNNI and ARM DotProd for SQ8 inner product and cosine (the same results), AVX-512 VPOPCNTDQ for Hamming, and AVX-512 FP16 and ARM FHM for graph searches over float16 codes (they choose candidates; the distances reported are computed as before). A compiler without these instructions (GCC 11 has no FP16) builds the library without them.
+
 ### Fixed
 
 - **A damaged log could silently lose acknowledged changes.** If a log record's length was damaged so that it pointed past the end of the file, recovery took it for a write cut short by a crash and deleted it with every record after it. It is now refused with `FormatError`, and nothing is cut off. The file format is unchanged.

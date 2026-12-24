@@ -52,12 +52,12 @@ HnswIndex::HnswIndex(std::size_t dim, Metric metric, HnswParams params, Schema s
       params_(validated(params)),
       level_factor_(1.0 / std::log(static_cast<double>(params.M))),
       // Cosine and truncation keep the vectors as given (for get_vector).
-      storage_(vecdb::indexed_dim(params.quantization, dim), params.M,
+      storage_(stored_dim(params.quantization, metric, dim), params.M,
                keeps_originals(params.quantization, metric, dim), dim),
       stride_(storage_.vectors().stride()),
-      scratch_(vecdb::indexed_dim(params.quantization, dim)),
+      scratch_(stored_dim(params.quantization, metric, dim)),
       rng_(params.seed),
-      codec_(make_codec(params.quantization.codec, vecdb::indexed_dim(params.quantization, dim), metric, params.quantization.pq_subspaces)),
+      codec_(make_codec(params.quantization.codec, stored_dim(params.quantization, metric, dim), metric, params.quantization.pq_subspaces)),
       metadata_(std::move(schema)) {
     // A codec that needs no training (half precision) is ready at once: in codes-only
     // mode the float32 vectors are never kept, from the first insert.
@@ -89,6 +89,9 @@ struct CodeQuery {
     const std::vector<float>* table;
     const std::uint8_t* codes;
     std::size_t code_size;
+    // Set while a graph search chooses candidates in float16 arithmetic (see search_impl).
+    const HalfCodec* half = nullptr;
+    const std::uint16_t* pair = nullptr;
 };
 const CodeQuery*& current_code_query() {
     thread_local const CodeQuery* q = nullptr;
@@ -108,7 +111,8 @@ private:
 
 float HnswIndex::distance_to(const float* query, NodeId node) const {
     if (const CodeQuery* cq = current_code_query(); cq && cq->index == this)
-        return cq->codec->distance(*cq->table, cq->codes + std::size_t(node) * cq->code_size);
+        return cq->pair ? cq->half->distance_pair(cq->pair, cq->codes + std::size_t(node) * cq->code_size)
+                        : cq->codec->distance(*cq->table, cq->codes + std::size_t(node) * cq->code_size);
     if (codes_only() && codec_->direct())  // half precision: straight from the code, no decoding
         return codec_->distance_direct(query, codes_.data() + std::size_t(node) * codec_->code_size());
     thread_local std::vector<float> buffer;  // codes only: the node, decoded
@@ -126,6 +130,8 @@ HnswIndex::NodeDistance HnswIndex::node_distance(const float* query) const {
         d.table = cq->table;
         d.codes = cq->codes;
         d.code_size = cq->code_size;
+        d.half = cq->half;
+        d.pair = cq->pair;
     } else if (codes_only() && codec_->direct()) {  // half precision: the same choice distance_to() makes
         d.path = NodeDistance::Path::Direct;
         d.codec = codec_.get();
@@ -237,6 +243,11 @@ std::vector<float> HnswIndex::read_back(NodeId slot) const {
     if (storage_.originals()) {
         const auto v = storage_.original(slot);
         return std::vector<float>(v.begin(), v.end());
+    }
+    if (metric_ == Metric::Hamming) {
+        std::vector<float> bits(dim());
+        unpack_bits(storage_.vectors().get(slot).data(), bits);
+        return bits;
     }
     return stored_copy(slot);
 }
@@ -402,11 +413,8 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
         // Specialized hot path for unlocked quantized level-0 search (F16/BF16 direct
         // and SQ8/RaBitQ/PQ/Binary coded): two-phase visited + code-row prefetching
         // hides DRAM latency when codes exceed L3 cache.
-        const VectorCodec* const codec = dist.codec;
-        const std::vector<float>* const table = dist.table;
         const std::uint8_t* const codes = dist.codes;
         const std::size_t cs = dist.code_size;
-        const bool is_direct = dist.path == NodeDistance::Path::Direct;
         NodeId raw[64];
         NodeId todo[64];
         while (!candidates.empty()) {
@@ -437,8 +445,7 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
             for (std::size_t i = 0; i < todo_n; ++i) {
                 if (i + 4 < todo_n) prefetch_bytes(codes + std::size_t(todo[i + 4]) * cs, cs);
                 const NodeId nb = todo[i];
-                const std::uint8_t* const code = codes + std::size_t(nb) * cs;
-                const float d = is_direct ? codec->distance_direct(query, code) : codec->distance(*table, code);
+                const float d = dist.code_distance(codes + std::size_t(nb) * cs);
                 if (results.full() && d >= results.worst_distance()) continue;
                 candidates.push({d, nb});
                 if (all_eligible || eligible(nb)) results.push({d, nb});
@@ -2184,6 +2191,24 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         code_scope.emplace(&code_query);
     }
     const bool rerank = coded && params_.quantization.rerank && !codes_only();  // nothing to re-rank with otherwise
+    // float16 codes on a CPU that computes in float16: a graph search chooses its candidates
+    // that way (about twice as fast), and their distances are then computed as usual. Exact
+    // scans never do: a slightly different order could cost them a result.
+    thread_local std::vector<std::uint16_t> tl_pair;
+    std::vector<std::uint16_t> pair = std::move(tl_pair);
+    struct ReturnPair {
+        std::vector<std::uint16_t>& p;
+        ~ReturnPair() { tl_pair = std::move(p); }
+    } return_pair{pair};
+    bool paired = false;
+    if (coded && run != Strategy::ForceExact && codec_->kind() == CodecKind::F16) {
+        const auto* half = static_cast<const HalfCodec*>(codec_.get());
+        if (half->has_pair() && half->prepare_pair(std::span<const float>(query, indexed_dim()), pair)) {
+            code_query.half = half;
+            code_query.pair = pair.data();
+            paired = true;
+        }
+    }
 
     // A filtered graph or ACORN search the planner chose gets a budget of distances: past
     // it, an exact scan of the estimated matches is cheaper (PlannerParams::fallback_factor).
@@ -2244,7 +2269,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         stats.ef = ef;
         const Candidate current = start ? *start : descend();
         // Only the order this needs: the best k, or none when re-ranking (it sorts again).
-        const std::size_t sorted = rerank ? 0 : k;
+        const std::size_t sorted = rerank || paired ? 0 : k;
         auto run_level0 = [&](VisitedList& visited) {
             const Candidate first_entry[1] = {current};
             found = search_level(query, first_entry, ef, 0, visited, kEmpty, run_eligible, &stats, nullptr, budget, &over_budget, sorted);
@@ -2271,12 +2296,17 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         // recall; in cost, at most fallback_factor + 1 times the exact scan.
         stats.strategy = run = Strategy::ForceExact;
         stats.reason = PlanReason::ExactFallback;
+        code_query.pair = nullptr;  // an exact scan
+        paired = false;
         const std::size_t wanted = rerank ? std::min(live_, saturating_mul(k, params_.quantization.rerank_factor)) : k;
         found = exact_scan(query, wanted, eligible, stats);
     }
     code_scope.reset();  // full precision from here on
     if (rerank) {
         for (Candidate& c : found) c.distance = distance_to(query, c.id);
+        std::sort(found.begin(), found.end());
+    } else if (paired) {
+        for (Candidate& c : found) c.distance = codec_->distance(table, codes_.data() + std::size_t(c.id) * codec_->code_size());
         std::sort(found.begin(), found.end());
     }
     if (found.size() > k) found.resize(k);
@@ -2292,7 +2322,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
                                                                std::size_t ef, std::size_t threads,
                                                                const SearchOptions& options) const {
     const auto guard = lock_.read();
-    const std::size_t nq = validate_batch(queries, dim());  // every query checked before any work
+    const std::size_t nq = validate_batch(queries, dim(), metric_);  // every query checked before any work
     std::optional<CompiledFilter> compiled;
     Eligibility eligible = eligibility(options, compiled);
     std::vector<NodeId> rows;
@@ -2459,7 +2489,7 @@ CompactStats HnswIndex::reorder_unlocked(const OperationOptions& options) {
     // a node's neighbors are near it in space, so mostly in its group, and so near
     // it in memory. Deterministic (k-means with a fixed seed, any thread count).
     const std::size_t dims = storage_.vectors().dim();
-    if (order.size() >= 1024 && storage_.vectors().has_values()) {
+    if (order.size() >= 1024 && storage_.vectors().has_values() && metric_ != Metric::Hamming) {  // k-means over packed bits means nothing
         // Groups of about 1,024 nodes: near a CPU's L2 cache in size at common dimensions,
         // and assigning n nodes costs n * k distances, so k is kept small.
         const std::size_t k = std::min<std::size_t>(std::max<std::size_t>(2, order.size() / 1024), 4096);
@@ -2563,8 +2593,8 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
     // The vector each node is inserted from: the original as given, or, where the stored
     // vector is the original (L2 and inner product, full width, floats kept), the stored
     // one, which preparing again copies exactly. Elsewhere (cosine without originals, whose
-    // normalizing again could move a bit, or codes only), the insertion is as before.
-    const bool batched = storage_.originals() || (!codes_only() && metric_ != Metric::Cosine && indexed_dim() == dim());
+    // normalizing again could move a bit, packed bits, or codes only), the insertion is as before.
+    const bool batched = storage_.originals() || (!codes_only() && metric_ != Metric::Cosine && metric_ != Metric::Hamming && indexed_dim() == dim());
     auto source = [&](NodeId n) {
         return storage_.originals() ? storage_.original(n) : storage_.vectors().get(n).first(dim());
     };

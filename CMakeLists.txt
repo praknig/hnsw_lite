@@ -10,6 +10,7 @@ if(NOT HNSW_LITE_VERSION)
 endif()
 project(hnsw-lite VERSION ${HNSW_LITE_VERSION} LANGUAGES CXX)
 include(GNUInstallDirs)
+include(CheckCXXSourceCompiles)
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -69,8 +70,56 @@ if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
     set_source_files_properties(src/distance_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
     set_source_files_properties(src/distance_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw")
   endif()
+  # Newer instructions, each only if the compiler (and its assembler) knows them: GCC 12 and
+  # Clang 14 for FP16. Without them the library builds and runs the same, with older kernels.
+  if(MSVC)
+    set(HNSW_LITE_VNNI_FLAGS "/arch:AVX512")
+    set(HNSW_LITE_FP16_FLAGS "/arch:AVX512")
+  else()
+    set(HNSW_LITE_VNNI_FLAGS "-mavx512f;-mavx512bw;-mavx512vnni")
+    set(HNSW_LITE_FP16_FLAGS "-mavx512f;-mavx512bw;-mavx512vl;-mavx512dq;-mavx512vpopcntdq;-mavx512fp16")
+  endif()
+  set(CMAKE_REQUIRED_FLAGS "${HNSW_LITE_VNNI_FLAGS}")
+  string(REPLACE ";" " " CMAKE_REQUIRED_FLAGS "${CMAKE_REQUIRED_FLAGS}")
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() { __m512i a = _mm512_setzero_si512(); return _mm512_reduce_add_epi32(_mm512_dpbusd_epi32(a, a, a)); }" HNSW_LITE_COMPILER_AVX512VNNI)
+  string(REPLACE ";" " " CMAKE_REQUIRED_FLAGS "${HNSW_LITE_FP16_FLAGS}")
+  check_cxx_source_compiles("#include <immintrin.h>
+    int main() { __m512h a = _mm512_setzero_ph(); a = _mm512_fmadd_ph(a, a, a);
+      return _mm512_reduce_add_epi32(_mm512_popcnt_epi32(_mm512_castph_si512(a))); }" HNSW_LITE_COMPILER_AVX512FP16)
+  unset(CMAKE_REQUIRED_FLAGS)
+  if(HNSW_LITE_COMPILER_AVX512VNNI)
+    target_sources(hnsw_lite PRIVATE src/distance_avx512vnni.cpp)
+    target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_AVX512VNNI)
+    set_source_files_properties(src/distance_avx512vnni.cpp PROPERTIES COMPILE_OPTIONS "${HNSW_LITE_VNNI_FLAGS}")
+    if(HNSW_LITE_COMPILER_AVX512FP16)
+      target_sources(hnsw_lite PRIVATE src/distance_avx512fp16.cpp)
+      target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_AVX512FP16)
+      set_source_files_properties(src/distance_avx512fp16.cpp PROPERTIES COMPILE_OPTIONS "${HNSW_LITE_FP16_FLAGS}")
+    endif()
+  endif()
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "^(aarch64|arm64|ARM64)$")
   target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_NEON)
+  # DotProd, and FP16 with FHM: only where the system can be asked for them (Linux, macOS).
+  if(NOT MSVC AND (CMAKE_SYSTEM_NAME STREQUAL "Linux" OR APPLE))
+    set(CMAKE_REQUIRED_FLAGS "-march=armv8.2-a+dotprod")
+    check_cxx_source_compiles("#include <arm_neon.h>
+      int main() { int32x4_t a = vdupq_n_s32(0); return vaddvq_s32(vdotq_s32(a, vdupq_n_s8(0), vdupq_n_s8(0))); }" HNSW_LITE_COMPILER_NEON_DOT)
+    set(CMAKE_REQUIRED_FLAGS "-march=armv8.2-a+fp16fml")
+    check_cxx_source_compiles("#include <arm_neon.h>
+      int main() { float16x8_t h = vdupq_n_f16(0); return int(vaddvq_f32(vfmlalq_high_f16(vdupq_n_f32(0), vsubq_f16(h, h), h))); }" HNSW_LITE_COMPILER_NEON_FP16)
+    unset(CMAKE_REQUIRED_FLAGS)
+    if(HNSW_LITE_COMPILER_NEON_DOT)
+      target_sources(hnsw_lite PRIVATE src/distance_neondot.cpp)
+      target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_NEON_DOT)
+      set_source_files_properties(src/distance_neondot.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+dotprod")
+      if(HNSW_LITE_COMPILER_NEON_FP16)
+        target_sources(hnsw_lite PRIVATE src/distance_neonfp16.cpp)
+        target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_NEON_FP16)
+        set_source_files_properties(src/distance_neonfp16.cpp PROPERTIES COMPILE_OPTIONS "-march=armv8.2-a+fp16fml")
+      endif()
+    endif()
+  endif()
 endif()
 
 # Training and codecs must give bit-identical results on every CPU (their output
@@ -122,7 +171,7 @@ if(HNSW_LITE_BUILD_TESTS)
           add_batch bulk records control codec sq8 matryoshka lean review codes_only
           binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
           collection maintenance presets acorn reorder scoring features half facets
-          stress e2e)
+          stress e2e metrics)
   list(TRANSFORM HNSW_LITE_TEST_GROUPS REPLACE "(.+)" "tests/comprehensive/test_\\1.cpp" OUTPUT_VARIABLE HNSW_LITE_TEST_FILES)
   add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
   target_precompile_headers(test_comprehensive PRIVATE tests/comprehensive/helpers.h)  # every file starts with it

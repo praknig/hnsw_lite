@@ -15,7 +15,7 @@
 
 namespace vecdb {
 
-/// A positive relevance from a distance, higher for closer: 1 / (1 + d) for L2,
+/// A positive relevance from a distance, higher for closer: 1 / (1 + d) for L2, L1 and Hamming,
 /// 1 - d / 2 for cosine (in [0, 1]), and the logistic of the dot product for inner
 /// product (distance is minus the dot product).
 inline double relevance_from_distance(float distance, Metric metric) {

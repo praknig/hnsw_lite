@@ -56,7 +56,7 @@ TEST(half, hf02_kernels_match_on_every_instruction_set) {
     std::normal_distribution<float> d(0, 1);
     int checked = 0;
     bool same = true;
-    for (const Isa isa : {Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon}) {
+    for (const Isa isa : {Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon, Isa::Avx512Vnni, Isa::Avx512Fp16, Isa::NeonDot, Isa::NeonFp16}) {
         CodeKernels k;
         try {
             k = get_code_kernels(isa);

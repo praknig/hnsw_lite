@@ -61,14 +61,6 @@ struct Usage : std::runtime_error {
     using std::runtime_error::runtime_error;
 };
 
-const char* metric_name(Metric m) {
-    switch (m) {
-        case Metric::L2: return "l2";
-        case Metric::InnerProduct: return "inner product";
-        default: return "cosine";
-    }
-}
-
 const char* codec_name(CodecKind c) {
     switch (c) {
         case CodecKind::None: return "none";

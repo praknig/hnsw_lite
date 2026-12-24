@@ -289,7 +289,7 @@ TEST(codec, q0_15_code_kernels_match_plain_cpp) {
     std::vector<std::uint8_t> c(150);
     const CodeKernels plain = get_code_kernels(Isa::Scalar);
     long compared = 0, wrong = 0;
-    for (Isa isa : {Isa::Avx2, Isa::Avx512, Isa::Neon}) {
+    for (Isa isa : {Isa::Avx2, Isa::Avx512, Isa::Neon, Isa::Avx512Vnni, Isa::Avx512Fp16, Isa::NeonDot, Isa::NeonFp16}) {
         if (!isa_supported(isa)) continue;
         const CodeKernels k = get_code_kernels(isa);
         for (std::size_t n = 0; n <= 130; ++n) {
@@ -334,7 +334,7 @@ TEST(codec, q0_17_integer_sq8_kernels_are_exact) {
     std::vector<std::uint8_t> c(210);
     const CodeKernels plain = get_code_kernels(Isa::Scalar);
     long compared = 0, wrong = 0;
-    for (Isa isa : {Isa::Avx2, Isa::Avx512, Isa::Neon}) {
+    for (Isa isa : {Isa::Avx2, Isa::Avx512, Isa::Neon, Isa::Avx512Vnni, Isa::Avx512Fp16, Isa::NeonDot, Isa::NeonFp16}) {
         if (!isa_supported(isa)) continue;
         const CodeKernels k = get_code_kernels(isa);
         for (std::size_t n = 0; n <= 200; ++n)
@@ -462,7 +462,7 @@ TEST(codec, q0_16_binary_kernel_bit_order) {
     // Exactly the set bits count, bit j being c[j / 8] >> (j % 8): one bit at a time.
     std::vector<float> w(64);
     for (std::size_t j = 0; j < 64; ++j) w[j] = float(j + 1);
-    for (Isa isa : {Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon}) {
+    for (Isa isa : {Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon, Isa::Avx512Vnni, Isa::Avx512Fp16, Isa::NeonDot, Isa::NeonFp16}) {
         if (!isa_supported(isa)) continue;
         const CodeKernels k = get_code_kernels(isa);
         bool exact = true;

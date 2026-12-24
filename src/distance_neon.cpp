@@ -70,6 +70,30 @@ float ip_neon(const float* a, const float* b, std::size_t n) { return -dot(a, b,
 /// Cosine distance for normalized vectors: 1 - (a . b).
 float cos_neon(const float* a, const float* b, std::size_t n) { return 1.0f - dot(a, b, n); }
 
+/// Sum of |a[i] - b[i]|.
+float l1_neon(const float* a, const float* b, std::size_t n) {
+    float32x4_t s0 = vdupq_n_f32(0.0f), s1 = s0, s2 = s0, s3 = s0;
+    std::size_t i = 0;
+    for (; i + 16 <= n; i += 16) {
+        s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+        s1 = vaddq_f32(s1, vabdq_f32(vld1q_f32(a + i + 4), vld1q_f32(b + i + 4)));
+        s2 = vaddq_f32(s2, vabdq_f32(vld1q_f32(a + i + 8), vld1q_f32(b + i + 8)));
+        s3 = vaddq_f32(s3, vabdq_f32(vld1q_f32(a + i + 12), vld1q_f32(b + i + 12)));
+    }
+    for (; i < n; i += 4) s0 = vaddq_f32(s0, vabdq_f32(vld1q_f32(a + i), vld1q_f32(b + i)));
+    return vaddvq_f32(vaddq_f32(vaddq_f32(s0, s1), vaddq_f32(s2, s3)));
+}
+
+/// The number of bits that differ: counted per byte (cnt), widened and summed.
+float hamming_neon(const float* a, const float* b, std::size_t n) {
+    uint64x2_t acc = vdupq_n_u64(0);
+    for (std::size_t i = 0; i < n; i += 4) {
+        const uint8x16_t x = veorq_u8(vreinterpretq_u8_f32(vld1q_f32(a + i)), vreinterpretq_u8_f32(vld1q_f32(b + i)));
+        acc = vpadalq_u32(acc, vpaddlq_u16(vpaddlq_u8(vcntq_u8(x))));
+    }
+    return static_cast<float>(vgetq_lane_u64(acc, 0) + vgetq_lane_u64(acc, 1));
+}
+
 
 float sq8_l2_neon(const float* t, const float* s, const std::uint8_t* c, std::size_t n) {
     float32x4_t acc = vdupq_n_f32(0.0f);

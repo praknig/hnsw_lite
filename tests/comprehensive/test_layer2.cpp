@@ -6,7 +6,7 @@
 
 namespace {
 
-const Isa kIsas[] = {Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon};
+const Isa kIsas[] = {Isa::Scalar, Isa::Avx2, Isa::Avx512, Isa::Neon, Isa::Avx512Vnni, Isa::Avx512Fp16, Isa::NeonDot, Isa::NeonFp16};
 
 /// Double-precision reference distance, plus the size of the summed terms
 /// (which sets the acceptable float rounding error).
@@ -62,6 +62,10 @@ TEST(layer2, dispatch_isa_names) {
     CHECK(std::strcmp(isa_name(Isa::Avx2), "avx2") == 0);
     CHECK(std::strcmp(isa_name(Isa::Avx512), "avx512") == 0);
     CHECK(std::strcmp(isa_name(Isa::Neon), "neon") == 0);
+    CHECK(std::strcmp(isa_name(Isa::Avx512Vnni), "avx512_vnni") == 0);
+    CHECK(std::strcmp(isa_name(Isa::Avx512Fp16), "avx512_fp16") == 0);
+    CHECK(std::strcmp(isa_name(Isa::NeonDot), "neon_dotprod") == 0);
+    CHECK(std::strcmp(isa_name(Isa::NeonFp16), "neon_fp16") == 0);
 }
 
 TEST(layer2, dispatch_metrics_differ) {

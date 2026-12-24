@@ -207,7 +207,7 @@ auto guarded_load(Load&& load) {
 
 Metric read_metric(Reader& r) {
     const auto m = r.get<std::uint32_t>();
-    if (m > static_cast<std::uint32_t>(Metric::Cosine)) throw FormatError("unknown metric");
+    if (m > static_cast<std::uint32_t>(kLastMetric)) throw FormatError("unknown metric");
     return static_cast<Metric>(m);
 }
 
@@ -437,6 +437,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
         for (std::uint64_t i = 0; i < n; ++i) {
             const auto id = r.get<std::uint64_t>();
             if (values) r.get_floats(v.data(), stored);  // codes only: v stays zero, and is not stored
+            if (metric == Metric::Hamming && !valid_packed_bits(v.data(), dim)) throw FormatError("a stored vector does not hold packed bits");
             if (has_original) r.get_floats(original.data(), dim);
             index->ids_.add(id);  // a repeated user ID throws (and becomes a FormatError)
             index->vectors_.add(v);
@@ -465,6 +466,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
             ivf.probes = static_cast<std::size_t>(r.get<std::uint64_t>());
             ivf.train_after = static_cast<std::size_t>(r.get<std::uint64_t>());
             validate(ivf);  // invalid settings become a FormatError (see guarded_load)
+            if (metric == Metric::Hamming && ivf.lists > 0) throw FormatError("a Hamming index cannot have an inverted file");
             index->ivf_ = ivf;
             const auto trained = r.get<std::uint8_t>();
             if (trained > 1 || (trained == 1 && ivf.lists == 0)) throw FormatError("invalid inverted-file training flag");
@@ -630,6 +632,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
             if (is_removed > 1) throw FormatError("invalid removed flag");
             const int level = r.get<std::uint8_t>();
             if (values) r.get_floats(v.data(), stored);  // codes only: v stays zero, and is not stored
+            if (metric == Metric::Hamming && !valid_packed_bits(v.data(), dim)) throw FormatError("a stored vector does not hold packed bits");
             if (has_original) r.get_floats(original.data(), dim);
             const std::span<const float> as_given = has_original ? std::span<const float>(original) : std::span<const float>(v);
             if (is_removed) {

@@ -341,9 +341,11 @@ jobs:
         run: |
           mkdir -p shard-out
           : > shard-out/missing-isa-${{ matrix.shard }}.txt
-          for isa in avx512f avx2; do
+          for isa in avx512f avx2 avx512_vnni avx512_fp16; do
             if ! grep -qw "$isa" /proc/cpuinfo; then
-              echo "src/distance_${isa%f}.cpp" >> shard-out/missing-isa-${{ matrix.shard }}.txt
+              file=$isa  # avx512f is distance_avx512.cpp; the others drop the underscore
+              [ "$isa" = avx512f ] && file=avx512
+              echo "src/distance_${file//_/}.cpp" >> shard-out/missing-isa-${{ matrix.shard }}.txt
             fi
           done
           gcovr -r . build \

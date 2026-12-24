@@ -646,11 +646,16 @@ private:
         const std::vector<float>* table = nullptr;
         const std::uint8_t* codes = nullptr;
         std::size_t code_size = 0;
+        const HalfCodec* half = nullptr;       // Path::Codes on a CPU that computes in float16: the codec,
+        const std::uint16_t* pair = nullptr;   // and the query as float16 (HalfCodec::distance_pair)
+        float code_distance(const std::uint8_t* code) const {  // Path::Codes and Path::Direct
+            if (pair) return half->distance_pair(pair, code);
+            return path == Path::Direct ? codec->distance_direct(query, code) : codec->distance(*table, code);
+        }
         const HnswIndex* index = nullptr;      // Path::Decoded: through distance_to()
         float operator()(NodeId n) const {
             if (path == Path::Vectors) return index_distance(fn(query, vectors->row_unchecked(n), stride), cosine);
-            if (path == Path::Codes) return codec->distance(*table, codes + std::size_t(n) * code_size);
-            if (path == Path::Direct) return codec->distance_direct(query, codes + std::size_t(n) * code_size);
+            if (path == Path::Codes || path == Path::Direct) return code_distance(codes + std::size_t(n) * code_size);
             return index->distance_to(query, n);
         }
     };

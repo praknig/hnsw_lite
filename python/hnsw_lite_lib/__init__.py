@@ -54,7 +54,7 @@ __version__ = "0.4.1"
 # ---------------------------------------------------------------- names
 
 _METRICS = {"l2": Metric.L2, "euclidean": Metric.L2, "ip": Metric.INNER_PRODUCT, "inner_product": Metric.INNER_PRODUCT,
-            "dot": Metric.INNER_PRODUCT, "cosine": Metric.COSINE}
+            "dot": Metric.INNER_PRODUCT, "cosine": Metric.COSINE, "l1": Metric.L1, "manhattan": Metric.L1, "hamming": Metric.HAMMING}
 _PRESETS = {"balanced": Preset.BALANCED, "high_recall": Preset.HIGH_RECALL, "low_memory": Preset.LOW_MEMORY}
 _DURABILITY = {"buffered": Durability.BUFFERED, "grouped": Durability.GROUPED, "synced": Durability.SYNCED}
 _MAINTENANCE = {"manual": Maintenance.MANUAL, "background": Maintenance.BACKGROUND}

@@ -15,6 +15,32 @@
 
 namespace vecdb {
 
+namespace {
+/// Sum of |query[j] - value j|, the values produced block by block by
+/// decode(first, count, out): decoding vectorizes well, and L1 has a SIMD kernel, so codecs
+/// need no kernels of their own for it.
+template <class Decode>
+float l1_in_blocks(const float* query, std::size_t n, Decode&& decode) {
+    static const DistanceFn l1 = get_distance(Metric::L1);  // GCOVR_EXCL_BR_LINE: one-time initialization guard
+    constexpr std::size_t kBlock = 128;  // a multiple of 16, as the kernel needs
+    alignas(64) float x[kBlock], q[kBlock];
+    float sum = 0;
+    for (std::size_t b = 0; b < n; b += kBlock) {
+        const std::size_t m = std::min(kBlock, n - b);
+        decode(b, m, x);
+        if (m == kBlock) {
+            sum += l1(query + b, x, kBlock);
+        } else {  // the last block: zeros after it, on both sides
+            std::copy_n(query + b, m, q);
+            std::fill(q + m, q + kBlock, 0.0f);
+            std::fill(x + m, x + kBlock, 0.0f);
+            sum += l1(q, x, kBlock);
+        }
+    }
+    return sum;
+}
+}  // namespace
+
 void SQ8Codec::train(std::span<const float> sample) {
     const std::size_t d = dim();
     if (sample.empty() || sample.size() % d != 0) throw std::invalid_argument("SQ8: sample must hold whole vectors, at least one");
@@ -68,6 +94,8 @@ void SQ8Codec::prepare(std::span<const float> query, std::vector<float>& table) 
         // |q - (min + c * step)|^2 = sum ((q - min) - c * step)^2
         table.resize(d);
         for (std::size_t j = 0; j < d; ++j) table[j] = query[j] - min_[j];
+    } else if (metric() == Metric::L1) {
+        table.assign(query.begin(), query.end());
     } else {
         // q . (min + c * step) = sum q * min + sum (q * step) * c. The weights q * step
         // are quantized to integers in [-63, 63] with one scale per query, so the sum
@@ -106,6 +134,13 @@ float SQ8Codec::distance(const std::vector<float>& table, const std::uint8_t* co
         // float's range: infinity (found by a4 in a build using the plain kernel).
         const float l2 = kernels_.sq8_l2(table.data(), step_.data(), code, d);  // SIMD where available
         return std::isnan(l2) ? std::numeric_limits<float>::infinity() : l2;  // GCOVR_EXCL_BR_LINE: CPU-dependent (the plain kernel only)
+    }
+    if (metric() == Metric::L1) {
+        const float* const lo = min_.data();
+        const float* const step = step_.data();
+        return l1_in_blocks(table.data(), d, [&](std::size_t b, std::size_t m, float* x) {
+            for (std::size_t j = 0; j < m; ++j) x[j] = lo[b + j] + float(code[b + j]) * step[b + j];
+        });
     }
     const auto* w8 = reinterpret_cast<const std::int8_t*>(table.data() + 4);
     double numbers[2];  // the constant and the scale (see prepare)
@@ -176,6 +211,9 @@ void BinaryCodec::prepare(std::span<const float> query, std::vector<float>& tabl
         if (metric() == Metric::L2) {
             c0 = (query[j] - low) * (query[j] - low);
             c1 = (query[j] - high(j)) * (query[j] - high(j));
+        } else if (metric() == Metric::L1) {
+            c0 = std::fabs(query[j] - low);
+            c1 = std::fabs(query[j] - high(j));
         } else {
             c0 = -query[j] * low;  // negative dot product
             c1 = -query[j] * high(j);
@@ -271,7 +309,9 @@ void PQCodec::prepare(std::span<const float> query, std::vector<float>& table) c
             const float* x = centroids_.data() + b * centroids_count_ + c * pd;
             float share = 0;
             for (std::size_t j = 0; j < pd; ++j)
-                share += metric() == Metric::L2 ? (query[b + j] - x[j]) * (query[b + j] - x[j]) : -query[b + j] * x[j];
+                share += metric() == Metric::L2   ? (query[b + j] - x[j]) * (query[b + j] - x[j])
+                         : metric() == Metric::L1 ? std::fabs(query[b + j] - x[j])
+                                                  : -query[b + j] * x[j];
             table[p * 256 + c] = share;
         }
     }
@@ -332,8 +372,25 @@ float HalfCodec::distance_direct(const float* query, const std::uint8_t* code) c
     // are 2-byte aligned.
     const auto* c = reinterpret_cast<const std::uint16_t*>(code);
     const bool f16 = kind_ == CodecKind::F16;
+    if (metric() == Metric::L1)
+        return l1_in_blocks(query, dim(), [&](std::size_t b, std::size_t m, float* x) { (f16 ? kernels_.f16_decode : kernels_.bf16_decode)(c + b, x, m); });
     if (metric() == Metric::L2) return f16 ? kernels_.f16_l2(query, c, dim()) : kernels_.bf16_l2(query, c, dim());
     const float dot = f16 ? kernels_.f16_dot(query, c, dim()) : kernels_.bf16_dot(query, c, dim());
+    return metric() == Metric::Cosine ? 1.0f - dot : -dot;
+}
+
+bool HalfCodec::prepare_pair(std::span<const float> query, std::vector<std::uint16_t>& half) const {
+    for (const float x : query)
+        if (std::fabs(x) > kF16Max) return false;
+    half.resize(query.size());
+    for (std::size_t j = 0; j < query.size(); ++j) half[j] = float_to_f16(query[j]);
+    return true;
+}
+
+float HalfCodec::distance_pair(const std::uint16_t* query, const std::uint8_t* code) const {
+    const auto* c = reinterpret_cast<const std::uint16_t*>(code);  // 2-byte aligned (see distance_direct)
+    if (metric() == Metric::L2) return kernels_.f16_pair_l2(query, c, dim());
+    const float dot = kernels_.f16_pair_dot(query, c, dim());
     return metric() == Metric::Cosine ? 1.0f - dot : -dot;
 }
 
@@ -367,7 +424,9 @@ void walsh_hadamard(float* x, std::size_t n) {
 }
 }  // namespace
 
-RaBitQCodec::RaBitQCodec(std::size_t dim, Metric metric) : VectorCodec(dim, metric), block_(largest_power_of_two(dim)) {}
+RaBitQCodec::RaBitQCodec(std::size_t dim, Metric metric) : VectorCodec(dim, metric), block_(largest_power_of_two(dim)) {
+    if (metric == Metric::L1) throw std::invalid_argument("RaBitQ estimates angles: it does not support Metric::L1");
+}
 
 std::vector<float> RaBitQCodec::state() const {
     std::vector<float> s(centroid_);
@@ -537,6 +596,7 @@ float RaBitQCodec::distance(const std::vector<float>& table, const std::uint8_t*
 }
 
 std::unique_ptr<VectorCodec> make_codec(CodecKind kind, std::size_t dim, Metric metric, std::size_t pq_subspaces) {
+    if (kind != CodecKind::None && metric == Metric::Hamming) throw std::invalid_argument("Metric::Hamming stores one bit per dimension: it takes no codec");
     switch (kind) {
         case CodecKind::None: return nullptr;
         case CodecKind::SQ8: return std::make_unique<SQ8Codec>(dim, metric);

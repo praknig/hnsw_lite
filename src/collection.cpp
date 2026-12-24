@@ -195,6 +195,7 @@ Collection::Prepared Collection::prepare_keyed(const Document& d, std::optional<
         if (d.vector.size() != options_.dim) throw std::invalid_argument("Collection: vector has the wrong dimension");
         for (const float x : d.vector)
             if (!std::isfinite(x)) throw std::invalid_argument("Collection: vector contains NaN or infinity");
+            else if (options_.metric == Metric::Hamming && x != 0.0f && x != 1.0f) throw std::invalid_argument("Collection: Hamming vectors must hold only 0 and 1");
         p.parts |= kPartVector;
         p.vector = d.vector;
     }
@@ -733,6 +734,7 @@ std::vector<CollectionHit> Collection::recommend(const Recommend& r, std::size_t
         const double v = neg.empty() ? pos[j] : 2.0 * pos[j] - neg[j];  // away from the negatives
         constexpr double kMax = double(std::numeric_limits<float>::max());
         q.vector[j] = static_cast<float>(std::clamp(v, -kMax, kMax));  // finite: 2 max - (-max) would overflow a float
+        if (options_.metric == Metric::Hamming) q.vector[j] = v > 0.5 ? 1.0f : 0.0f;  // each bit by majority
     }
     check_query(q, o);
     // The examples take places in the ranking: ask for that many more, then drop them.
@@ -966,7 +968,7 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
     if (dim > persist::kMaxDim) throw FormatError("collection: invalid dimension");
     o.dim = static_cast<std::size_t>(dim);
     const std::uint32_t metric = r.get<std::uint32_t>();
-    if (metric > 2) throw FormatError("collection: unknown metric");
+    if (metric > static_cast<std::uint32_t>(kLastMetric)) throw FormatError("collection: unknown metric");
     o.metric = static_cast<Metric>(metric);
     const std::uint8_t text = r.get<std::uint8_t>(), sparse = r.get<std::uint8_t>(), store = r.get<std::uint8_t>();
     if (text > 1 || sparse > 1 || store > 1) throw FormatError("collection: invalid flags");

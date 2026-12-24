@@ -37,6 +37,27 @@ float ip_neon(const float* a, const float* b, std::size_t n);
 float cos_neon(const float* a, const float* b, std::size_t n);
 
 
+// L1: the sum of |a[i] - b[i]|. Hamming: the number of bits that differ between two rows,
+// whatever they hold (packed bits: see distance.h).
+#define VECDB_L1_HAMMING_KERNELS(isa)                                 \
+    float l1_##isa(const float* a, const float* b, std::size_t n);    \
+    float hamming_##isa(const float* a, const float* b, std::size_t n);
+VECDB_L1_HAMMING_KERNELS(scalar)
+VECDB_L1_HAMMING_KERNELS(avx2)
+VECDB_L1_HAMMING_KERNELS(avx512)
+VECDB_L1_HAMMING_KERNELS(neon)
+#undef VECDB_L1_HAMMING_KERNELS
+
+// Newer instructions (see Isa): the kernels they replace, with the same results, except the
+// float16 pairs (both sides float16; see CodeKernels).
+std::int32_t sq8_dot_i8_avx512vnni(const std::int8_t* w, const std::uint8_t* c, std::size_t n);
+float hamming_avx512popcnt(const float* a, const float* b, std::size_t n);
+float f16_pair_l2_avx512fp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+float f16_pair_dot_avx512fp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+std::int32_t sq8_dot_i8_neondot(const std::int8_t* w, const std::uint8_t* c, std::size_t n);
+float f16_pair_l2_neonfp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+float f16_pair_dot_neonfp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+
 // Code distances (codec.h), each with the same four versions:
 //   sq8_l2:   sum over j of (t[j] - c[j] * s[j])^2   (SQ8, L2)
 //   sq8_dot:  sum over j of w[j] * c[j]              (SQ8, inner product and cosine)

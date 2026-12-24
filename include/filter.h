@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "distance.h"
 #include "id_map.h"
 #include "metadata.h"
 
@@ -630,11 +631,13 @@ PlanDecision plan_search(std::size_t capacity, std::size_t live, const Eligibili
 /// Checks a batch of queries stored back to back (`dim` floats each) before any
 /// work: throws std::invalid_argument if the size is not a multiple of `dim`
 /// or any value is NaN or infinite. Returns the number of queries.
-inline std::size_t validate_batch(std::span<const float> queries, std::size_t dim) {
+inline std::size_t validate_batch(std::span<const float> queries, std::size_t dim, Metric metric = Metric::L2) {
     if (queries.size() % dim != 0) throw std::invalid_argument("query buffer size is not a multiple of the dimension");
     for (std::size_t i = 0; i < queries.size(); ++i)
         if (!std::isfinite(queries[i]))
             throw std::invalid_argument("query " + std::to_string(i / dim) + " contains NaN or infinity");
+        else if (metric == Metric::Hamming && queries[i] != 0.0f && queries[i] != 1.0f)
+            throw std::invalid_argument("query " + std::to_string(i / dim) + ": Hamming vectors must hold only 0 and 1");
     return queries.size() / dim;
 }
 

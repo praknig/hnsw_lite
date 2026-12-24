@@ -17,11 +17,12 @@ FlatIndex::FlatIndex(std::size_t dim, Metric metric, Schema schema, Quantization
     : input_dim_(dim),
       metric_(metric),
       distance_(get_distance(metric)),
-      vectors_(vecdb::indexed_dim(quantization, dim)),  // checks the truncation
+      vectors_(stored_dim(quantization, metric, dim)),  // checks the truncation
       metadata_(std::move(schema)),
-      scratch_(vecdb::indexed_dim(quantization, dim)) {
+      scratch_(stored_dim(quantization, metric, dim)) {
     validate(quantization);
     validate(ivf);
+    if (metric == Metric::Hamming && ivf.lists > 0) throw std::invalid_argument("Metric::Hamming does not support an inverted file");
     quant_ = quantization;
     ivf_ = ivf;
     if (keeps_originals(quant_, metric, dim)) originals_.emplace(dim);  // keep the vectors as given
@@ -199,6 +200,11 @@ std::vector<float> FlatIndex::read_back(NodeId slot) const {
     if (originals_) {
         const auto v = originals_->get(slot);
         return std::vector<float>(v.begin(), v.end());
+    }
+    if (metric_ == Metric::Hamming) {
+        std::vector<float> bits(dim());
+        unpack_bits(vectors_.get(slot).data(), bits);
+        return bits;
     }
     return stored_copy(slot);
 }
@@ -774,7 +780,7 @@ std::vector<std::vector<SearchResult>> FlatIndex::search_batch(std::span<const f
                                                                std::size_t threads,
                                                                const SearchOptions& options) const {
     const auto guard = lock_.read();
-    const std::size_t nq = validate_batch(queries, dim());  // every query checked before any work
+    const std::size_t nq = validate_batch(queries, dim(), metric_);  // every query checked before any work
     std::optional<CompiledFilter> compiled;
     const Eligibility eligible = eligibility(options, compiled);
     std::vector<std::vector<SearchResult>> results(nq);

@@ -9,7 +9,10 @@
  *
  * Works for any n (no multiple-of-16 requirement).
  */
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <cstring>
 
 #include "half.h"
 #include "kernels.h"
@@ -44,6 +47,26 @@ float ip_scalar(const float* a, const float* b, std::size_t n) { return -dot(a, 
 
 /// Cosine distance for normalized vectors: 1 - (a . b).
 float cos_scalar(const float* a, const float* b, std::size_t n) { return 1.0f - dot(a, b, n); }
+
+/// Sum of |a[i] - b[i]|.
+float l1_scalar(const float* a, const float* b, std::size_t n) {
+    float sum = 0.0f;
+    for (std::size_t i = 0; i < n; ++i) sum += std::fabs(a[i] - b[i]);
+    return sum;
+}
+
+/// The number of bits that differ. Exact: a float holds every count up to 2^24, and a row
+/// holds at most 2^24 packed dimensions.
+float hamming_scalar(const float* a, const float* b, std::size_t n) {
+    std::uint64_t bits = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        std::uint32_t x, y;
+        std::memcpy(&x, a + i, 4);
+        std::memcpy(&y, b + i, 4);
+        bits += static_cast<std::uint64_t>(std::popcount(x ^ y));
+    }
+    return static_cast<float>(bits);
+}
 
 
 float sq8_l2_scalar(const float* t, const float* s, const std::uint8_t* c, std::size_t n) {

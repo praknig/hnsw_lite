@@ -9,8 +9,10 @@
  * builds a small table from the query once, and distance() compares that table
  * with one code. Distances follow the library's conventions, so they are
  * directly comparable with full-precision ones: squared distance for L2,
- * negative dot product for inner product, and 1 - dot product for cosine (whose
- * vectors are normalized before encoding).
+ * negative dot product for inner product, 1 - dot product for cosine (whose
+ * vectors are normalized before encoding), and the sum of absolute differences for L1
+ * (every codec but RaBitQ, whose estimator is for angles). Hamming takes no codec: its
+ * vectors are bits already.
  *
  * Encoding is deterministic: the same training data gives the same codes on
  * every CPU and compiler (codec.cpp is built without floating-point
@@ -24,6 +26,7 @@
 #include <stdexcept>
 #include <vector>
 
+#include "common.h"
 #include "distance.h"
 
 namespace vecdb {
@@ -85,6 +88,17 @@ inline bool keeps_originals(const QuantizationParams& q, Metric metric, std::siz
 inline std::size_t indexed_dim(const QuantizationParams& q, std::size_t dim) {
     if (q.truncate_to > dim) throw std::invalid_argument("QuantizationParams::truncate_to exceeds the dimension");
     return q.truncate_to == 0 ? dim : q.truncate_to;
+}
+
+/// The floats an index stores for each vector: indexed_dim(), or for Metric::Hamming the
+/// packed bits (packed_bits_dim()). Throws std::invalid_argument for settings Hamming does
+/// not support: its vectors are one bit per dimension already, so there is no codec, and no
+/// truncation.
+inline std::size_t stored_dim(const QuantizationParams& q, Metric metric, std::size_t dim) {
+    if (metric != Metric::Hamming) return indexed_dim(q, dim);
+    if (q.codec != CodecKind::None) throw std::invalid_argument("Metric::Hamming stores one bit per dimension: it takes no codec");
+    if (indexed_dim(q, dim) != dim) throw std::invalid_argument("Metric::Hamming does not support truncate_to");
+    return packed_bits_dim(checked_dim(dim));
 }
 
 /// An inverted file (IVF) for FlatIndex: k-means divides the vectors into
@@ -353,6 +367,17 @@ public:
     /// Whether `code` (code_size() bytes) holds only finite values: false for the bit
     /// patterns of infinity and NaN, which a damaged file could contain.
     bool finite(const std::uint8_t* code) const;
+
+    /// Whether this CPU computes in float16 (Isa::Avx512Fp16, Isa::NeonFp16) and the codec
+    /// and metric can use it: then distance_pair() is a faster, slightly less precise
+    /// distance_direct(), for choosing candidates.
+    bool has_pair() const {
+        return kind_ == CodecKind::F16 && metric() != Metric::L1 && (metric() == Metric::L2 ? kernels_.f16_pair_l2 : kernels_.f16_pair_dot) != nullptr;
+    }
+    /// The query as float16 for distance_pair(). False, and nothing to use, if a value does
+    /// not fit float16.
+    bool prepare_pair(std::span<const float> query, std::vector<std::uint16_t>& half) const;
+    float distance_pair(const std::uint16_t* query, const std::uint8_t* code) const;
 
 private:
     CodecKind kind_;

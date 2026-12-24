@@ -6,8 +6,12 @@
  *  - L2:           sum of squared differences (no square root; ranking is the same).
  *  - InnerProduct: -(a . b), so a larger dot product gives a smaller distance.
  *  - Cosine:       1 - (a . b). Vectors MUST be normalized first (see normalize()).
+ *  - L1:           sum of absolute differences (Manhattan distance).
+ *  - Hamming:      the number of bits that differ. Vectors MUST be packed first
+ *                  (see pack_bits()): the kernels compare rows of bits, not floats.
  *
- * Each distance exists in several versions (Isa): Scalar, AVX2, AVX-512, NEON.
+ * Each distance exists in several versions (Isa): Scalar, AVX2, AVX-512, NEON, and
+ * levels with newer instructions that replace some of the kernels of those.
  * get_distance(metric) picks the fastest version this CPU supports, once.
  *
  * Input rules for every DistanceFn:
@@ -18,14 +22,27 @@
 #include <cstddef>
 #include <cstdint>
 #include <span>
+#include <vector>
 
 namespace vecdb {
 
-/// Which distance to compute.
-enum class Metric { L2, InnerProduct, Cosine };
+/// Which distance to compute. The values are saved in index files: only append.
+///
+/// Hamming compares binary vectors, given as dim() values that are each 0 or 1 (anything
+/// else is refused). They are stored packed, 24 dimensions per 4 bytes (see pack_bits()).
+enum class Metric { L2, InnerProduct, Cosine, L1, Hamming };
 
-/// Which instruction set a kernel uses.
-enum class Isa { Scalar, Avx2, Avx512, Neon };
+/// The metric with the highest value: loaders refuse anything above it.
+inline constexpr Metric kLastMetric = Metric::Hamming;
+
+/// Which instruction set a kernel uses. The last four extend an earlier one: they have its
+/// kernels, with those that newer instructions make faster replaced.
+///  - Avx512Vnni: Avx512, and SQ8 dot products with vpdpbusd (Cascade Lake, Zen 4 and later).
+///  - Avx512Fp16: Avx512Vnni, and Hamming with vpopcntd, float16 pairs in float16
+///    arithmetic (Sapphire Rapids and later).
+///  - NeonDot: Neon, and SQ8 dot products with udot/sdot (ARMv8.2 DotProd).
+///  - NeonFp16: NeonDot, and float16 pairs with fmlal (ARMv8.2 FP16 and FHM).
+enum class Isa { Scalar, Avx2, Avx512, Neon, Avx512Vnni, Avx512Fp16, NeonDot, NeonFp16 };
 
 /// Shape of every distance kernel: two vectors of n floats in, one distance out.
 using DistanceFn = float (*)(const float* a, const float* b, std::size_t n);
@@ -43,8 +60,39 @@ bool isa_supported(Isa isa);
 /// The version get_distance(metric) uses: the fastest supported one.
 Isa active_isa();
 
-/// Human-readable name: "scalar", "avx2", "avx512" or "neon".
+/// Human-readable name: "scalar", "avx2", "avx512", "neon", "avx512_vnni",
+/// "avx512_fp16", "neon_dotprod" or "neon_fp16".
 const char* isa_name(Isa isa);
+
+/// Human-readable name: "l2", "inner_product", "cosine", "l1" or "hamming".
+const char* metric_name(Metric metric);
+
+/// Binary vectors (Metric::Hamming) are stored in rows of floats like every other vector,
+/// this many dimensions in each float.
+///
+/// Why 24 and not 32: the bits go into the sign and the 23 mantissa bits of a float whose
+/// exponent is fixed, so every stored value is an ordinary finite number (1 to 2 in
+/// magnitude). Storage, files, logs and checks then need no special case: a row with bits in all 32
+/// positions would hold NaN patterns, which compare unequal to themselves and are refused
+/// everywhere. The fixed bits are equal in every row, so they never count as different.
+inline constexpr std::size_t kBitsPerFloat = 24;
+
+/// The floats that hold `dim` packed bits.
+constexpr std::size_t packed_bits_dim(std::size_t dim) { return dim / kBitsPerFloat + (dim % kBitsPerFloat != 0); }
+
+/// Packs `v`, each value 0 or 1, into packed_bits_dim(v.size()) floats at `out`. Throws
+/// std::invalid_argument for any other value, before writing anything.
+void pack_bits(std::span<const float> v, float* out);
+/// The inverse: out.size() values, each 0 or 1.
+void unpack_bits(const float* packed, std::span<float> out);
+/// Whether every float in `packed` is one pack_bits() could have written for `dim`
+/// dimensions (loaders check this: any other value would distort distances).
+bool valid_packed_bits(const float* packed, std::size_t dim);
+/// Binary embeddings as they usually arrive, 8 dimensions per byte: `dim` values, each 0
+/// or 1, ready for an index with Metric::Hamming. The first dimension is the byte's highest
+/// bit, as numpy.packbits and most models write them (`low_bit_first`: the lowest).
+/// Throws std::invalid_argument unless `bytes` holds exactly (dim + 7) / 8 bytes.
+std::vector<float> bits_from_bytes(std::span<const std::uint8_t> bytes, std::size_t dim, bool low_bit_first = false);
 
 /// Scales `v` to length 1, in place. A zero vector is left unchanged.
 /// Call this before storing vectors (and on queries) when using Metric::Cosine.
@@ -70,6 +118,13 @@ struct CodeKernels {
     /// [-63, 63] (so pairs of products never saturate 16 bits). Exact: the same result
     /// on every instruction set.
     std::int32_t (*sq8_dot_i8)(const std::int8_t* w, const std::uint8_t* c, std::size_t n);
+    /// Both sides float16 (a query rounded to float16 as well): squared L2 and dot product.
+    /// nullptr unless the CPU computes in float16 (Isa::Avx512Fp16, Isa::NeonFp16), where
+    /// they are faster than f16_l2 and f16_dot; there is no other reason to use them. On
+    /// x86 the sums are kept in float16, so results are approximate (relative error about
+    /// 1e-3): searches use them to choose candidates, and f16_l2 or f16_dot for distances.
+    float (*f16_pair_l2)(const std::uint16_t* a, const std::uint16_t* b, std::size_t n) = nullptr;
+    float (*f16_pair_dot)(const std::uint16_t* a, const std::uint16_t* b, std::size_t n) = nullptr;
 };
 
 /// The fastest code kernels this CPU supports (the same choice as get_distance).
