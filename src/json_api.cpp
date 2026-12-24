@@ -152,11 +152,6 @@ Filter condition(const std::string& field, const std::string& op, const Value& v
     throw std::invalid_argument(what + ": unknown operator; expected $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $has, $has_any, $has_all or $exists");
 }
 
-/// "a" or 7: a document by key or by ID.
-struct Name {
-    std::optional<std::string> key;
-    std::uint64_t id = 0;
-};
 Name name_of(const Value& v, const std::string& what) {
     if (v.is_string()) return {v.string(what), 0};
     if (!v.is_number()) throw std::invalid_argument(what + ": expected an integer of 0 or more, or a string key");
@@ -207,13 +202,12 @@ std::map<std::string, std::vector<float>> named_vectors(const Value& v, const st
 
 std::int64_t date_or_ms(const Value& v, const std::string& what) { return v.is_string() ? parse_date(v.string(what)) : v.integer(what); }
 
-struct Given {
-    Name name;
-    Document document;
-};
-Given document(const Value& v, const std::string& what, const Schema& schema) {
+Given read_document(const Value& v, const std::string& what, const Schema& schema) {
     Members m(v, what);
-    Given g{name_of(m.need("id"), m.at("id")), {}};
+    // By "key" (as documents are returned: "id" is then the number that belongs to it) or "id".
+    const Value* key = m.take("key");
+    const Value* id = key ? m.take("id") : &m.need("id");
+    Given g{key ? Name{key->string(m.at("key")), 0} : name_of(*id, m.at("id")), {}};
     if (const Value* x = m.take("vector")) g.document.vector = x->floats(m.at("vector"));
     m.get("text", g.document.text);
     if (const Value* x = m.take("sparse")) g.document.sparse = sparse(*x, m.at("sparse"));
@@ -586,9 +580,9 @@ std::string write_documents(Collection& c, Members& m, const char* what, bool re
     // Everything is read before anything is stored.
     const Schema schema = c.schema();
     std::vector<Given> given;
-    if (one) given.push_back(document(*one, m.at("document"), schema));
+    if (one) given.push_back(read_document(*one, m.at("document"), schema));
     else
-        for (std::size_t i = 0; i < many->size(); ++i) given.push_back(document((*many)[i], m.at("documents") + "[" + std::to_string(i) + "]", schema));
+        for (std::size_t i = 0; i < many->size(); ++i) given.push_back(read_document((*many)[i], m.at("documents") + "[" + std::to_string(i) + "]", schema));
     return scoped(c, m, [&](auto& t) {
         m.done();
         std::size_t added = 0, replaced = 0;
@@ -829,6 +823,14 @@ const Entry kOperations[] = {
          return "{\"elapsed_us\":" + std::to_string(r.elapsed.count()) + ",\"upkept\":" + (r.upkept ? "true" : "false") + ",\"rebuilt\":" + (r.rebuilt ? "true" : "false") + ",\"checkpointed\":" + (r.checkpointed ? "true" : "false") +
                 ",\"budget_exhausted\":" + (r.budget_exhausted ? "true" : "false") + ",\"notes\":" + quoted_list(r.notes) + "}";
      }},
+    {"rebuild", false,
+     [](Collection& c, Members& m) {
+         RebuildOptions o;
+         m.get("retrain", o.retrain);
+         m.done();
+         const RebuildStats s = c.rebuild(o);
+         return "{\"kept\":" + std::to_string(s.kept) + ",\"reclaimed\":" + std::to_string(s.reclaimed) + "}";
+     }},
     {"checkpoint", false,
      [](Collection& c, Members& m) {
          m.done();
@@ -938,6 +940,7 @@ const char* codec_name(CodecKind codec) {
 }
 
 HnswParams hnsw_params(const Value& v) { return graph(v, "hnsw"); }
+Given document(const Value& v, const std::string& what, const Schema& schema) { return read_document(v, what, schema); }
 
 IndexSettings index_settings(const Value& v, bool flat) {
     IndexSettings s;

@@ -8,6 +8,7 @@
  */
 #pragma once
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 
@@ -43,6 +44,18 @@ std::string text_of(const std::vector<float>& v);
 
 /// {"filter": ..., "strategy": ..., "target_recall": ..., "timeout_ms": ..., "probes": ...}
 SearchOptions search_options(const Value& v);
+
+/// "a" or 7: a document by key or by ID.
+struct Name {
+    std::optional<std::string> key;
+    std::uint64_t id = 0;
+};
+struct Given {
+    Name name;
+    Document document;
+};
+/// {"id": 7, "vector": [...], "text": ..., "sparse": ..., "vectors": ..., "metadata": ..., "expires_at": ...}
+Given document(const Value& v, const std::string& what, const Schema& schema);
 
 /// Runs `operation` ("upsert", "search", ...; see hnsw_lite_c.h) and returns its result.
 /// Throws what the collection's own functions throw, and std::invalid_argument for an

@@ -290,6 +290,7 @@ TEST(json, js06_searches) {
     CHECK(has(ask(c, "create_payload_index", R"({"field":"nope"})"), "! ") && ask(c, "set_metadata", R"({"filter":{},"metadata":{"kind":"a"}})") == R"({"changed":28})" && ask(c, "create_payload_index", R"({"field":"kind"})") == "{}");
     const J info = J::parse(ask(c, "info"));
     CHECK(info.find("documents")->whole("") == 28 && info.find("metric")->string("") == "l2" && !info.find("durable")->boolean("") && info.find("vectors")->size() == 1 && info.find("payload_indexes")->size() == 1 && !info.find("log") && info.find("tenant_field")->is_null());
+    CHECK(has(ask(c, "rebuild"), "{\"kept\":") && has(ask(c, "rebuild", R"({"retrain":false})"), "\"reclaimed\":0}") && has(ask(c, "rebuild", R"({"x":1})"), "! "));
     CHECK(J::parse(ask(c, "maintain", R"({"budget_ms":1000})")).find("notes")->is_array() && has(ask(c, "maintain", R"({"budget_ms":-1})"), "! ") && has(ask(c, "checkpoint"), "! ") && has(ask(c, "tenants", R"({"x":1})"), "! "));
 }
 

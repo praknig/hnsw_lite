@@ -474,6 +474,11 @@ public:
     /// logged: the next snapshot keeps its effect. Refused from inside a search
     /// (std::logic_error).
     MaintenanceReport maintain(std::chrono::milliseconds budget = std::chrono::milliseconds(0));
+    /// Builds every graph again from its live vectors (retraining codecs, unless told not
+    /// to), and drops removed documents from the text and sparse sides: as small, and as
+    /// good, as if only what is stored now had ever been added. Searches and changes
+    /// continue meanwhile. Not logged, like maintain(). Refused from inside a search.
+    RebuildStats rebuild(const RebuildOptions& options = {});
     /// Changes the policy; starts or stops the background thread as needed.
     /// Throws std::invalid_argument for intervals under 1 ms or negative thresholds.
     void set_maintenance(const MaintenancePolicy& policy);

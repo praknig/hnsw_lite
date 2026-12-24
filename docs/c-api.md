@@ -143,7 +143,8 @@ again.
 ```
 
 Only `id` is required. With `string_ids`, it is a string (or the number of an existing
-document); documents and results then have both, `"id"` and `"key"`. Metadata values are
+document); documents and results then have both, `"id"` and `"key"`, and a document may be
+named by its `key`, so that what `get` and `scan` return can be stored again as it is. Metadata values are
 numbers, booleans, strings, arrays of strings (tags) or dates; a whole number given for a
 field of floats becomes one. `null` means the field has no value. `expires_at` is a date or
 milliseconds since 1970, and needs the setting `ttl`.
@@ -209,7 +210,7 @@ with ¹.
 | `info`¹, `tenants`¹ | | settings, sizes; tenants and their sizes |
 | `clear_tenant` | `tenant` | `removed` |
 | `create_payload_index`¹ | `field` | |
-| `remove_expired`¹, `maintain`¹, `checkpoint`¹ | `budget_ms` for `maintain` | what was done |
+| `remove_expired`¹, `maintain`¹, `rebuild`¹, `checkpoint`¹ | `budget_ms` for `maintain`, `retrain` for `rebuild` | what was done |
 
 Several documents are stored one after another: all are read first, so that a malformed one
 stores nothing, but if one is refused later (its vector has the wrong length, say), those

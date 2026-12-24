@@ -372,3 +372,57 @@ TEST(named, nv08_damaged_files) {
         CHECK_THROWS_AS(FormatError, load(bad));
     }
 }
+
+TEST(named, nv07_rebuild_every_graph) {
+    CollectionOptions o;
+    o.dim = 4;
+    o.sparse = true;
+    o.tenant_field = "org";
+    o.maintenance.mode = Maintenance::Manual;
+    o.vectors = {{"one", 4, Metric::L2, false, {}}, {"many", 4, Metric::Cosine, true, {}}};
+    Collection c(o);
+    std::mt19937 rng(8402);
+    std::normal_distribution<float> g;
+    const auto some = [&](std::size_t n) { std::vector<float> v(n); for (float& x : v) x = g(rng); return v; };
+    for (std::uint64_t i = 0; i < 300; ++i) {
+        Document d;
+        d.vector = some(4);
+        d.vectors["one"] = some(4);
+        d.vectors["many"] = some(8);
+        d.text = "word" + std::to_string(i % 7);
+        d.sparse = SparseVector{{std::uint32_t(i % 5)}, {1.0f}};
+        d.metadata.set("org", i % 2 ? "a" : "b");
+        c.add(i, d);
+    }
+    for (std::uint64_t i = 0; i < 200; ++i) (void)c.remove(i);
+    std::ostringstream before, after;
+    c.save(before);
+    const auto kept = c.get(std::uint64_t(250));
+    CHECK(c.maintenance_status().churn_since_upkeep > 0);
+    CollectionQuery q;
+    q.vector = some(4);
+    q.vectors["many"] = some(8);
+    q.text = "word3";
+    CollectionSearchOptions so;
+    so.tenant = "a";
+    so.ef = 400;
+    const auto want = c.search(q, 5, so);
+    // While others search and change it.
+    std::atomic<bool> stop{false};
+    std::thread busy([&] {
+        while (!stop) (void)c.search(q, 5, so);
+    });
+    const RebuildStats r = c.rebuild();
+    stop = true;
+    busy.join();
+    CHECK(r.kept == 100 * 4 && r.reclaimed >= 200 * 4);  // (one graph of two vectors a document)
+    CHECK(c.maintenance_status().churn_since_upkeep == 0 && c.maintenance_status().churn_since_rebuild == 0);
+    c.save(after);
+    CHECK(after.str().size() < before.str().size() / 2 && c.size() == 100 && c.get(std::uint64_t(250))->vectors == kept->vectors);
+    const auto got = c.search(q, 5, so);
+    CHECK(got.size() == want.size());
+    for (std::size_t i = 0; i < got.size(); ++i) CHECK(got[i].id == want[i].id);
+    CollectionSearchOptions inside;
+    inside.tenant = "a";
+    CHECK(Collection(CollectionOptions{}).rebuild().kept == 0);
+}

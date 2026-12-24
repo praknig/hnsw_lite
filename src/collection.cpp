@@ -1836,6 +1836,42 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     return r;
 }
 
+RebuildStats Collection::rebuild(const RebuildOptions& options) {
+    if (searching_here()) throw std::logic_error("rebuild: refused from inside a search of this collection");
+    detail::Timed timed(observed_, "rebuild");
+    const std::lock_guard<std::mutex> one(maintenance_mutex_);
+    std::vector<std::pair<std::string, std::shared_ptr<Sides>>> all;
+    {
+        const auto lock = read_lock(mutex_, this);
+        all = all_sides();
+    }
+    RebuildStats r;
+    const auto graph = [&](HnswIndex& index, Churn& changed) {
+        const std::uint64_t upkeep = changed.upkeep.load(), rebuild = changed.rebuild.load();
+        const RebuildStats done = index.rebuild(options);
+        r.kept += done.kept;
+        r.reclaimed += done.reclaimed;
+        r.caught_up += done.caught_up;
+        r.codec_retrained = r.codec_retrained || done.codec_retrained;
+        changed.upkeep -= upkeep;
+        changed.rebuild -= rebuild;
+    };
+    const auto postings = [&](SparseIndex* index) {
+        if (!index) return;
+        const std::size_t slots = index->slots();
+        index->compact();
+        r.reclaimed += slots - std::min(slots, index->slots());
+    };
+    for (const auto& [tenant, s] : all) {
+        if (s->dense) graph(*s->dense, s->churn);
+        for (const auto& n : s->named) graph(n->multi ? *n->multi->tokens_ : *n->single, n->churn);
+        postings(s->text.get());
+        postings(s->sparse.get());
+    }
+    timed.items = r.kept;
+    return r;
+}
+
 // ---------------------------------------------------------------- one tenant
 
 CollectionTenant Collection::tenant(std::string name) {

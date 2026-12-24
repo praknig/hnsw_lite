@@ -30,6 +30,14 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   TypeScript types), built on the C interface: indexes, collections, tenants, metrics; errors
   of each language's own kind; safe from several threads, and tested in CI on Linux and macOS.
 
+- `hnsw-lite compact` rebuilds any index or collection without what was removed, into a new file
+  or in place. `hnsw-lite convert` makes indexes and collections from `.fvecs`, `.bvecs`,
+  `.ivecs`, `.fbin` and JSON Lines, from each other, and back. `inspect`, `verify`, `health` and
+  `export` know multivector indexes, named vectors and tenants.
+- `vector_files.h`: reading and writing `.fvecs`, `.bvecs`, `.ivecs` and `.fbin` files.
+- `Collection::rebuild()`: builds every graph of a collection again, and compacts its text and
+  sparse sides, while searches and changes continue.
+
 ### Fixed
 
 - **A collection's changes could wait forever behind searches.** Under searches overlapping without a pause, `add()`, `upsert()` and the like never got their turn. The collection's lock is now fair both ways: a waiting change goes before the searches that come after it, and the searches waiting for a change go before the next one.

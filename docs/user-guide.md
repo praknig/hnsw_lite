@@ -444,16 +444,38 @@ auto capped = hnsw.search_range(query, 0.2f, /*max_results=*/100);     // at mos
 
 ## The command-line tool
 
-`hnsw-lite` (built with the library; `HNSW_LITE_BUILD_TOOLS`) looks at any file or durable directory without writing code:
+`hnsw-lite` (built with the library; `HNSW_LITE_BUILD_TOOLS`) looks at, compacts and converts any file or durable directory without writing code:
 
 ```bash
 hnsw-lite inspect index.idx            # kind, format version, size, vectors, settings, metadata fields
 hnsw-lite verify  data.db/             # load (or recover) with every check: "OK", or exit status 1
 hnsw-lite health  index.idx --recall-sample 200
 hnsw-lite export  docs.db/ --format csv --output docs.csv   # or JSON Lines; --limit N, --no-vectors
+hnsw-lite compact index.idx smaller.idx          # rebuilt without what was removed; or --in-place
+hnsw-lite convert sift_base.fvecs sift.idx --metric l2 --options '{"M": 24, "quantization": {"codec": "sq8"}}'
 ```
 
-It reads HNSW, flat, sparse and disk index files, collection files, and durable directories of every kind, and never changes them: a durable directory is recovered from a temporary copy. Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error. Exported vectors read back exactly (9 significant digits per float); CSV quotes values with commas, quotes or newlines. In C++, `identify(path)` (`inspect.h`) tells what a file or directory holds from its headers alone.
+It reads HNSW, flat, sparse, multivector and disk index files, collection files, and durable directories of every kind, and never changes them (except for `compact --in-place`): a durable directory is recovered from a temporary copy. Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error. Exported vectors read back exactly (9 significant digits per float); CSV quotes values with commas, quotes or newlines. In C++, `identify(path)` (`inspect.h`) tells what a file or directory holds from its headers alone.
+
+### Converting
+
+`hnsw-lite convert INPUT OUTPUT` makes one kind of file from another:
+
+| INPUT | to an index or collection | to `.fvecs`, `.fbin` | to `.jsonl` | to `.csv` |
+|---|---|---|---|---|
+| `.fvecs`, `.bvecs`, `.ivecs`, `.fbin` | HNSW, flat, disk, collection | yes | yes | |
+| `.jsonl` (one record a line, as `export` writes) | HNSW, flat, disk, sparse, multivector, collection | yes | | |
+| HNSW, flat; collections with vectors | HNSW, flat, disk, collection | yes | yes | yes |
+| sparse, multivector | the same kind | | yes | yes |
+
+- `--to KIND` says what to make: `hnsw` (default), `flat`, `disk`, `sparse`, `multivector` or `collection`; `--metric` how distances are measured (needed unless INPUT is an index, which knows); `--options` the settings, [as JSON](c-api.md).
+- `--mapped` writes the format that `open_mmap()` uses in place (HNSW, flat); `--durable` makes a durable directory instead of a file (HNSW, flat, collection).
+- Vectors files hold no IDs: they are 0, 1, 2, ... unless `--ids FILE` names a text file with one per line. Converting an index to a vectors file writes that file.
+- `--limit N` takes the first N, `--threads N` builds with that many (0: all).
+- An `.fbin` file becomes a disk index without being read into memory.
+- Records, metadata, keys and payload indexes are kept; settings of the index (M, codec) are not, unless the kind stays the same and no option is given: then it is copied as it is. An index made from a collection has its vectors and metadata, not its text.
+
+In C++: `read_fvecs`, `read_bvecs`, `read_ivecs`, `read_fbin`, `read_vector_file`, `write_fvecs` and `write_ivecs` (`vector_files.h`), which check a file against its size before allocating anything, and `Collection::rebuild()`, which compacts every side of a collection while it is in use.
 
 ## Reading records back
 

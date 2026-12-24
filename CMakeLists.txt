@@ -55,7 +55,7 @@ file(GLOB HNSW_LITE_HEADERS CONFIGURE_DEPENDS include/*.h src/*.h)
 add_library(hnsw_lite STATIC
         src/dispatch.cpp src/distance_scalar.cpp src/distance_neon.cpp   # Layer 2
         src/flat_index.cpp src/hnsw_index.cpp src/query_planner.cpp src/persistence.cpp src/mapped.cpp      # Layer 3
-        src/kmeans.cpp src/codec.cpp src/facets.cpp src/text_analysis.cpp src/vamana.cpp src/disk_index.cpp src/health.cpp src/upkeep.cpp src/rebuild.cpp src/wal.cpp src/wal_ops.cpp src/wal_replay.cpp src/durable.cpp src/observe.cpp src/json.cpp src/json_api.cpp src/c_api.cpp src/sparse.cpp src/multivector.cpp src/collection.cpp src/scoring.cpp  # ..., durability, sparse and hybrid search, collections
+        src/kmeans.cpp src/codec.cpp src/facets.cpp src/text_analysis.cpp src/vamana.cpp src/disk_index.cpp src/health.cpp src/upkeep.cpp src/rebuild.cpp src/wal.cpp src/wal_ops.cpp src/wal_replay.cpp src/durable.cpp src/observe.cpp src/json.cpp src/json_api.cpp src/c_api.cpp src/vector_files.cpp src/sparse.cpp src/multivector.cpp src/collection.cpp src/scoring.cpp  # ..., durability, sparse and hybrid search, collections
         ${HNSW_LITE_HEADERS})
 # Installed headers go into include/hnsw_lite/ (their names, such as common.h, are generic);
 # #include "hnsw_index.h" works in every setup; #include <hnsw_lite/hnsw_index.h> only against an
@@ -200,7 +200,7 @@ if(HNSW_LITE_BUILD_TESTS)
           add_batch bulk records control codec sq8 matryoshka lean review codes_only
           binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
           collection maintenance presets acorn reorder scoring features half facets
-          stress e2e metrics mapped layout small_codes tuning multivector named tenants observe json c_api)
+          stress e2e metrics mapped layout small_codes tuning multivector named tenants observe json c_api vector_files)
   list(TRANSFORM HNSW_LITE_TEST_GROUPS REPLACE "(.+)" "tests/comprehensive/test_\\1.cpp" OUTPUT_VARIABLE HNSW_LITE_TEST_FILES)
   add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
   target_include_directories(test_comprehensive PRIVATE src)  # json.h and json_api.h are internal
@@ -274,7 +274,8 @@ endif()
 
 # hnsw-lite: inspect, verify, health and export, for any file or durable directory.
 if(HNSW_LITE_BUILD_TOOLS)
-  add_executable(hnsw-lite tools/hnsw_lite_cli.cpp)
+  add_executable(hnsw-lite tools/hnsw_lite_cli.cpp tools/convert.cpp)
+  target_include_directories(hnsw-lite PRIVATE src)  # json.h and json_api.h are internal
   target_link_libraries(hnsw-lite PRIVATE hnsw_lite)
   hnsw_lite_setup(hnsw-lite)
   if(HNSW_LITE_BUILD_TESTS)
