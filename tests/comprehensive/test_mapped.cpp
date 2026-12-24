@@ -646,6 +646,20 @@ TEST(mapped, mm14_contradictions_between_the_parts) {
     CHECK(codes.codec_trained() && flat_codes.codec_trained());
     const MappedParts only{mapped_bytes(codes)}, flat_only{mapped_bytes(flat_codes)};
     CHECK(!is_refused<HnswIndex>(only) && !is_refused<FlatIndex>(flat_only));
+    // Every setting turned to its opposite: vectors that are not there, codes nobody trained, ...
+    const auto turned = [&]<class Index>(const MappedParts& from, const Index*) {
+        std::size_t refusals = 0;
+        for (std::size_t section = 0; section < head_of(from).sections.size(); ++section)
+            for (std::size_t i = 0; i < std::min<std::size_t>(head_of(from).sections[section].second.size(), 200); ++i) {
+                MappedParts b = from;
+                ParsedFile f = head_of(b);
+                f.sections[section].second[i] ^= 1;
+                put_head(b, f);
+                refusals += is_refused<Index>(b);
+            }
+        return refusals;
+    };
+    CHECK(turned(good, &h) > 20 && turned(only, &codes) > 20 && turned(flat_only, &flat_codes) > 20 && turned(MappedParts{mapped_bytes(FlatIndex(4, Metric::L2))}, &flat_codes) > 20);
     change_at_random<HnswIndex>(packed, v, 9322);
     change_at_random<HnswIndex>(only, data[0], 9323);
     change_at_random<FlatIndex>(flat_packed, v, 9324);

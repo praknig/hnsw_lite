@@ -194,7 +194,7 @@ hnsw-lite/
 ├── bindings/                   # Rust, Go and Node.js, on the C interface
 ├── tests/
 │   ├── data/                   # Golden files of format versions 1 to 3 (flat, HNSW, IVF, codecs), for compatibility
-│   ├── comprehensive/          # All 1,124 tests, one file per group, with a built-in runner (test_main.cpp)
+│   ├── comprehensive/          # All 1,125 tests, one file per group, with a built-in runner (test_main.cpp)
 │   ├── test_adversarial.cpp    # Tries to break it: absurd sizes, leaks, unbounded growth
 │   ├── test_races.cpp          # Threads deliberately colliding on every kind of operation
 │   ├── test_c_abi.c            # The C interface, used from C

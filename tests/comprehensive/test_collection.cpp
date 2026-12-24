@@ -1487,3 +1487,35 @@ TEST(collection, co27_maintenance_and_settings_at_their_edges) {
         weights.sparse_weight = 1;
     }
 }
+
+TEST(collection, co28_a_group_too_large_to_scan) {
+    // Members of a group beyond 4,096 are searched through the graph, not one by one; the
+    // groups it is compared with are filled as before.
+    CollectionOptions o = co_options(2);
+    o.text = false;
+    Collection c(o);
+    const auto data = random_vectors(5400, 2, 4033);
+    for (std::uint64_t i = 0; i < 5400; ++i) {
+        Document d;
+        d.vector = data[i];
+        d.metadata.set("size", i < 5000 ? "large" : i < 5395 ? "medium" : "small");
+        c.add(i, d);
+    }
+    CollectionQuery q;
+    q.vector = data[1];
+    CollectionSearchOptions so;
+    so.ef = 400;
+    const auto groups = c.search_groups(q, GroupBy{"size", 3, 100, 0}, so);
+    CHECK(groups.size() == 3);
+    for (const CollectionGroup& g : groups) {
+        CollectionSearchOptions only = so;
+        only.filter = Filter::eq("size", g.value.s);
+        const auto want = c.search(q, 100, only);
+        CHECK(g.hits.size() == (g.value.s == "small" ? 5u : 100u) && want.size() == g.hits.size());
+        std::set<std::uint64_t> expected;
+        for (const CollectionHit& h : want) expected.insert(h.id);
+        std::size_t same = 0;
+        for (const CollectionHit& h : g.hits) same += expected.count(h.id);
+        CHECK(same * 10 >= want.size() * 9);  // both are searches of a graph
+    }
+}
