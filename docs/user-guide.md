@@ -372,6 +372,8 @@ Where the matches cluster away from the query, ACORN can miss a few (recall 0.98
 
 **Filters that follow the data.** When a filter's matches sit in a few regions ("only this category", where categories group in vector space), a graph search can cross much of the graph before reaching them. The planner gives such a search a budget, the estimated number of matches in distance computations; past it, the search stops and scans the matches exactly (`stats.reason == PlanReason::ExactFallback`). Measured with a filter matching 10% of 30,000 vectors by cluster: 4.3× faster (6.2× on an indexed field), recall unchanged. `PlannerParams::fallback_factor` sets the budget (0 turns it off).
 
+When the matches are scarce around the place the search arrives at (less than `PlannerParams::correlation_below`, 0.25, of what their share of the index would give), it does not cross the graph at all: it scores `seeds` (64) matches spread over the index and goes on from those, over matching vectors only (`stats.reason == PlanReason::Correlated`). Measured on 30,000 vectors in 30 clusters (16 and 64 dimensions), queries away from the matching clusters: 1,240 to 2,040 distances where it took 1,990 to 7,440, with higher recall. 0 turns it off.
+
 You can see and steer the decision:
 
 ```cpp

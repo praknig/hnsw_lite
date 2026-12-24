@@ -836,3 +836,162 @@ TEST(sparse, sp13_every_path) {
     CHECK(!craft({{1, 1, {1}, {1.0f}}, {1, 1, {2}, {1.0f}}}));                 // a duplicate ID
     CHECK(!craft({{3, 1, {1}, {1.0f}}}));                                      // an invalid live flag
 }
+
+// ---------------------------------------------------------------- Block-Max WAND
+
+namespace {
+
+/// Both ways of searching, compared: the same documents and the same scores, bit for bit.
+bool ways_agree(const SparseIndex& x, const SparseVector& q, std::size_t k, SearchOptions o = {}) {
+    std::vector<std::vector<SearchResult>> found;
+    for (const Strategy s : {Strategy::ForceExact, Strategy::ForceGraph, Strategy::Auto}) {
+        o.strategy = s;
+        found.push_back(x.search(q, k, o));
+    }
+    return same_results(found[0], found[1]) && same_results(found[0], found[2]);
+}
+
+}  // namespace
+
+TEST(sparse, sp40_skipping_changes_nothing) {
+    std::mt19937 rng(9701);
+    for (int kind = 0; kind < 6; ++kind) {
+        SparseIndex x;
+        const std::uint32_t vocab = kind == 1 ? 6 : 120;
+        const auto value = [&]() -> float {
+            const float u = float(rng() % 1000 + 1) / 500.0f;
+            if (kind == 2) return float(rng() % 3 + 1);                     // many equal scores: ties by ID
+            if (kind == 3) return rng() % 3 ? u : -u;                       // weights of both signs
+            if (kind == 4) return std::ldexp(u, int(rng() % 60) - 30);      // very different sizes: rounding matters
+            if (kind == 5) return u * 1e-38f * float(rng() % 3 ? 1 : 1e-5);  // products below float's normal range
+            return u;
+        };
+        const auto vector = [&](std::size_t most) {
+            SparseVector v;
+            std::map<std::uint32_t, float> terms;
+            for (std::size_t i = 0, n = rng() % (most + 1); i < n; ++i) terms[std::min(rng() % vocab, rng() % vocab)] = value();
+            for (const auto& [t, w] : terms) v.indices.push_back(t), v.values.push_back(w);
+            return v;
+        };
+        std::vector<std::uint64_t> ids;
+        for (std::uint64_t i = 0; i < 1500; ++i) ids.push_back(i * 7919 % 1500);  // IDs not in the order of the slots
+        for (const auto id : ids) x.add(id, vector(25), Metadata().set("n", std::int64_t(id % 5)));
+        bool same = true;
+        for (int round = 0; round < 4; ++round) {
+            for (int i = 0; i < 60; ++i) {
+                const SparseVector q = vector(i % 9 == 0 ? 60 : 6);
+                const std::size_t k = std::vector<std::size_t>{1, 3, 10, 64, 5000}[rng() % 5];
+                SearchOptions o;
+                if (i % 3 == 1) o.filter = Filter::eq("n", std::int64_t(2));
+                if (i % 4 == 1) o.predicate = [](std::uint64_t id) { return id % 3 != 0; };
+                same = same && ways_agree(x, q, k, o);
+            }
+            for (int i = 0; i < 250; ++i) {  // dead entries, whose weights stay in the bounds
+                const auto id = rng() % 1500;
+                if (i % 3) x.remove(id);
+                else x.upsert(id, vector(25));
+            }
+            if (round == 1) x.compact();
+            if (round == 2) {
+                std::ostringstream out;
+                x.save(out);
+                std::istringstream in(out.str());
+                const auto copy = SparseIndex::load(in);
+                for (int i = 0; i < 10; ++i) {
+                    const SparseVector q = vector(5);
+                    same = same && ways_agree(*copy, q, 10) && same_results(copy->search(q, 10), x.search(q, 10));
+                }
+            }
+        }
+        CHECK(same);
+    }
+}
+
+TEST(sparse, sp41_skipping_skips) {
+    // A rare term worth much and common ones worth little: most of the common lists is never read.
+    std::mt19937 rng(9702);
+    SparseIndex x;
+    for (std::uint64_t i = 0; i < 30000; ++i) {
+        SparseVector v{{1, 2}, {0.1f + float(rng() % 100) / 1000.0f, 0.1f + float(rng() % 100) / 1000.0f}};
+        if (i % 500 == 3) v.indices.push_back(3), v.values.push_back(5.0f + float(rng() % 100) / 100.0f);
+        x.add(i, v);
+    }
+    const SparseVector q{{1, 2, 3}, {1.0f, 1.0f, 1.0f}};
+    CHECK(ways_agree(x, q, 10));
+    SearchStats all, skipped;
+    SearchOptions o;
+    o.stats = &all;
+    o.strategy = Strategy::ForceExact;
+    (void)x.search(q, 10, o);
+    o.stats = &skipped;
+    o.strategy = Strategy::Auto;
+    (void)x.search(q, 10, o);
+    CHECK(all.distance_computations == 60060 && skipped.distance_computations < 2000);
+    std::printf("    %zu entries read in full, %zu scored when skipping\n", all.distance_computations, skipped.distance_computations);
+    // Nothing to skip by (equal weights everywhere): given up early, read in full.
+    SparseIndex flat;
+    for (std::uint64_t i = 0; i < 20000; ++i) flat.add(i, SparseVector{{std::uint32_t(i % 2), 7, std::uint32_t(8 + i % 3)}, {1.0f + float(rng() % 1000) / 1e5f, 1.0f, 1.0f + float(rng() % 1000) / 1e5f}});
+    const SparseVector every{{0, 1, 7, 8, 9, 10}, std::vector<float>(6, 1.0f)};
+    CHECK(ways_agree(flat, every, 9));
+    (void)flat.search(every, 9, o);
+    CHECK(skipped.distance_computations == 60000);
+}
+
+TEST(sparse, sp42_skipping_edges) {
+    SparseIndex x;
+    CHECK(ways_agree(x, SparseVector{{1}, {1.0f}}, 5));
+    for (std::uint64_t i = 0; i < 200; ++i) x.add(i, SparseVector{{1, std::uint32_t(i + 10)}, {i % 2 ? 1.0f : -1.0f, 3e38f}});
+    for (const std::size_t k : {std::size_t(1), std::size_t(100), std::size_t(150), std::size_t(200), SIZE_MAX}) {
+        CHECK(ways_agree(x, SparseVector{{1}, {2.0f}}, k));
+        CHECK(ways_agree(x, SparseVector{{1}, {-2.0f}}, k));                 // the other half is best
+        CHECK(ways_agree(x, SparseVector{{1, 15, 16}, {2.0f, 9.0f, -9.0f}}, k));  // overflow to infinity: never skipped
+        CHECK(ways_agree(x, SparseVector{{999}, {1.0f}}, k));                // no such term
+    }
+    for (std::uint64_t i = 0; i < 199; ++i) x.remove(i);
+    CHECK(ways_agree(x, SparseVector{{1}, {1.0f}}, 5) && x.search(SparseVector{{1}, {1.0f}}, 5).size() == 1);
+    // A deadline passed, a cancel flag set, a predicate that searches the same index, one that throws.
+    SparseIndex many;
+    for (std::uint64_t i = 0; i < 20000; ++i) many.add(i, SparseVector{{1, std::uint32_t(2 + i % 50)}, {float(i % 97), float(i % 89) + 1.0f}});
+    const SparseVector q{{1, 5}, {1.0f, 1.0f}};
+    SearchStats st;
+    SearchOptions o;
+    o.strategy = Strategy::ForceGraph;
+    o.stats = &st;
+    o.deadline = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    CHECK(many.search(q, 5, o).empty() && st.stopped_early);
+    o.deadline.reset();
+    std::atomic<bool> cancel{false};
+    o.cancel = &cancel;
+    std::size_t asked = 0;
+    o.predicate = [&](std::uint64_t) {
+        if (++asked == 3) cancel = true;
+        return true;
+    };
+    (void)many.search(q, 5, o);
+    CHECK(st.stopped_early);
+    o.cancel = nullptr;
+    asked = 0;
+    o.predicate = [&](std::uint64_t) { return ++asked > 2 || many.search(q, 5).size() == 5; };
+    const auto nested = many.search(q, 5, o);
+    o.predicate = nullptr;
+    CHECK(same_results(nested, many.search(q, 5, o)) && !st.stopped_early);
+    o.predicate = [](std::uint64_t) -> bool { throw std::runtime_error("no"); };
+    CHECK_THROWS_AS(std::runtime_error, many.search(q, 5, o));
+    CHECK(many.search(q, 5).size() == 5);
+}
+
+TEST(sparse, sp43_out_of_memory_with_block_bounds) {
+    SparseIndex x;
+    for (std::uint64_t i = 0; i < 64; ++i) x.add(i, SparseVector{{1, 2}, {1.0f + float(i), 1.0f}});  // the next entry starts a block
+    const auto bytes = [&] {
+        std::ostringstream out;
+        x.save(out);
+        return out.str();
+    };
+    const std::string before = bytes();
+    CHECK(sweep_allocation_failures([&] { x.add(99, SparseVector{{1, 3}, {500.0f, 1.0f}}); }, [&] { CHECK(bytes() == before && ways_agree(x, SparseVector{{1, 3}, {1.0f, 1.0f}}, 3)); }) > 0);
+    CHECK(ways_agree(x, SparseVector{{1}, {1.0f}}, 3) && x.search(SparseVector{{1}, {1.0f}}, 1).at(0).id == 99);
+    SearchOptions o;
+    o.strategy = Strategy::ForceGraph;
+    CHECK(sweep_allocation_failures([&] { (void)x.search(SparseVector{{1, 2}, {1.0f, 1.0f}}, 5, o); }, [] {}) > 0);
+}

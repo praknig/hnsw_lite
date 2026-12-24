@@ -667,7 +667,14 @@ private:
     /// an exact copy of one, up to `max`.
     /// Level 0 the ACORN way (filtered searches): only eligible nodes are scored
     /// and kept; an ineligible neighbor is looked through to its own neighbors.
-    std::vector<Candidate> acorn_level0(const float* query, const Candidate& entry, std::size_t ef,
+    /// Whether matches are scarcer around `node` than in the whole index (a share of
+    /// `selectivity`): less than `below` times as many as expected, of up to 256 neighbors
+    /// and neighbors' neighbors. False when too few were seen to tell.
+    bool scarce_around(NodeId node, const Eligibility& eligible, double selectivity, double below) const;
+    /// Up to `count` matching vectors spread over the index, scored.
+    std::vector<Candidate> filter_seeds(const float* query, const Eligibility& eligible, std::size_t count,
+                                        double selectivity, SearchStats& stats) const;
+    std::vector<Candidate> acorn_level0(const float* query, std::span<const Candidate> entries, std::size_t ef,
                                         VisitedList& visited, const Eligibility& eligible, SearchStats* stats,
                                         std::size_t budget = 0, bool* over_budget = nullptr) const;
     /// The distance from one query to stored nodes, its path decided once when it is

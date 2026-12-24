@@ -10,6 +10,7 @@
  */
 #include <unordered_set>
 #include <mutex>
+#include <numeric>
 #include <random>
 #include "scoring.h"
 #include "hnsw_index.h"
@@ -511,7 +512,47 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
     return out;
 }
 
-std::vector<Candidate> HnswIndex::acorn_level0(const float* query, const Candidate& entry, std::size_t ef,
+bool HnswIndex::scarce_around(NodeId node, const Eligibility& eligible, double selectivity, double below) const {
+    if (!(below > 0)) return false;
+    const GraphStorage& graph = storage_.graph();
+    constexpr std::size_t kLook = 256;
+    std::size_t seen = 0, matching = 0;
+    const auto look = [&](NodeId from) {  // (a node seen twice counts twice: only a share is needed)
+        for (const NodeId n : graph.links(from, 0)) {
+            if (n == kEmpty || seen >= kLook) break;
+            ++seen;
+            matching += eligible(n);
+        }
+    };
+    look(node);
+    for (const NodeId n : graph.links(node, 0)) {
+        if (n == kEmpty || seen >= kLook) break;
+        look(n);
+    }
+    const double expected = selectivity * double(seen);
+    return expected >= 4.0 && double(matching) < below * expected;
+}
+
+std::vector<Candidate> HnswIndex::filter_seeds(const float* query, const Eligibility& eligible, std::size_t count,
+                                               double selectivity, SearchStats& stats) const {
+    // Rows in a scattered order that visits each once (a step without a common divisor with
+    // their number), so matches that were added together are not all taken from one place.
+    const std::size_t n = storage_.size();
+    std::size_t step = std::max<std::size_t>(1, static_cast<std::size_t>(double(n) * 0.6180339887498949));
+    while (std::gcd(step, n) != 1) ++step;
+    count = std::min(count, n);
+    const std::size_t most = std::min(n, clamped_count(4.0 * double(count) / std::max(selectivity, 1e-9), n));
+    const NodeDistance dist = node_distance(query);
+    std::vector<Candidate> seeds;
+    for (std::size_t looked = 0, at = 0; looked < most && seeds.size() < count; ++looked, at = (at + step) % n) {
+        const auto node = static_cast<NodeId>(at);
+        if (eligible(node)) seeds.push_back({dist(node), node});
+    }
+    stats.distance_computations += seeds.size();
+    return seeds;  // all of them: those far off are only expanded if nothing nearer is found
+}
+
+std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<const Candidate> entries, std::size_t ef,
                                                VisitedList& visited, const Eligibility& eligible, SearchStats* stats,
                                                std::size_t budget, bool* over_budget) const {
     const NodeDistance dist = node_distance(query);
@@ -546,9 +587,11 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, const Candida
         }
     } give_back{candidates, results, todo};
 
-    visited.visit(entry.id);
-    candidates.push(entry);
-    if (eligible(entry.id)) results.push(entry);
+    for (const Candidate& entry : entries) {
+        visited.visit(entry.id);
+        candidates.push(entry);
+        if (eligible(entry.id)) results.push(entry);
+    }
     std::size_t expanded = 0, computed = 0, steps = 0;
 
     const bool fast_vec = dist.path == NodeDistance::Path::Vectors;
@@ -2172,6 +2215,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     if (k == 0 || live_ == 0) return {};
     k = std::min(k, live_);                          // cannot return more than exists
     ef = std::min(std::max(ef, k), storage_.size());  // at least k, at most every node
+    const std::size_t asked_ef = ef;                  // before a plan widens it
 
     // Plan: no filter means a plain graph search unless exact search is forced.
     Strategy run = strategy == Strategy::ForceExact ? Strategy::ForceExact : Strategy::ForceGraph;
@@ -2247,6 +2291,21 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         for (int l = max_level_; l > 0; --l) current = greedy_closest(query, current, l, kEmpty);
         return current;
     };
+    std::optional<Candidate> start;
+    if (run != Strategy::ForceExact) start = descend();
+    std::vector<Candidate> seeds;  // where the matches are, if not around the query
+    if (strategy == Strategy::Auto && eligible.filtered() && run != Strategy::ForceExact &&
+        scarce_around(start->id, eligible, stats.selectivity, params.correlation_below)) {
+        seeds = filter_seeds(query, eligible, params.seeds, stats.selectivity, stats);
+        if (!seeds.empty()) {
+            run = stats.strategy = Strategy::ForceAcorn;
+            stats.reason = PlanReason::Correlated;
+            // A graph search's ef was widened for its non-matching nodes: ACORN's holds matches
+            // only. Twice as wide as usual: from far away, matches differ little in distance,
+            // and more of them must be compared (recall 0.96 with the usual beam, 0.98 and up so).
+            ef = std::min(storage_.size(), clamped_count(double(asked_ef) * 2.0 * params.acorn_ef_multiplier, storage_.size()));
+        }
+    }
     // Pre-evaluate a compact 1-bit/slot bitset for filtered ACORN traversal when its
     // one-time cost beats per-visit filter checks: always for indexed filters (O(matches)
     // posting scatter), and for unindexed filters when selectivity <= 20% (where 2-hop
@@ -2261,15 +2320,14 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
                                      eligible.exclude, tl_filter_bits);
         run_eligible.filter_bits = tl_filter_bits.data();
     }
-    std::optional<Candidate> start;
     if (run == Strategy::ForceAcorn) {
         stats.ef = ef;
-        start = descend();
+        const std::span<const Candidate> starts = seeds.empty() ? std::span<const Candidate>(&*start, 1) : std::span<const Candidate>(seeds);
         if (reused_visited) {
-            found = acorn_level0(query, *start, ef, *reused_visited, run_eligible, &stats, budget, &over_budget);
+            found = acorn_level0(query, starts, ef, *reused_visited, run_eligible, &stats, budget, &over_budget);
         } else {
             auto visited = visited_pool_.acquire(storage_.size());
-            found = acorn_level0(query, *start, ef, *visited, run_eligible, &stats, budget, &over_budget);
+            found = acorn_level0(query, starts, ef, *visited, run_eligible, &stats, budget, &over_budget);
         }
         if (!over_budget && found.size() < k) {
             // The matches are scattered beyond two hops of where the search went:
@@ -2280,7 +2338,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     }
     if (run == Strategy::ForceGraph && !over_budget) {
         stats.ef = ef;
-        const Candidate current = start ? *start : descend();
+        const Candidate current = *start;
         // Only the order this needs: the best k, or none when re-ranking (it sorts again).
         const std::size_t sorted = rerank || paired ? 0 : k;
         auto run_level0 = [&](VisitedList& visited) {

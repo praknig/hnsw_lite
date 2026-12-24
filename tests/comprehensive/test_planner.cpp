@@ -223,6 +223,7 @@ TEST(planner, pl20_exact_fallback_bounds_correlated_filters) {
     const Filter f = Filter::lt("c", std::int64_t(3));  // 3 of 30 clusters: 10%, beyond exact search's limits
     PlannerParams tight = h.planner_params();
     tight.fallback_factor = 0.25;  // a budget of a quarter of the matches: the fallback happens reliably here
+    tight.correlation_below = 0;  // not starting among the matches instead (pl22)
     tight.acorn_below = 0;  // a graph search (ACORN counts only matching neighbors, staying within budget here)
     tight.max_exact_matches = 0;  // 600 matches would otherwise be scanned exactly from the start
     h.set_planner_params(tight);
@@ -291,6 +292,7 @@ TEST(planner, pl21_exact_fallback_from_acorn_and_with_codecs) {
         for (std::uint64_t i = 0; i < n; ++i) h.add(i, data[i], Metadata().set("c", std::int64_t(i % clusters)));
         PlannerParams p = h.planner_params();
         p.fallback_factor = 0.05;  // a tiny budget: the fallback happens
+        p.correlation_below = 0;   // rather than starting among the matches (pl22)
         p.max_exact_matches = 0;
         p.max_exact_fraction = 0;
         p.acorn_below = acorn ? 1.0 : 0.0;  // ACORN for this filter, or the graph search
@@ -386,4 +388,89 @@ TEST(planner, pl18_plan_search_directly) {
     CHECK(!d.exact_count && d.selectivity == 1.0 && d.strategy == Strategy::ForceGraph);
     d = plan_search(1000, 20, everything, std::size_t(7), 64, Strategy::ForceGraph, PlannerParams{});
     CHECK(d.reason == PlanReason::Forced && d.exact_count && d.estimated_matches == 7);
+}
+
+TEST(planner, pl22_filters_that_follow_the_data) {
+    // Matches in a few clusters, queries mostly elsewhere: the search starts among the matches
+    // (PlanReason::Correlated), for a fraction of the distances and at least the recall.
+    const std::size_t n = 6000, d = 16, clusters = 30;
+    std::mt19937 rng(2022);
+    std::normal_distribution<float> nd(0, 1);
+    std::vector<std::vector<float>> centers(clusters, std::vector<float>(d));
+    for (auto& c : centers) for (float& x : c) x = nd(rng) * 3;
+    const auto near = [&](std::size_t c) {
+        std::vector<float> v(d);
+        for (std::size_t j = 0; j < d; ++j) v[j] = centers[c][j] + nd(rng);
+        return v;
+    };
+    HnswIndex h(d, Metric::L2);
+    for (std::uint64_t i = 0; i < n; ++i) h.add(i, near(i / 200), Metadata().set("c", std::int64_t(i / 200)).set("u", std::int64_t(rng() % 10)));  // cluster by cluster
+    for (std::uint64_t i = 0; i < n; i += 9) h.remove(i);
+    PlannerParams on = h.planner_params(), off = on;
+    on.max_exact_matches = off.max_exact_matches = 0;  // otherwise few enough to scan
+    off.correlation_below = 0;
+    const auto run = [&](const SearchOptions& what, const PlannerParams& p, const std::vector<std::vector<float>>& queries, std::size_t& correlated, double& distances) {
+        double hits = 0;
+        correlated = 0;
+        distances = 0;
+        for (const auto& q : queries) {
+            SearchStats st;
+            SearchOptions o = what;
+            o.planner = p;
+            o.stats = &st;
+            const auto got = h.search(q, 10, 64, o);
+            o.strategy = Strategy::ForceExact;
+            o.stats = nullptr;
+            const auto truth = h.search(q, 10, 64, o);
+            CHECK(got.size() == 10);
+            for (const auto& r : got) hits += r.distance <= truth.back().distance;
+            correlated += st.reason == PlanReason::Correlated;
+            if (st.reason == PlanReason::Correlated) CHECK(st.strategy == Strategy::ForceAcorn && st.ef >= 64);
+            distances += double(st.distance_computations) / double(queries.size());
+        }
+        return hits / double(10 * queries.size());
+    };
+    std::vector<std::vector<float>> far, inside, all;
+    for (std::size_t i = 0; i < 40; ++i) far.push_back(near(20 + i % 10)), inside.push_back(near(i % 6)), all.push_back(near(i % 30));
+    std::size_t correlated = 0;
+    double spent = 0, spent_off = 0;
+    for (const bool by_predicate : {false, true}) {
+        SearchOptions few;  // 6 of 30 clusters
+        if (by_predicate) few.predicate = [](std::uint64_t id) { return id / 200 < 6; };
+        else few.filter = Filter::lt("c", std::int64_t(6));
+        const double off_recall = run(few, off, far, correlated, spent_off);
+        CHECK(correlated == 0);
+        const double on_recall = run(few, on, far, correlated, spent);
+        std::printf("    %s, far away: %.0f distances instead of %.0f, recall %.3f instead of %.3f\n", by_predicate ? "predicate" : "filter", spent, spent_off, on_recall, off_recall);
+        CHECK(correlated >= 28 && on_recall >= 0.97 && on_recall >= off_recall - 0.01 && spent < 0.6 * spent_off);
+        CHECK(run(few, on, inside, correlated, spent) >= 0.97 && correlated == 0);  // the matches are right here
+    }
+    SearchOptions spread;  // unrelated to the vectors: nothing changes
+    spread.filter = Filter::lt("u", std::int64_t(3));
+    CHECK(run(spread, on, all, correlated, spent) >= 0.97 && correlated == 0);
+    // Few seeds, one seed, a forced strategy, a batch, and settings out of range.
+    SearchOptions few;
+    few.filter = Filter::lt("c", std::int64_t(6));
+    PlannerParams one = on;
+    one.seeds = 1;
+    CHECK(run(few, one, far, correlated, spent) >= 0.8 && correlated >= 28);
+    few.strategy = Strategy::ForceGraph;
+    (void)run(few, on, far, correlated, spent);
+    CHECK(correlated == 0);
+    few.strategy = Strategy::Auto;
+    few.planner = on;
+    std::vector<float> flat;
+    for (const auto& q : far) flat.insert(flat.end(), q.begin(), q.end());
+    const auto batch = h.search_batch(flat, 10, 64, 2, few);
+    bool same = true;
+    for (std::size_t i = 0; i < far.size(); ++i) same = same && same_results(batch[i], h.search(far[i], 10, 64, few));
+    CHECK(same);
+    for (const double bad : {-0.1, 1.1, std::nan("")}) {
+        PlannerParams p;
+        p.correlation_below = bad;
+        CHECK_THROWS_AS(std::invalid_argument, validate(p));
+    }
+    PlannerParams none;
+    none.seeds = 0;
+    CHECK_THROWS_AS(std::invalid_argument, validate(none));
 }

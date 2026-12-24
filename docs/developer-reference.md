@@ -707,7 +707,7 @@ Advanced: `plan_search(capacity, live, eligible, exact_matches, ef, forced, para
 ```cpp
 struct SearchStats {
     Strategy strategy;              // ForceExact, ForceAcorn or ForceGraph: what actually ran (ForceGraph after an ACORN fallback)
-    PlanReason reason;              // NoFilter, Forced, MatchCount, MatchFraction, Acorn, Graph, FlatIndex or ExactFallback
+    PlanReason reason;              // NoFilter, Forced, MatchCount, MatchFraction, Acorn, Graph, FlatIndex, ExactFallback or Correlated
     double selectivity;             // estimated fraction of vectors matching
     std::size_t estimated_matches;
     bool exact_count;               // the estimate came from a payload index
@@ -1703,7 +1703,7 @@ enum class Strategy { Auto, ForceExact, ForceGraph, ForceAcorn };
 **`PlanReason`** (enumeration)
 
 ```cpp
-enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback };
+enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback, Correlated };
 ```
 
 **`PlannerParams`**

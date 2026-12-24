@@ -282,7 +282,7 @@ private:
 enum class Strategy { Auto, ForceExact, ForceGraph, ForceAcorn };
 
 /// Why the planner chose what it chose (reported in SearchStats).
-enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback };
+enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback, Correlated };
 
 /**
  * @brief Settings of the query planner.
@@ -316,6 +316,14 @@ struct PlannerParams {
     /// after crossing much of the graph (measured: 16,876 distances for 2,936 matches).
     /// 0: never. Forced strategies are never changed.
     double fallback_factor = 1.0;
+    /// HnswIndex: a filter whose matches lie away from the query (few or none around the
+    /// place the search arrives at, compared with the whole index) makes a graph search cross
+    /// everything in between. Below this share of the matches to be expected there, a search
+    /// the planner chose starts among the matches instead: `seeds` of them, spread over the
+    /// index, are scored, and an ACORN search goes on from them
+    /// (PlanReason::Correlated). In [0, 1]; 0: never. See docs/performance.md.
+    double correlation_below = 0.25;
+    std::size_t seeds = 64;  ///< at least 1
 };
 
 /// Throws std::invalid_argument for settings outside their valid range.

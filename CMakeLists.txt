@@ -127,7 +127,7 @@ endif()
 # GCC does that by default on ARM, changing rounding there. MSVC's default
 # (/fp:precise) does not fuse.
 if(NOT MSVC)
-  set_source_files_properties(src/kmeans.cpp src/codec.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  set_source_files_properties(src/kmeans.cpp src/codec.cpp src/sparse.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
 endif()
 
 # Warnings and optional sanitizers for every target we build

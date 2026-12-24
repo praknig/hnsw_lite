@@ -19,6 +19,8 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <functional>
+#include <limits>
 #include <map>
 #include <numeric>
 #include <stdexcept>
@@ -84,8 +86,7 @@ void SparseIndex::insert_unlocked(std::uint64_t id, SparseVector v, const Metada
     reserve_one_more(docs_);
     for (const std::uint32_t t : v.indices) {
         Posting& p = postings_[t];
-        reserve_one_more(p.slots);
-        reserve_one_more(p.weights);
+        p.reserve_one();
         df_.try_emplace(t, 0);  // incremented below without allocating
     }
     auto unreserve = [&]() noexcept {  // drop the counts created above if this fails
@@ -103,9 +104,7 @@ void SparseIndex::insert_unlocked(std::uint64_t id, SparseVector v, const Metada
         throw;
     }
     for (std::size_t i = 0; i < v.size(); ++i) {
-        Posting& p = postings_[v.indices[i]];
-        p.slots.push_back(slot);
-        p.weights.push_back(v.values[i]);
+        postings_[v.indices[i]].append(slot, v.values[i]);
         ++df_[v.indices[i]];
     }
     posting_entries_ += v.size();
@@ -307,6 +306,171 @@ std::size_t SparseIndex::slots() const {
     return id_of_.size();
 }
 
+/// A place in one query term's posting list.
+struct SparseIndex::Cursor {
+    static constexpr NodeId kEnd = kEmpty;  // after the last entry: larger than every slot
+    const Posting* list;
+    float weight;
+    std::size_t order;     // of the term in the query: sums are made in that order
+    double bound;          // the most this list can add to a document (0 if it can only subtract)
+    std::size_t at = 0, block = 0;
+    NodeId slot = 0;
+
+    Cursor(const Posting& p, float w, std::size_t i) : list(&p), weight(w), order(i), bound(most(p.all)), slot(p.slots.front()) {}
+    double most(const Posting::Bounds& b) const { return std::max(0.0, double(weight) * double(weight > 0 ? b.most : b.least)); }
+    void next() { slot = ++at < list->slots.size() ? list->slots[at] : kEnd; }
+    /// Moves `block` (not the position) to the block where `to` would be. False: past the end.
+    bool look(NodeId to) {
+        const std::size_t n = list->slots.size();
+        block = std::max(block, at / Posting::kBlock);
+        while (block < list->blocks.size() && list->slots[std::min(n, (block + 1) * Posting::kBlock) - 1] < to) ++block;
+        return block < list->blocks.size();
+    }
+    NodeId block_last() const { return list->slots[std::min(list->slots.size(), (block + 1) * Posting::kBlock) - 1]; }
+    /// Moves to the first entry not before `to`.
+    void seek(NodeId to) {
+        if (slot >= to) return;
+        if (!look(to)) {
+            at = list->slots.size();
+            slot = kEnd;
+            return;
+        }
+        const auto begin = list->slots.begin();
+        const auto from = begin + std::ptrdiff_t(std::max(at, block * Posting::kBlock));
+        const auto end = begin + std::ptrdiff_t(std::min(list->slots.size(), (block + 1) * Posting::kBlock));
+        at = std::size_t(std::lower_bound(from, end, to) - begin);
+        slot = list->slots[at];
+    }
+};
+
+// Block-Max WAND (Ding and Suel, SIGIR 2011). The terms' lists are read side by side, each
+// at its next document, in the order of those documents. The first document that the lists
+// up to it could together lift to the k-th best score is the next candidate; the same test
+// with the bounds of the blocks it would be in, much tighter, often rules out every
+// document up to the end of the nearest block, unread. A candidate that remains is scored
+// in full, its terms in the query's order: the sum an exhaustive search makes, bit for bit.
+template <class Accept>
+std::optional<std::vector<SearchResult>> SparseIndex::skip_search(const SparseVector& q, std::size_t k, const Accept& accept,
+                                                                  const SearchOptions& options, SearchStats& stats,
+                                                                  std::size_t entries) const {
+    std::vector<Cursor> cursors;
+    cursors.reserve(q.size());
+    double slack = 0;  // what rounding can add to a sum in float, generously
+    for (std::size_t i = 0; i < q.size(); ++i)
+        if (const auto it = postings_.find(q.indices[i]); it != postings_.end() && !it->second.slots.empty()) {
+            cursors.emplace_back(it->second, q.values[i], i);
+            slack += std::fabs(double(q.values[i])) * std::max(std::fabs(double(it->second.all.most)), std::fabs(double(it->second.all.least)));
+        }
+    slack = slack * 2.4e-7 * double(q.size() + 2) + 1e-44 * double(q.size() + 2);  // the latter: products too small for float
+    const auto better = [](const SearchResult& a, const SearchResult& b) {
+        return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
+    };
+    std::vector<SearchResult> best;  // a heap, the worst on top
+    best.reserve(std::min(k, live_count_) + 1);
+    std::vector<Cursor*> order;
+    for (Cursor& c : cursors) order.push_back(&c);
+    const auto by_slot = [](const Cursor* a, const Cursor* b) { return a->slot < b->slot; };
+    std::sort(order.begin(), order.end(), by_slot);
+    const auto settle = [&](std::size_t moved) {  // the first `moved` have moved on: back in order
+        for (std::size_t i = moved; i-- > 0;)
+            for (std::size_t j = i; j + 1 < order.size() && order[j + 1]->slot < order[j]->slot; ++j) std::swap(order[j], order[j + 1]);
+        while (!order.empty() && order.back()->slot == Cursor::kEnd) order.pop_back();
+    };
+    // A score that k documents are known to reach, so that skipping can start at once: the
+    // k-th largest contribution of one term, where no term can take anything away. Read off
+    // the shorter lists only. (Not with a predicate: it is asked only about candidates.)
+    double floor = -1.0;
+    const bool only_adds = std::all_of(cursors.begin(), cursors.end(), [](const Cursor& c) { return c.weight > 0 ? c.list->all.least >= 0 : c.list->all.most <= 0; });
+    if (only_adds && !options.predicate) {
+        std::vector<double> parts_of;
+        for (const Cursor& c : cursors) {
+            const std::size_t n = c.list->slots.size();
+            if (n < k || n > 8192 || c.bound <= floor) continue;
+            parts_of.clear();
+            for (std::size_t j = 0; j < n; ++j)
+                if (live_[c.list->slots[j]] && accept(c.list->slots[j])) parts_of.push_back(double(c.weight) * double(c.list->weights[j]));
+            if (parts_of.size() < k) continue;
+            std::nth_element(parts_of.begin(), parts_of.begin() + std::ptrdiff_t(k - 1), parts_of.end(), std::greater<>{});
+            floor = std::max(floor, parts_of[k - 1]);
+        }
+    }
+    std::vector<std::pair<std::size_t, float>> parts;
+    double checked_at = 0;
+    int slow = 0;
+    for (std::size_t steps = 0; !order.empty(); ++steps) {
+        if ((steps & 255) == 0 && ((options.deadline && std::chrono::steady_clock::now() >= *options.deadline) ||
+                                   (options.cancel && options.cancel->load()))) {
+            stats.stopped_early = true;
+            break;
+        }
+        if (entries != 0 && (steps & 255) == 255) {
+            // A step costs as much as reading some 4 entries. At the pace of the last 256,
+            // will the rest take more than reading everything? Once is chance (and the first
+            // steps, while the best k fill up, are the slowest): three times in a row it is not.
+            const double now = double(order.front()->slot), size = double(id_of_.size());
+            const double pace = std::max(1.0, now - checked_at) / 256.0;  // documents a step
+            slow = (size - now) / pace * 4.0 > double(entries) ? slow + 1 : 0;
+            if (slow == 3) return std::nullopt;
+            checked_at = now;
+        }
+        const bool full = best.size() >= k, bounded = full || floor >= 0;
+        // A score at least this may still enter (the floor is of exact products: rounding counts twice).
+        const double needed = std::max(full ? -double(best.front().distance) - slack : -std::numeric_limits<double>::infinity(),
+                                       floor >= 0 ? floor - 2 * slack : -std::numeric_limits<double>::infinity());
+        std::size_t pivot = 0;
+        if (bounded) {
+            double sum = 0;
+            while (pivot < order.size() && (sum += order[pivot]->bound) < needed) ++pivot;
+            if (pivot == order.size()) break;  // no document left can enter
+        }
+        const NodeId candidate = order[pivot]->slot;
+        while (pivot + 1 < order.size() && order[pivot + 1]->slot == candidate) ++pivot;
+        if (bounded) {
+            double sum = 0;
+            for (std::size_t i = 0; i <= pivot; ++i)
+                if (order[i]->look(candidate)) sum += order[i]->most(order[i]->list->blocks[order[i]->block]);
+            if (sum < needed) {  // nothing up to the end of the nearest block, or the next list's document
+                NodeId to = pivot + 1 < order.size() ? order[pivot + 1]->slot : Cursor::kEnd;
+                for (std::size_t i = 0; i <= pivot; ++i)
+                    if (order[i]->look(candidate)) to = std::min(to, order[i]->block_last() + 1);
+                for (std::size_t i = 0; i <= pivot; ++i) order[i]->seek(to);
+                settle(pivot + 1);
+                continue;
+            }
+        }
+        if (order.front()->slot != candidate) {  // bring the lists before it up to it
+            std::size_t behind = 0;
+            while (order[behind]->slot != candidate) order[behind++]->seek(candidate);
+            settle(behind);
+            continue;
+        }
+        std::size_t here = 0;
+        while (here < order.size() && order[here]->slot == candidate) ++here;
+        if (live_[candidate]) {
+            parts.clear();
+            for (std::size_t i = 0; i < here; ++i) parts.push_back({order[i]->order, order[i]->weight * order[i]->list->weights[order[i]->at]});
+            std::sort(parts.begin(), parts.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+            float score = 0.0f;
+            for (const auto& [i, x] : parts) score += x;
+            ++stats.nodes_visited;
+            stats.distance_computations += here;
+            const SearchResult r{id_of_[candidate], -score};
+            if ((!full || better(r, best.front())) && accept(candidate)) {
+                best.push_back(r);
+                std::push_heap(best.begin(), best.end(), better);
+                if (best.size() > k) {
+                    std::pop_heap(best.begin(), best.end(), better);
+                    best.pop_back();
+                }
+            }
+        }
+        for (std::size_t i = 0; i < here; ++i) order[i]->next();
+        settle(here);
+    }
+    std::sort_heap(best.begin(), best.end(), better);
+    return best;
+}
+
 std::vector<SearchResult> SparseIndex::search(const SparseVector& query, std::size_t k, const SearchOptions& options) const {
     if (options.diversity) throw std::invalid_argument("SearchOptions::diversity: dense indexes only (it compares the documents' vectors)");
     if (options.modifiers && !options.modifiers->empty()) {  // opt-in: base score is the dot product
@@ -359,6 +523,27 @@ std::vector<SearchResult> SparseIndex::search(const SparseVector& query, std::si
             options.stats->distance_computations = visited;
         }
         return found;
+    }
+    const auto accept = [&](NodeId s) { return (!compiled || compiled->matches(s)) && (!options.predicate || options.predicate(id_of_[s])); };
+    if (options.strategy != Strategy::ForceExact) {
+        std::size_t entries = 0;
+        double magnitude = 0;  // no partial sum can exceed it
+        for (std::size_t i = 0; i < q.size(); ++i)
+            if (const auto it = postings_.find(q.indices[i]); it != postings_.end()) {
+                entries += it->second.slots.size();
+                magnitude += std::fabs(double(q.values[i])) * std::max(std::fabs(double(it->second.all.most)), std::fabs(double(it->second.all.least)));
+            }
+        // Skipping pays for a few results out of long lists. Scores near float's limit could
+        // overflow, and infinities have no order to skip by: read in full.
+        const bool automatic = options.strategy == Strategy::Auto;
+        if ((!automatic || (entries >= 8192 && k <= entries / 2048 && q.size() <= 12)) && magnitude < 1e38) {
+            SearchStats st;
+            auto found = skip_search(q, k, accept, options, st, automatic ? entries : 0);
+            if (found) {
+                if (options.stats) *options.stats = st;
+                return std::move(*found);
+            }
+        }
     }
     // Accumulate the products of the query's terms over their posting lists, in
     // per-thread buffers reused across searches: only the slots touched are reset,
@@ -419,9 +604,7 @@ std::vector<SearchResult> SparseIndex::search(const SparseVector& query, std::si
     std::vector<SearchResult> found;
     found.reserve(touched.size());
     for (const NodeId s : touched) {
-        if (compiled && !compiled->matches(s)) continue;
-        if (options.predicate && !options.predicate(id_of_[s])) continue;
-        found.push_back({id_of_[s], -score[s]});
+        if (accept(s)) found.push_back({id_of_[s], -score[s]});
     }
     const auto better = [](const SearchResult& a, const SearchResult& b) {
         return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
@@ -474,9 +657,7 @@ void SparseIndex::compact_unlocked() {
     std::size_t entries = 0;
     for (NodeId s = 0; s < docs.size(); ++s)
         for (std::size_t i = 0; i < docs[s].size(); ++i) {
-            Posting& p = postings[docs[s].indices[i]];
-            p.slots.push_back(s);
-            p.weights.push_back(docs[s].values[i]);
+            postings[docs[s].indices[i]].append(s, docs[s].values[i]);
             ++entries;
         }
     std::unordered_map<std::uint64_t, NodeId> slot_of;
