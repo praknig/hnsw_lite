@@ -281,12 +281,12 @@ Candidate HnswIndex::greedy_closest(const float* query, Candidate start, int lev
 namespace {
 inline void prefetch_read(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(ptr, 0, 1);
+    __builtin_prefetch(ptr, 0, 3);  // prefetcht0: pull upcoming neighbor directly into L1D
 #endif
 }
 inline void prefetch_write(const void* ptr) noexcept {
 #if defined(__GNUC__) || defined(__clang__)
-    __builtin_prefetch(ptr, 1, 1);
+    __builtin_prefetch(ptr, 1, 3);  // prefetchw: bring visited slot into L1 in exclusive state
 #endif
 }
 inline void prefetch_vector(const float* ptr, std::size_t stride) noexcept {
@@ -301,6 +301,63 @@ inline void prefetch_bytes(const std::uint8_t* ptr, std::size_t n) noexcept {
     if (n > 128) prefetch_read(ptr + 128);
     if (n > 192) prefetch_read(ptr + 192);
 }
+inline std::uint64_t pack_candidate(float d, NodeId id) noexcept {
+    // Canonicalize -0.0f to +0.0f and apply the bijective IEEE-754 order-preserving map
+    // so every heap comparison (including deterministic id tie-break) is a single 64-bit cmp.
+    std::uint32_t u = std::bit_cast<std::uint32_t>(d == 0.0f ? 0.0f : d);
+    u ^= static_cast<std::uint32_t>(static_cast<std::int32_t>(u) >> 31) | 0x80000000u;
+    return (static_cast<std::uint64_t>(u) << 32) | static_cast<std::uint64_t>(id);
+}
+inline Candidate unpack_candidate(std::uint64_t key) noexcept {
+    std::uint32_t u = static_cast<std::uint32_t>(key >> 32);
+    u ^= static_cast<std::uint32_t>(~static_cast<std::int32_t>(u) >> 31) | 0x80000000u;
+    return {std::bit_cast<float>(u), static_cast<NodeId>(key & 0xFFFFFFFFu)};
+}
+
+/// Min-heap of bit-packed (distance, NodeId) uint64_t keys: single-instruction integer
+/// comparisons in sift-up and sift-down, borrowing a thread-local vector backing.
+class PackedMinHeap {
+public:
+    explicit PackedMinHeap(std::vector<std::uint64_t>&& backing) noexcept : h_(std::move(backing)) { h_.clear(); }
+    bool empty() const noexcept { return h_.empty(); }
+    Candidate top() const noexcept { return unpack_candidate(h_[0]); }
+    NodeId top_id() const noexcept { return static_cast<NodeId>(h_[0] & 0xFFFFFFFFu); }
+    void push(Candidate c) { push(c.distance, c.id); }
+    void push(float d, NodeId id) {
+        const std::uint64_t key = pack_candidate(d, id);
+        std::size_t i = h_.size();
+        h_.push_back(key);
+        std::uint64_t* const a = h_.data();
+        while (i > 0) {
+            const std::size_t p = (i - 1) >> 1;
+            if (!(key < a[p])) break;
+            a[i] = a[p];
+            i = p;
+        }
+        a[i] = key;
+    }
+    void pop() noexcept {
+        const std::uint64_t last = h_.back();
+        h_.pop_back();
+        const std::size_t n = h_.size();
+        if (n == 0) return;
+        std::uint64_t* const a = h_.data();
+        std::size_t i = 0;
+        for (;;) {
+            std::size_t ch = (i << 1) + 1;
+            if (ch >= n) break;
+            if (ch + 1 < n && a[ch + 1] < a[ch]) ++ch;
+            if (!(a[ch] < last)) break;
+            a[i] = a[ch];
+            i = ch;
+        }
+        a[i] = last;
+    }
+    std::vector<std::uint64_t> release_storage() noexcept { return std::move(h_); }
+
+private:
+    std::vector<std::uint64_t> h_;
+};
 }  // namespace
 
 std::vector<Candidate> HnswIndex::search_level(const float* query,
@@ -314,24 +371,19 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
     if (exclude != kEmpty) visited.visit(exclude);  // never step onto the excluded node
     const GraphStorage& graph = storage_.graph();
 
-    // candidates: nodes to expand, closest on top (min-heap).
+    // candidates: nodes to expand, closest on top (packed uint64_t min-heap).
     // results:    best `ef` eligible nodes found, worst on top (TopK).
     // Both heaps borrow thread-local backing vectors (moved in, restored on exit),
     // so searches avoid per-call heap allocations while staying fully re-entrant.
-    thread_local std::vector<Candidate> cand_storage;
+    thread_local std::vector<std::uint64_t> cand_storage;
     thread_local std::vector<Candidate> res_storage;
-    using Heap = std::priority_queue<Candidate, std::vector<Candidate>, std::greater<>>;
-    cand_storage.clear();
-    Heap candidates(std::greater<>{}, std::move(cand_storage));
+    PackedMinHeap candidates(std::move(cand_storage));
     TopK results(ef, std::move(res_storage));
     struct GiveBack {  // return both buffers however the search ends
-        Heap& heap;
+        PackedMinHeap& heap;
         TopK& topk;
         ~GiveBack() {
-            struct Access : Heap {
-                static std::vector<Candidate>& of(Heap& q) { return q.*&Access::c; }
-            };
-            cand_storage = std::move(Access::of(heap));
+            cand_storage = heap.release_storage();
             res_storage = topk.release_storage();
         }
     } give_back{candidates, results};
@@ -351,20 +403,24 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
 
     if (level == 0 && !locks && dist.path == NodeDistance::Path::Vectors && m0 <= 64) {
         // Specialized hot path for unlocked full-precision level-0 search:
-        // uses unchecked layer-0 access, two-phase visited + vector prefetching,
-        // and direct distance calls while preserving the exact visit/scoring order.
+        // branchless visited compaction, single row_unchecked resolution per neighbor,
+        // L1 prefetching, and a register-cached `worst` threshold whose IEEE-754
+        // `!(d < worst)` test rejects both out-of-beam distances and NaN in 1 comiss.
         const VectorStore* const vectors = dist.vectors;
         const DistanceFn fn = dist.fn;
         const std::size_t stride = dist.stride;
         const bool cosine = dist.cosine;
+        bool full = results.full();
+        float worst = full ? results.worst_distance() : std::numeric_limits<float>::infinity();
         NodeId raw[64];
         NodeId todo[64];
+        const float* todo_ptrs[64];
         while (!candidates.empty()) {
             if ((++steps & 31) == 0 && detail::search_should_stop()) break;
             const Candidate current = candidates.top();
-            if (results.full() && current.distance > results.worst_distance()) break;
+            if (full && current.distance > worst) break;
             candidates.pop();
-            if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top().id));
+            if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top_id()));
             ++expanded;
 
             const NodeId* const lp = graph.layer0_unchecked(current.id);
@@ -375,22 +431,34 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                 raw[deg] = nb;
                 prefetch_write(visited.mark_ptr(nb));
             }
-            std::size_t todo_n = 0;
-            for (std::size_t i = 0; i < deg; ++i) {
-                const NodeId nb = raw[i];
-                if (visited.visit(nb)) {
-                    todo[todo_n++] = nb;
-                    if (todo_n <= 3) prefetch_vector(vectors->row_unchecked(nb), stride);
-                }
+            const std::size_t todo_n = visited.compact_unvisited(raw, deg, todo);
+            const std::size_t pf_init = std::min<std::size_t>(todo_n, 3);
+            for (std::size_t i = 0; i < pf_init; ++i) {
+                const float* const p = vectors->row_unchecked(todo[i]);
+                todo_ptrs[i] = p;
+                prefetch_vector(p, stride);
+            }
+            for (std::size_t i = pf_init; i < todo_n; ++i) {
+                todo_ptrs[i] = vectors->row_unchecked(todo[i]);
             }
             computed += todo_n;
             for (std::size_t i = 0; i < todo_n; ++i) {
-                if (i + 3 < todo_n) prefetch_vector(vectors->row_unchecked(todo[i + 3]), stride);
+                if (i + 3 < todo_n) prefetch_vector(todo_ptrs[i + 3], stride);
                 const NodeId nb = todo[i];
-                const float d = index_distance(fn(query, vectors->row_unchecked(nb), stride), cosine);
-                if (results.full() && d >= results.worst_distance()) continue;
-                candidates.push({d, nb});
-                if (all_eligible || eligible(nb)) results.push({d, nb});
+                float d = fn(query, todo_ptrs[i], stride);
+                if (cosine && d < 0.0f) d = 0.0f;
+                if (full) {
+                    if (!(d < worst)) continue;  // rejects both d >= worst and NaN in 1 compare
+                } else {
+                    d = ordered_distance(d);
+                }
+                candidates.push(d, nb);
+                if (all_eligible || eligible(nb)) {
+                    if (results.push({d, nb})) {
+                        full = results.full();
+                        if (full) worst = results.worst_distance();
+                    }
+                }
             }
             if (budget && computed >= budget) {
                 if (over_budget) *over_budget = true;  // GCOVR_EXCL_BR_LINE
@@ -400,53 +468,139 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
     } else if (level == 0 && !locks &&
                (dist.path == NodeDistance::Path::Direct || dist.path == NodeDistance::Path::Codes) && m0 <= 64) {
         // Specialized hot path for unlocked quantized level-0 search (F16/BF16 direct
-        // and SQ8/RaBitQ/PQ/Binary coded): two-phase visited + code-row prefetching
-        // hides DRAM latency when codes exceed L3 cache.
+        // and SQ8/RaBitQ/PQ/Binary coded): hoists codec/metric dispatch outside the
+        // traversal loop so every neighbor runs a direct SIMD kernel with zero virtual
+        // calls, branchless visited compaction, pre-resolved code pointers, L1 prefetching,
+        // and a register-cached `worst`.
         const VectorCodec* const codec = dist.codec;
         const std::vector<float>* const table = dist.table;
         const std::uint8_t* const codes = dist.codes;
         const std::size_t cs = dist.code_size;
-        const bool is_direct = dist.path == NodeDistance::Path::Direct;
-        NodeId raw[64];
-        NodeId todo[64];
-        while (!candidates.empty()) {
-            if ((++steps & 31) == 0 && detail::search_should_stop()) break;
-            const Candidate current = candidates.top();
-            if (results.full() && current.distance > results.worst_distance()) break;
-            candidates.pop();
-            if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top().id));
-            ++expanded;
+        const CodeKernels& k = codec->kernels();
+        const std::size_t d_dim = codec->dim();
+        const CodecKind kind = codec->kind();
 
-            const NodeId* const lp = graph.layer0_unchecked(current.id);
-            std::size_t deg = 0;
-            for (; deg < m0; ++deg) {
-                const NodeId nb = lp[deg];
-                if (nb == kEmpty) break;
-                raw[deg] = nb;
-                prefetch_write(visited.mark_ptr(nb));
-            }
-            std::size_t todo_n = 0;
-            for (std::size_t i = 0; i < deg; ++i) {
-                const NodeId nb = raw[i];
-                if (visited.visit(nb)) {
-                    todo[todo_n++] = nb;
-                    if (todo_n <= 4) prefetch_bytes(codes + std::size_t(nb) * cs, cs);
+        auto run_quant = [&](auto&& eval_code) {
+            const std::uint8_t* const q_codes = codes;
+            const std::size_t q_cs = cs;
+            const std::size_t q_m0 = m0;
+            const bool q_all_eligible = all_eligible;
+            const std::size_t q_budget = budget;
+            std::size_t q_expanded = expanded, q_computed = computed, q_steps = steps;
+            bool full = results.full();
+            float worst = full ? results.worst_distance() : std::numeric_limits<float>::infinity();
+            NodeId raw[64];
+            NodeId todo[64];
+            const std::uint8_t* todo_codes[64];
+            while (!candidates.empty()) {
+                if ((++q_steps & 31) == 0 && detail::search_should_stop()) break;
+                const Candidate current = candidates.top();
+                if (full && current.distance > worst) break;
+                candidates.pop();
+                if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top_id()));
+                ++q_expanded;
+
+                const NodeId* const lp = graph.layer0_unchecked(current.id);
+                std::size_t deg = 0;
+                for (; deg < q_m0; ++deg) {
+                    const NodeId nb = lp[deg];
+                    if (nb == kEmpty) break;
+                    raw[deg] = nb;
+                    prefetch_write(visited.mark_ptr(nb));
+                }
+                const std::size_t todo_n = visited.compact_unvisited(raw, deg, todo);
+                const std::size_t pf_init = std::min<std::size_t>(todo_n, 4);
+                for (std::size_t i = 0; i < pf_init; ++i) {
+                    const std::uint8_t* const cp = q_codes + std::size_t(todo[i]) * q_cs;
+                    todo_codes[i] = cp;
+                    prefetch_bytes(cp, q_cs);
+                }
+                for (std::size_t i = pf_init; i < todo_n; ++i) {
+                    todo_codes[i] = q_codes + std::size_t(todo[i]) * q_cs;
+                }
+                q_computed += todo_n;
+                for (std::size_t i = 0; i < todo_n; ++i) {
+                    if (i + 4 < todo_n) prefetch_bytes(todo_codes[i + 4], q_cs);
+                    const NodeId nb = todo[i];
+                    float d = eval_code(todo_codes[i]);
+                    if (full) {
+                        if (!(d < worst)) continue;
+                    } else {
+                        d = ordered_distance(d);
+                    }
+                    candidates.push(d, nb);
+                    if (q_all_eligible || eligible(nb)) {
+                        if (results.push({d, nb})) {
+                            full = results.full();
+                            if (full) worst = results.worst_distance();
+                        }
+                    }
+                }
+                if (q_budget && q_computed >= q_budget) {
+                    if (over_budget) *over_budget = true;  // GCOVR_EXCL_BR_LINE
+                    break;
                 }
             }
-            computed += todo_n;
-            for (std::size_t i = 0; i < todo_n; ++i) {
-                if (i + 4 < todo_n) prefetch_bytes(codes + std::size_t(todo[i + 4]) * cs, cs);
-                const NodeId nb = todo[i];
-                const std::uint8_t* const code = codes + std::size_t(nb) * cs;
-                const float d = is_direct ? codec->distance_direct(query, code) : codec->distance(*table, code);
-                if (results.full() && d >= results.worst_distance()) continue;
-                candidates.push({d, nb});
-                if (all_eligible || eligible(nb)) results.push({d, nb});
+            expanded = q_expanded;
+            computed = q_computed;
+            steps = q_steps;
+        };
+
+        if (kind == CodecKind::F16 || kind == CodecKind::BF16) {
+            const bool f16 = kind == CodecKind::F16;
+            if (metric_ == Metric::L2) {
+                const auto half_fn = f16 ? k.f16_l2 : k.bf16_l2;
+                run_quant([=](const std::uint8_t* code) noexcept {
+                    return half_fn(query, reinterpret_cast<const std::uint16_t*>(code), d_dim);
+                });
+            } else {
+                const auto half_fn = f16 ? k.f16_dot : k.bf16_dot;
+                const bool is_cos = metric_ == Metric::Cosine;
+                run_quant([=](const std::uint8_t* code) noexcept {
+                    const float dot = half_fn(query, reinterpret_cast<const std::uint16_t*>(code), d_dim);
+                    return is_cos ? 1.0f - dot : -dot;
+                });
             }
-            if (budget && computed >= budget) {
-                if (over_budget) *over_budget = true;  // GCOVR_EXCL_BR_LINE
-                break;
+        } else if (kind == CodecKind::SQ8) {
+            if (metric_ == Metric::L2) {
+                const auto sq8_l2_fn = k.sq8_l2;
+                const float* const t_ptr = table->data();
+                const float* const s_ptr = static_cast<const SQ8Codec*>(codec)->step().data();
+                run_quant([=](const std::uint8_t* code) noexcept {
+                    return sq8_l2_fn(t_ptr, s_ptr, code, d_dim);
+                });
+            } else {
+                const auto sq8_i8_fn = k.sq8_dot_i8;
+                const auto* const w8 = reinterpret_cast<const std::int8_t*>(table->data() + 4);
+                double numbers[2];
+                std::memcpy(numbers, table->data(), sizeof numbers);
+                const double c0 = numbers[0], c1 = numbers[1];
+                const bool is_cos = metric_ == Metric::Cosine;
+                run_quant([=](const std::uint8_t* code) noexcept {
+                    const double dot = c0 + c1 * double(sq8_i8_fn(w8, code, d_dim));
+                    return static_cast<float>(is_cos ? 1.0 - dot : -dot);
+                });
             }
+        } else if (kind == CodecKind::RaBitQ) {
+            const auto* const rq = static_cast<const RaBitQCodec*>(codec);
+            const auto bits_fn = k.bits_sum;
+            const float* const w_ptr = table->data();
+            const float sum = (*table)[d_dim], qnorm = (*table)[d_dim + 1], cq = (*table)[d_dim + 2];
+            const float inv_sq = rq->inv_sqrt_d();
+            const std::size_t bb = rq->bit_bytes();
+            const Metric met = metric_;
+            run_quant([=](const std::uint8_t* code) noexcept {
+                float factors[2];
+                std::memcpy(factors, code + bb, sizeof factors);
+                const float xq = (2.0f * bits_fn(w_ptr, code, d_dim) - sum) * inv_sq;
+                const float estimate = factors[1] > 0 ? std::clamp(xq / factors[1], -1.0f, 1.0f) : 0.0f;
+                const double no = factors[0], nq = qnorm, e = estimate;
+                if (met == Metric::L2) return static_cast<float>(std::max(0.0, no * no + nq * nq - 2.0 * no * nq * e));
+                const double dot = double(cq) + no * nq * e;
+                return static_cast<float>(met == Metric::Cosine ? 1.0 - dot : -dot);
+            });
+        } else {
+            run_quant([=](const std::uint8_t* code) { return codec->distance(*table, code); });
         }
     } else {
         std::vector<NodeId> copy;  // parallel linking: each list is copied under its lock

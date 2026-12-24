@@ -194,13 +194,11 @@ float BinaryCodec::distance(const std::vector<float>& table, const std::uint8_t*
 }
 
 PQCodec::PQCodec(std::size_t dim, Metric metric, std::size_t parts)
-    : VectorCodec(dim, metric), parts_(parts == 0 ? std::max<std::size_t>(1, dim / 8) : parts) {
+    : VectorCodec(dim, metric),
+      parts_(parts == 0 ? std::max<std::size_t>(1, dim / 8) : parts),
+      part_base_(dim / parts_),
+      part_extra_(dim % parts_) {
     if (parts_ > dim) throw std::invalid_argument("PQ: more parts than dimensions");
-}
-
-std::size_t PQCodec::part_begin(std::size_t p) const {
-    const std::size_t base = dim() / parts_, extra = dim() % parts_;  // the first `extra` parts get one more
-    return p * base + std::min(p, extra);
 }
 
 void PQCodec::train(std::span<const float> sample) {
@@ -367,7 +365,10 @@ void walsh_hadamard(float* x, std::size_t n) {
 }
 }  // namespace
 
-RaBitQCodec::RaBitQCodec(std::size_t dim, Metric metric) : VectorCodec(dim, metric), block_(largest_power_of_two(dim)) {}
+RaBitQCodec::RaBitQCodec(std::size_t dim, Metric metric)
+    : VectorCodec(dim, metric),
+      block_(largest_power_of_two(dim)),
+      inv_sqrt_d_(1.0f / std::sqrt(static_cast<float>(dim))) {}
 
 std::vector<float> RaBitQCodec::state() const {
     std::vector<float> s(centroid_);
@@ -523,8 +524,8 @@ float RaBitQCodec::distance(const std::vector<float>& table, const std::uint8_t*
     std::memcpy(factors, code + bit_bytes(), sizeof factors);
     const std::size_t d = dim();
     const float sum = table[d], qnorm = table[d + 1], cq = table[d + 2];
-    // <x, u_q> from the set bits: (2 * sum over set bits - sum over all) / sqrt(d).
-    const float xq = (2.0f * kernels_.bits_sum(table.data(), code, d) - sum) / std::sqrt(static_cast<float>(d));
+    // <x, u_q> from the set bits: (2 * sum over set bits - sum over all) * (1 / sqrt(d)).
+    const float xq = (2.0f * kernels_.bits_sum(table.data(), code, d) - sum) * inv_sqrt_d_;
     // <u_o, u_q>, a cosine: clamped to its range. encode() never writes <x, u> = 0, but a
     // zeroed code could hold it: 0, not a division by zero (std::clamp passes NaN through).
     const float estimate = factors[1] > 0 ? std::clamp(xq / factors[1], -1.0f, 1.0f) : 0.0f;
