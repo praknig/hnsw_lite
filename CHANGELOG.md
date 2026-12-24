@@ -58,6 +58,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   of them). The IDs of string keys are such numbers, so `facets(ids=...)` often failed with them.
 - **Python: an integer beyond 64 bits in metadata or a filter** raised `RuntimeError` with a message
   about C++ types; it is now a `ValueError` that says so.
+- **A damaged collection or sparse index is refused with `FormatError`, always.** Stored metadata fields without a name, or two of one name, threw `std::invalid_argument`.
 - **Collections whose vectors take more than 4 GB can be saved.** `save()` and checkpoints threw `std::length_error`. Smaller collections are written exactly as before.
 
 - **A damaged log could silently lose acknowledged changes.** If a log record's length was damaged so that it pointed past the end of the file, recovery took it for a write cut short by a crash and deleted it with every record after it. It is now refused with `FormatError`, and nothing is cut off. The file format is unchanged.
