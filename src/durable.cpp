@@ -128,11 +128,10 @@ Opened<Index> open_dir(const std::string& dir, Kind kind, Create&& create, Load&
         for (const std::uint64_t l : numbered_files(dir, "snapshot-", ".idx")) fs::remove(join(dir, snapshot_name(l)));
         for (const std::uint64_t l : numbered_files(dir, "wal-", ".log")) fs::remove(join(dir, segment_name(l)));
         identity = random_identity();
-        write_meta(dir, kind, identity);
-        o.index = create();
+        o.index = create();  // may refuse the settings: before anything is written
         write_durably(dir, join(dir, snapshot_name(1)), [&](std::ostream& out) { o.index->save(out); });
         o.log = WalWriter::create(join(dir, segment_name(1)), identity, 1);
-        wal::sync_directory(dir);
+        write_meta(dir, kind, identity);  // last (it syncs the directory): with DURABLE, the directory is complete
         st.created = true;
         st.snapshot_lsn = 1;
     } else {
@@ -205,11 +204,14 @@ template <class Save>
 std::uint64_t checkpoint_dir(detail::DurableState& d, ChangeLog& log, Save&& save) {
     const std::uint64_t lsn = log.writer().next_lsn();
     const std::string snap = join(d.dir, snapshot_name(lsn));
+    const std::string segment = join(d.dir, segment_name(lsn));
+    // A log that failed with nothing in its segment has no new segment to move to (it
+    // would have the same name): this one is started again.
+    if (log.writer().broken() && log.writer().path() == segment) log.writer().restart(d.identity);
     if (fs::exists(snap)) return lsn;  // nothing logged since the last one
     // 1. A new segment, so that the snapshot covers exactly what precedes it. If an
     //    earlier attempt rotated already and then failed to write its snapshot, the
     //    log is still that segment, with nothing in it: retry the snapshot alone.
-    const std::string segment = join(d.dir, segment_name(lsn));
     if (log.writer().path() != segment) {
         if (!log.writer().broken()) log.writer().sync();
         log.rotate(WalWriter::create(segment, d.identity, lsn));  // heals a failed log: the snapshot holds the true state

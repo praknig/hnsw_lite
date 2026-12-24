@@ -18528,6 +18528,173 @@ TEST(durable, du21_sparse_log_record_refusals) {
     CHECK(t.size() == 1);  // what came before the refusal was applied; the caller discards the index
 }
 
+TEST(wal, wl20_a_damaged_length_is_corruption) {
+    // A record's length is not covered by its checksum. Damaged to point past the end of
+    // the file, it looked like a torn write, and every record after it was cut off.
+    const std::string path = wal_path("wl20");
+    {
+        WalWriter w = WalWriter::create(path, 7, 1);
+        for (unsigned i = 0; i < 6; ++i) w.append(2, wal_payload(30, i));
+    }
+    const std::string bytes = read_file(path);
+    const std::size_t rec = wal::kRecordHeaderSize + 30;
+    auto flipped = [&](std::size_t record, int bit) {
+        std::string f = bytes;
+        char& c = f[wal::kHeaderSize + record * rec + std::size_t(bit / 8)];
+        c = char(c ^ (1 << (bit % 8)));
+        return f;
+    };
+    bool refused = true;
+    for (std::size_t record = 0; record < 5; ++record)
+        for (int bit = 0; bit < 32; ++bit) {
+            write_file(path, flipped(record, bit));
+            bool threw = false;
+            try {
+                (void)WalWriter::open(path, 7);
+            } catch (const FormatError&) {
+                threw = true;
+            }
+            refused = refused && threw && read_file(path).size() == bytes.size();  // and nothing cut off
+        }
+    CHECK(refused);
+    // Damaged so that the record seems to end exactly at the end of the file.
+    std::string f = bytes;
+    f[wal::kHeaderSize + rec] = char(5 * rec - wal::kRecordHeaderSize);
+    write_file(path, f);
+    CHECK_THROWS_AS(FormatError, (void)wal::read_segment(path));
+    // Several records damaged, and the last one torn as well: what is left still proves it.
+    f = flipped(1, 20);
+    for (std::size_t i = 0; i < rec; ++i) f[wal::kHeaderSize + 2 * rec + i] = char(0xAB);
+    write_file(path, f.substr(0, f.size() - 3));
+    CHECK_THROWS_AS(FormatError, (void)wal::read_segment(path));
+    std::filesystem::remove(path);
+}
+
+TEST(wal, wl21_a_torn_record_of_many_ids_is_still_a_torn_tail) {
+    // A payload of consecutive integers is full of plausible sequence numbers and lengths:
+    // the search for a later record must neither take them for one nor slow down.
+    const std::string path = wal_path("wl21");
+    std::vector<unsigned char> ids(std::size_t(8) << 20);
+    for (std::size_t i = 0; i < ids.size() / 8; ++i) persist::to_little_endian(std::uint64_t(i), ids.data() + 8 * i);
+    {
+        WalWriter w = WalWriter::create(path, 7, 1);
+        w.append(2, wal_payload(30, 1));
+        w.append(2, ids);
+    }
+    const std::string bytes = read_file(path);
+    write_file(path, bytes.substr(0, bytes.size() - 5));
+    with_watchdog(60, "wl21", [&] {
+        const WalScan s = wal::read_segment(path);
+        CHECK(s.records.size() == 1 && s.torn_tail());
+    });
+    std::filesystem::remove(path);
+}
+
+TEST(wal, wl22_restarting_an_empty_segment) {
+    const std::string path = wal_path("wl22");
+    {
+        WalWriter w = WalWriter::create(path, 7, 5);
+        wal_faults::fail_sync_after = 0;
+        CHECK_THROWS_AS(std::runtime_error, w.sync());
+        // The disk still fails, at each step: the writer stays broken.
+        wal_faults::fail_truncate_after = 0;
+        CHECK_THROWS_AS(std::runtime_error, w.restart(7));
+        wal_faults::fail_write_after_bytes = 3;
+        CHECK_THROWS_AS(std::runtime_error, w.restart(7));
+        wal_faults::fail_sync_after = 0;
+        CHECK_THROWS_AS(std::runtime_error, w.restart(7));
+        wal_faults::disarm();
+        CHECK(w.broken());
+        w.restart(7);
+        CHECK(!w.broken() && w.append(2, wal_payload(30, 1)) == 5);
+        CHECK_THROWS_AS(std::logic_error, w.restart(7));  // it holds a record now: never cut off
+    }
+    const WalScan s = wal::read_segment(path);
+    CHECK(s.identity == 7 && s.first_lsn == 5 && s.records.size() == 1 && !s.torn_tail());
+    std::filesystem::remove(path);
+}
+
+TEST(durable, du22_a_damaged_length_never_loses_later_changes) {
+    auto data = random_vectors(40, 8, 2430);
+    const std::string dir = durable_dir("du22");
+    {
+        auto h = HnswIndex::open_durable(dir, 8, Metric::L2);
+        for (std::uint64_t i = 0; i < 40; ++i) h->add(i, data[i]);
+    }
+    const std::string seg = (std::filesystem::path(dir) / files_of(dir, "wal-").back()).string();
+    const std::string bytes = read_file(seg);
+    std::string f = bytes;
+    f[wal::kHeaderSize + 2] = char(f[wal::kHeaderSize + 2] ^ 0x10);  // the first record: past the end of the file
+    write_file(seg, f);
+    CHECK_THROWS_AS(FormatError, (void)HnswIndex::open_durable(dir, 8, Metric::L2));
+    CHECK(read_file(seg) == f);  // refused without cutting anything off
+    write_file(seg, bytes);
+    CHECK(HnswIndex::open_durable(dir, 8, Metric::L2)->size() == 40);
+    std::filesystem::remove_all(dir);
+}
+
+TEST(durable, du23_a_refused_creation_can_be_retried) {
+    // DURABLE used to be written first: settings then refused (or a crash) left a directory
+    // that looked complete but had no snapshot, and could never be opened.
+    auto data = random_vectors(5, 8, 2431);
+    const std::string dir = durable_dir("du23");
+    HnswParams bad;
+    bad.M = 1;
+    CHECK_THROWS_AS(std::invalid_argument, (void)HnswIndex::open_durable(dir, 8, Metric::L2, bad));
+    CHECK(files_of(dir, "DURABLE").empty());
+    RecoveryStats st;
+    HnswIndex::open_durable(dir, 8, Metric::L2, {}, Schema::dynamic(), {}, &st)->add(1, data[1]);
+    CHECK(st.created);
+    CHECK(HnswIndex::open_durable(dir, 8, Metric::L2)->contains(1));
+    // Everything written but DURABLE (a crash just before it): created again.
+    std::filesystem::remove_all(dir);
+    (void)HnswIndex::open_durable(dir, 8, Metric::L2);
+    std::filesystem::remove(std::filesystem::path(dir) / "DURABLE");
+    HnswIndex::open_durable(dir, 8, Metric::L2, {}, Schema::dynamic(), {}, &st)->add(2, data[2]);
+    CHECK(st.created && HnswIndex::open_durable(dir, 8, Metric::L2)->contains(2));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(durable, du24_a_checkpoint_heals_a_log_that_failed_while_empty) {
+    // The snapshot for that point already exists: the checkpoint returned without healing.
+    auto data = random_vectors(50, 8, 2432);
+    const std::string dir = durable_dir("du24");
+    DurableOptions buffered;  // no background flush to meet the simulated errors
+    buffered.durability = Durability::Buffered;
+    auto break_log = [&](auto& index, std::uint64_t id) {
+        wal_faults::fail_write_after_bytes = 5;
+        wal_faults::fail_truncate_after = 0;
+        CHECK_THROWS_AS(std::runtime_error, index.add(id, data[id]));
+        wal_faults::disarm();
+        CHECK_THROWS_AS(std::runtime_error, index.add(id, data[id]));  // changes refused
+    };
+    std::string expected;
+    {
+        auto h = HnswIndex::open_durable(dir, 8, Metric::L2, {}, Schema::dynamic(), buffered);
+        break_log(*h, 0);  // a new index
+        CHECK(h->checkpoint() == 1);
+        for (std::uint64_t i = 0; i < 20; ++i) h->add(i, data[i]);
+        (void)h->checkpoint();
+        break_log(*h, 20);  // just after a checkpoint
+        wal_faults::fail_sync_after = 0;
+        CHECK_THROWS_AS(std::runtime_error, (void)h->checkpoint());  // the disk still fails: said so
+        wal_faults::disarm();
+        (void)h->checkpoint();
+        for (std::uint64_t i = 20; i < 40; ++i) h->add(i, data[i]);
+        expected = save_bytes(*h);
+    }
+    CHECK(save_bytes(*HnswIndex::open_durable(dir, 8, Metric::L2)) == expected);
+    std::filesystem::remove_all(dir);
+    {
+        auto f = FlatIndex::open_durable(dir, 8, Metric::L2, Schema::dynamic(), {}, {}, buffered);
+        break_log(*f, 0);
+        (void)f->checkpoint();
+        f->add(0, data[0]);
+    }
+    CHECK(FlatIndex::open_durable(dir, 8, Metric::L2)->contains(0));
+    std::filesystem::remove_all(dir);
+}
+
 TEST(durable, du15_every_path) {
     auto data = random_vectors(40, 4, 2420);
     const std::string dir = durable_dir("du15");
