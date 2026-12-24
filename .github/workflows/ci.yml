@@ -302,7 +302,7 @@ jobs:
         # Half of CTest's entries (strided, so heavy shards spread evenly), four at a time.
         run: ctest --test-dir build --output-on-failure -j 4 -I ${{ matrix.shard }},,2
 
-  # Line and branch coverage of the library: runs all 971+ tests across 6 parallel
+  # Line and branch coverage of the library: runs all 1,100+ tests across 6 parallel
   # shards (preserving exact -O0 -fno-inline -fprofile-update=atomic instrumentation),
   # then merges their gcovr JSON tracefiles in the `coverage` job below and enforces
   # >= 99% line and >= 97% branch coverage. Cuts wall-clock time from ~70 min to ~13 min.

@@ -252,6 +252,7 @@ retriever = index.as_retriever(vector_store_query_mode="hybrid", alpha=0.7)
 | Filters | a dict or `Filter`, as [below](#filters) | `MetadataFilters`, nested too; not `text_match` |
 | More | any argument of `Collection.search()` | the same, through `store.query(query, **options)` |
 | One file | `save(path)`, `load(path, embeddings)` | `storage_context.persist()`, `from_persist_path(path)` |
+| Python | 3.9 or later | 3.10 or later (LlamaIndex's own requirement in practice) |
 | Async | every method (searches run in threads, without the GIL) | the same |
 
 Metadata may hold anything JSON can. Strings, numbers, booleans and lists of distinct strings can be filtered by; nested values, `None` and lists of numbers just come back with the document. LangChain metadata may also hold dates: filters compare them, and they come back as ISO strings. A field has one type, the first it was given: a value of another type is kept with the document but filters do not see it, and a warning says so.

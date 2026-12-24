@@ -399,6 +399,11 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `CollectionHit` | `id`, `score`, `vector_rank`, `text_rank`, `sparse_rank`, `vector_distance`, `text_score`, `sparse_score`, `metadata`, `text` |
 | `Collection::scan(options)` → `CollectionPage { documents, next }` | Every document, a page at a time in ascending ID order, optionally filtered; `CollectionScanOptions { filter, limit, after, with_vectors, with_text, with_metadata }` |
 
+| `CollectionOptions::vectors`, `VectorField { name, dim, metric, multi, hnsw }`; `Document::vectors`, `CollectionQuery::vectors`, `CollectionSearchOptions::vector_weights`, `CollectionHit::vectors` | Named vectors |
+| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has the collection's operations, on one tenant's documents, and `clear()` |
+| `rebuild(options)` | Every graph built again, text and sparse sides compacted, while searches and changes continue |
+| `vector_index(field, tenant)`, `multivector_index(field, tenant)` | Read-only access to named vectors' indexes |
+
 ### Maintenance of collections
 
 | Name | Description |
@@ -408,6 +413,48 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `MaintenancePolicy` | `mode` (`Manual`, `Background`), `interval` (1 s), `budget` (250 ms), `checkpoint_bytes` (64 MiB), `checkpoint_records` (100,000), `checkpoint_age` (600 s), `health_check_churn` (0.05), `upkeep_churn` (0.2), `upkeep_nodes` (0: no limit), `rebuild_check_churn` (0.5), `rebuild_drift` (4) |
 | `MaintenanceReport` | `when`, `elapsed`, `health`, `upkept`, `upkeep`, `rebuilt`, `rebuild`, `checkpointed`, `checkpoint_lsn`, `budget_exhausted`, `notes`, `error` |
 | `MaintenanceStatus` | `log_bytes`, `log_records`, `since_checkpoint`, `churn_since_upkeep`, `churn_since_rebuild`, `rounds` |
+
+## Multivectors (`multivector.h`)
+
+| Name | Description |
+|---|---|
+| `MultiVectorIndex(dim, metric, params)` | Documents of many vectors each, found by MaxSim: `add`, `upsert`, `add_batch(ids, counts, vectors, threads)`, `remove`, `contains`, `size`, `vectors`, `get`, `ids`, `search(query, k, options, maxsim)`, `upkeep`, `rebuild`, `save`, `load`, `index()` |
+| `MaxSimOptions { per_vector, ef, rescore }` | How candidates are looked up (0: chosen from `k`) |
+| `maxsim(query, document, dim)`, `maxsim_distance(query, document, dim, metric)` | The score and the distance, computed directly |
+
+## Mapped files and recall targets
+
+| Name | Description |
+|---|---|
+| `HnswIndex`, `FlatIndex`: `save_mapped(path)`, `open_mmap(path, LoadOptions)`, `is_mapped()` | Files used in place, read-only |
+| `LoadOptions { verify_checksum }` | For `load()` and `open_mmap()` |
+| `SearchOptions::target_recall`; `HnswIndex::tune_ef(k, queries, TuneOptions)` → `EfCurve { k, vectors, queries, exact_truth, points, ef_for(target) }` | Asking for a recall instead of an `ef` |
+| `HnswIndex::colocate_links(on)` | Links beside vectors in memory |
+
+## Observability (`observe.h`)
+
+| Name | Description |
+|---|---|
+| `observe(observer, ObserveOptions { name, recall_every })` | On every index and collection |
+| `Observer { on_search(SearchEvent), on_operation(OperationEvent) }` | Your own; `ObserverList` joins several |
+| `Metrics`: `prometheus()`, `otlp_json(resource)`, `value`, `quantile`, `add`, `set`, `observe`, `clear`; `MetricsObserver(metrics)` | Counters and histograms |
+| `LogObserver(function, Options { slow_search, slow_change })` | JSON lines about what was slow or failed |
+
+See [Observability](observability.md).
+
+## Files of vectors (`vector_files.h`)
+
+| Name | Description |
+|---|---|
+| `read_fvecs`, `read_bvecs`, `read_ivecs`, `read_fbin`, `read_vector_file` `(path, limit, first)` → `VectorRows<T> { dim, values, size(), operator[] }` | Reading; the last goes by the extension (`is_vector_file(path)`) |
+| `write_fvecs`, `write_ivecs` `(path, values, dim)` | Writing (`write_vectors_file` in `disk_index.h`: `.fbin`) |
+
+## The server and the C interface
+
+| Name | Description |
+|---|---|
+| `Server(ServerOptions)`: `start`, `run`, `stop`, `add(name, collection)`, `collection(name)`, `collections()`, `metrics()`, `port()`, `url()`, `openapi()` (`server.h`) | HTTP for collections: see [the server](server.md) |
+| `hnsw_lite_c.h` | See [the C interface](c-api.md) |
 
 ## Re-ranking, diversity, dates, expiry and keys
 

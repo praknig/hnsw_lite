@@ -161,7 +161,9 @@ hnsw-lite/
 │   ├── distance_neon.cpp       # NEON, 4 floats per instruction (ARM only)
 │   ├── flat_index.cpp          # FlatIndex implementation
 │   ├── hnsw_index.cpp          # HnswIndex implementation
+│   ├── distance_avx512vnni.cpp, distance_avx512fp16.cpp  # Kernels for newer CPUs
 │   ├── persistence.cpp         # Saving and loading (file format version 3; reads 1 to 3)
+│   ├── mapped.cpp              # Files used in place (format version 4)
 │   ├── kmeans.cpp              # k-means (built without floating-point contraction)
 │   ├── codec.cpp               # Codecs (built without floating-point contraction)
 │   ├── vamana.cpp              # Building and searching Vamana graphs
@@ -175,24 +177,35 @@ hnsw-lite/
 │   ├── durable.cpp             # Durable directories: create, recover, checkpoint
 │   ├── sparse.cpp              # Sparse index, BM25, fusion
 │   ├── text_analysis.cpp       # Tokens, stop words, the Snowball English stemmer
-│   ├── collection.cpp          # Collections
+│   ├── collection.cpp          # Collections, their named vectors and tenants
+│   ├── multivector.cpp         # Documents of many vectors, MaxSim
+│   ├── observe.cpp             # Metrics, the log of slow searches
+│   ├── vector_files.cpp        # .fvecs, .ivecs, .bvecs, .fbin
+│   ├── json.cpp, json_api.cpp  # Strict JSON; settings, documents, queries and results as JSON
+│   ├── c_api.cpp               # The C interface (hnsw_lite_c.h)
+│   ├── http.cpp, server.cpp, openapi.cpp  # The HTTP server
 │   ├── facets.cpp              # Faceted counts
 │   ├── scoring.cpp             # Score modifiers and dates
 │   └── query_planner.cpp       # Compiled filters and the query planner
 ├── tools/
-│   └── hnsw_lite_cli.cpp       # The hnsw-lite tool: inspect, verify, health and export
+│   ├── hnsw_lite_cli.cpp       # The hnsw-lite tool: inspect, verify, health and export
+│   ├── convert.cpp             # compact and convert
+│   └── serve.cpp               # serve
+├── bindings/                   # Rust, Go and Node.js, on the C interface
 ├── tests/
 │   ├── data/                   # Golden files of format versions 1 to 3 (flat, HNSW, IVF, codecs), for compatibility
-│   ├── comprehensive/          # All 978 tests, one file per group, with a built-in runner (test_main.cpp)
+│   ├── comprehensive/          # All 1,109 tests, one file per group, with a built-in runner (test_main.cpp)
 │   ├── test_adversarial.cpp    # Tries to break it: absurd sizes, leaks, unbounded growth
 │   ├── test_races.cpp          # Threads deliberately colliding on every kind of operation
+│   ├── test_c_abi.c            # The C interface, used from C
 │   └── test_cli.cpp            # The command-line tool, run as a program
 ├── fuzz/
-│   ├── fuzz_load.cpp           # libFuzzer harnesses for every loader
+│   ├── fuzz_load.cpp           # libFuzzer harnesses for every loader, JSON and HTTP
 │   └── make_seeds.cpp          # One valid file of each kind, for the fuzzers to start from
 ├── python/
 │   ├── hnsw_lite_lib/
 │   │   ├── __init__.py         # The Python API: Collection, indexes, filters, NumPy and pandas
+│   │   ├── langchain.py, llama_index.py  # Vector stores for these frameworks (_rag.py: what they share)
 │   │   ├── hnswlib.py          # A drop-in for hnswlib's Python API
 │   │   └── importers.py        # From hnswlib files, FAISS indexes, Chroma collections
 │   ├── src/

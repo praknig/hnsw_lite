@@ -7,12 +7,12 @@ The Python package has its own pytest suite in `python/tests` (51 tests: convers
 
 ## Fuzzing
 
-`bash .github/scripts/fuzz.sh [seconds]` fuzzes every file loader with libFuzzer, AddressSanitizer and UBSan (needs clang): HNSW and Flat indexes, sparse indexes, collections, log segments and disk indexes (`fuzz/fuzz_load.cpp`), starting from valid files of each kind (`fuzz/make_seeds.cpp`). A loaded input must also work: it is searched, saved, loaded again and saved again, and the two saves must be identical. Fuzzing builds skip checksum comparisons (`FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`, so `persist::kVerifyChecksums` is false), letting mutated inputs reach the validation behind them; every other build verifies them. Crashing inputs are kept in `fuzz-out/artifacts/` (or under `FUZZ_OUT`); reproduce one with `fuzz-out/fuzz<N> <file>`. CI's `fuzz` job runs each loader for a minute on every code change; the audit that introduced it ran about 1.8 million inputs.
+`bash .github/scripts/fuzz.sh [seconds]` fuzzes every file loader, the JSON operations and the HTTP parser with libFuzzer, AddressSanitizer and UBSan (needs clang): HNSW and Flat indexes, sparse indexes, collections, log segments, disk indexes, multivector indexes, JSON and HTTP requests (`fuzz/fuzz_load.cpp`), starting from valid files of each kind (`fuzz/make_seeds.cpp`). A request must be read the same whole or byte by byte. A loaded input must also work: it is searched, saved, loaded again and saved again, and the two saves must be identical. Fuzzing builds skip checksum comparisons (`FUZZING_BUILD_MODE_UNSAFE_FOR_PRODUCTION`, so `persist::kVerifyChecksums` is false), letting mutated inputs reach the validation behind them; every other build verifies them. Crashing inputs are kept in `fuzz-out/artifacts/` (or under `FUZZ_OUT`); reproduce one with `fuzz-out/fuzz<N> <file>`. CI's `fuzz` job runs each loader for a minute on every code change; the audit that introduced it ran about 1.8 million inputs.
 ## Testing
 
 ### The comprehensive suite
 
-`tests/comprehensive/` holds **every test scenario in one program, `test_comprehensive`: 978 individually named tests** in 51 groups, one source file per group (so they compile in parallel, and changing one rebuilds in seconds), with a built-in runner. It needs no external test framework.
+`tests/comprehensive/` holds **every test scenario in one program, `test_comprehensive`: 1,109 individually named tests** in 64 groups, one source file per group (so they compile in parallel, and changing one rebuilds in seconds), with a built-in runner. It needs no external test framework.
 
 | Group | Tests | What it covers |
 |---|---|---|
@@ -25,7 +25,7 @@ The Python package has its own pytest suite in `python/tests` (51 tests: convers
 | `deletion` | 61 | Compaction in parallel batches identical whatever the thread count (`d67`). Scenarios D1 to D66 from the [test plan](core-capabilities-test-plan.md), each test named after its scenario ID, plus 8 tests added by the coverage audit. Layer 1 building blocks (release, bind, overwrite, move, node reset); Flat swap-with-last removal checked against a `std::map` reference over 10,000 random operations; HNSW slot reuse at higher and lower levels, graph repair, entry-point reassignment, removing everything, 20-cycle churn for every metric, removing a whole cluster; `compact()`; statistics; out-of-memory sweeps for every new operation |
 | `metadata` | 33 | MD scenarios: every type round-trips; strict and dynamic schemas; type errors; extreme values (64-bit limits, 1 MB strings, UTF-8, 1,000 tags); `set_metadata` and `unset`; metadata following slots through swap-with-last, reuse and `compact()`; 3,000 random operations against a reference; out-of-memory sweeps, including no field left behind by a failed insert; repeats removed in order and detected, short lists and long ones, and a document of 40 tags through writing, reading, saving and loading (`md61`) |
 | `filter` | 39 | FL scenarios: every condition, and 1,000 random nested filters, checked against an independent reference evaluator; missing-field and exact integer/float rules; type errors; Flat exact against brute force; HNSW never violating a filter across 1,000 random filters, recall at 50% to 5% selectivity, matches clustered or scattered, entry point failing the filter; predicates alone, combined, throwing, and called from 8 threads; geo filters against an independently written haversine and box reference, with the poles, the antimeridian, zero and planet-wide radii, integer fields, missing and out-of-range coordinates, filtered searches and every refusal (`fl70`); columnar evaluation (a node at a time over its column) equal to row-by-row evaluation on every row for every node kind, nested and/or/not, missing fields and rows beyond the columns (`fl71`); geo edges (a longitude out of range alone, an empty or non-numeric longitude field, stored coordinates beyond each limit) and an exhaustive filtered scan under a passed deadline (`fl72`, `fl73`) |
-| `planner` | 21 | PL scenarios: sampled selectivity accuracy; exact payload counts; each threshold and its inclusive boundary; per-query overrides; forced strategies; exact strategy equal to Flat; tiny, empty and all-removed indexes; determinism; consistent statistics; invalid settings; recall at 1% to 100% selectivity; the exact fallback: a filter correlated with the clusters falls back, with exactly the exact search's results; off at 0, never for a forced strategy, invalid factors refused (`pl20`) |
+| `planner` | 22 | Filters whose matches lie away from the query (`pl22`). PL scenarios: sampled selectivity accuracy; exact payload counts; each threshold and its inclusive boundary; per-query overrides; forced strategies; exact strategy equal to Flat; tiny, empty and all-removed indexes; determinism; consistent statistics; invalid settings; recall at 1% to 100% selectivity; the exact fallback: a filter correlated with the clusters falls back, with exactly the exact search's results; off at 0, never for a forced strategy, invalid factors refused (`pl20`) |
 | `payload` | 7 | PI scenarios: counts exact after 2,000 random operations; identical results with or without the index; backfill equal to incremental; unsupported types rejected; out of memory; kept by `compact()`; bulk removals rebuild posting lists in one pass: after batches around the 32-row threshold, remove_where, a large batch and reuse of freed rows, scans through the lists equal brute force for keyword, boolean and tag indexes in flat and HNSW indexes and collections (`pi07`) |
 | `batch` | 16 | BT scenarios: identical to single searches for every metric and thread count; tile boundaries; invalid input rejected before any work; filters and predicates; 10,000 queries; the thread pool under failures, stress and concurrent callers |
 | `range` | 16 | RG scenarios: Flat exact for every metric; squared L2 radius; radius 0, negative, infinite and NaN; optional cap; HNSW recall by radius; crossing outside vectors; filters; removed vectors; forced exact equal to Flat |
@@ -40,7 +40,7 @@ The Python package has its own pytest suite in `python/tests` (51 tests: convers
 | `codec` | 23 | Phase Q0: k-means finding separated clusters; bit-identical results across runs and thread counts; a fixed answer every platform must reproduce; k equal to the number of points, k of 1, identical points, duplicates with many centroids; invalid input; out of memory. SQ8: round-trip error at most half a level; constant dimensions stored exactly and values outside the range clamped; distances matching the decoded vectors for every metric; ranking close to full precision; fixed-answer codes (expected values computed independently with NumPy float32); misuse rejected; restoring a trained range; the codec factory. The SIMD code kernels: every instruction set the CPU supports against plain C++, at every length from 0 to 130 and unaligned addresses, and the binary bit order one bit at a time (a reversed order was shown to be caught); the integer SQ8 kernel exact against plain C++ on every instruction set and length, at the saturation extremes (`q0_17`); SQ8 inner-product and cosine distances within their proven error bound (`q0_09`); RaBitQ: the estimator's error falling with dimension, deterministic codes, state round trips and refusals, the zero residual, recall against the binary codec at equal bits, every index path with codes kept byte for byte through compaction and rebuild, saving and loading (`q0_18` to `q0_21`) |
 | `sq8` | 12 | Phase Q1: untrained means full precision (identical results); automatic training at the threshold (single adds and batches) and explicit training (with its errors); recall for every metric with and without re-ranking, HNSW and Flat; codes following every path (removals, reuse, updates, upserts, batches, a cancelled batch, compaction); saving and loading byte for byte, trained or not; every truncation and flipped bit of SQ8 files, and seven invalid values behind valid checksums (each confirmed to be rejected by its own rule); batch, filtered and exact searches with codes, range searches at full precision; out of memory in training and adding; searching while another thread trains; older files without a codec; invalid settings |
 | `matryoshka` | 11 | Phase Q2: identical results (IDs and distances) to an ordinary index of the first N values, for every metric, HNSW and Flat (confirmed to fail if the wrong dimensions are kept); vectors read back in full by `get_vector`, `get`, `scan` and `search_by_id`; inputs checked in full (wrong sizes, NaN in the part cut off); settings (the full dimension means off, a larger truncation is rejected, a single dimension works); with SQ8; saving and loading byte for byte; every slot path keeping full vectors; every truncation and flipped bit of a file, and a truncation larger than the dimension; batch and range searches; truncation without a codec; out of memory |
-| `lean` | 9 | Resident memory of unused storage (Linux: 100 vectors in an HNSW and a flat index take about 1 MB, or about 7 MB where transparent huge pages are set to `always`, as on GitHub's runners, since each block's first write then brings in a 2 MB page; filled blocks took 25 MB, and the test fails above 12 MB); `keep_full_vectors = false`: truncating indexes give identical results to keeping full vectors and return the stored first N values (every metric, HNSW and Flat); cosine indexes return normalized vectors; every slot path, with `search_by_id` and `compact` rebuilding inputs from stored vectors; saving and loading byte for byte, with smaller files; damaged files and an invalid flag; a flipped flag detected; with SQ8; the default keeps everything |
+| `lean` | 15 | Cosine originals kept exactly, as float16 or not at all: identical searches, every change, files, logs, out of memory (`or01` to `or06`). Resident memory of unused storage (Linux: 100 vectors in an HNSW and a flat index take about 1 MB, or about 7 MB where transparent huge pages are set to `always`, as on GitHub's runners, since each block's first write then brings in a 2 MB page; filled blocks took 25 MB, and the test fails above 12 MB); `keep_full_vectors = false`: truncating indexes give identical results to keeping full vectors and return the stored first N values (every metric, HNSW and Flat); cosine indexes return normalized vectors; every slot path, with `search_by_id` and `compact` rebuilding inputs from stored vectors; saving and loading byte for byte, with smaller files; damaged files and an invalid flag; a flipped flag detected; with SQ8; the default keeps everything |
 | `review` | 4 | A review of phases Q0 to Q2 and `keep_full_vectors`: a range search inside a coded search's predicate (checked on every call); a huge `rerank_factor`; a **model-based test**: 24 random configurations (metric, dimension, truncation, SQ8 trained automatically or explicitly, re-ranking, keeping full vectors), 300 random operations each (adds with duplicate and very large vectors, removals, updates, upserts, batches including refused ones, `remove_batch`, `compact`, training, `search_by_id`, saving and reloading), every one followed by a full check against a simple model (sizes, every vector read back, exact HNSW against Flat up to the order of ties, codes, byte-identical saving); and compaction never changing stored vectors |
 | `codes_only` | 8 | SQ8 keeping only codes: floats kept until training and dropped after it, with recall for every metric (HNSW and Flat) and vectors read back within half a step; every slot path (removals, reuse, updates, upserts, batches, a cancelled batch, `compact`) and every kind of search from codes; saving and loading byte for byte, with a much smaller file; training again refused; every truncation and flipped bit of a file, and three inconsistent files behind valid checksums (each confirmed rejected by its own rule); searching while another thread trains and drops the floats; out of memory (training all or nothing, floats kept on failure); with truncation and cosine |
 | `binary` | 12 | Phase Q3: code sizes and bit order; a fixed answer every CPU must reproduce (expected values computed independently with NumPy float32); distances matching decoded vectors for every metric; decode then encode exact (constant dimensions included); misuse rejected; recall with and without re-ranking, by `rerank_factor` and `ef`, and with codes only; every slot path, keeping full vectors or not; saving and loading byte for byte; every truncation and flipped bit of a file, and a negative spread; with truncation; training final with codes only; out of memory. A golden file with binary codes (`golden_hnsw_binary_v3.bin`) must be reproduced on every platform |
@@ -54,19 +54,32 @@ The Python package has its own pytest suite in `python/tests` (51 tests: convers
 | `rebuild` | 13 | Upkeep step 3: a quiet rebuild equals a compact; retraining a drifted codec (and keeping it when asked); changes made during a rebuild (adds, removals, updates, metadata, filters, batches) kept exactly, against the same changes applied to a copy; searches and a writer running through three rebuilds; cancellation and running out of memory at every allocation leaving the index byte for byte as it was; one rebuild at a time; codes-only indexes; flat indexes retraining drifted IVF lists and codecs, catching up changed rows, and exact with every list probed |
 | `wal` | 22 | Durability D1 and D2: log segments round trip; a torn write at every byte (recovered, then appended to); torn last records against corruption in every field; a failing disk at every byte of an append; writers that cannot recover; damaged and foreign headers; sequence gaps; every operation encoded exactly (every truncation rejected); every write path, random operations and concurrent writers replayed to identical bytes; failed operations aborted (out of memory at every point); a failing log refusing the change; replay mismatches; flat indexes; concurrent writers with rebuilds; every bit of every record's length damaged, refused with nothing cut off; a torn record full of plausible sequence numbers; restarting an empty segment on a failing disk |
 | `durable` | 24 | Durability D3 and D4: reopening recovers everything; a crash after any operation (copies compared byte for byte); a torn last write at every byte; damage that is not a crash refused (each check shown necessary); falling back to an older snapshot; pruning; one writer and matching settings; crashes while creating or checkpointing; a checkpoint healing a failed log; flat indexes with concurrent checkpoints; the three modes (flushes counted); a failing sync; an operation unfinished at a crash; real process kills (SIGKILL) in every mode, every acknowledged change recovered; a durable sparse index: every logged write recovered from crash copies, an operation unfinished at a crash, a torn last record at every byte, every durability mode, its log record's refusals and foreign records; `identify()` on every kind of file and directory, and on damaged, short, unknown and snapshot-less ones; a damaged length refused, never losing later changes; a refused or interrupted creation retried; a log that failed while empty healed by a checkpoint |
-| `sparse` | 19 | `SearchOptions::among` scoring bit for bit as the posting lists. Sparse search identical to a brute-force reference (same float order: IDs and scores); input rules; 6,000 random changes against a model (results, document frequencies, compaction); filters and predicates; save and load (every truncation and damage rejected, deterministic bytes, wrong index kinds); BM25 against the formula computed directly; RRF and weighted fusion by hand; hybrid search with HNSW and Flat (a keyword-only match found, filters on both sides); deadlines and statistics; concurrent searches and changes; out of memory at every allocation of an add or upsert changes nothing; dead slots from empty-document updates compacted; a search nested in a predicate; `k = 0` and non-finite fusion options; search against a brute-force reference, bit for bit, with weights of both signs, ties, filters, predicates, every k, after removals and compaction (`sp14`); text analysis: the stemmer equal to Snowball's output on its whole English vocabulary (42,649 words, `tests/data/porter2_english.tsv`), Unicode tokens across scripts, punctuation, emoji and invalid UTF-8, stop words, stems in collections, the settings saved compatibly and damaged settings refused, and reopening with other analysis refused (`sp15`); Unicode tokens rule by rule: every character range at its edges, every lowercasing rule, four-byte letters and thirteen kinds of invalid UTF-8 (`sp16`, which found U+0130 lowercased to the dotless i); stems for rare paths with expected values from Snowball's own stemmer, and apostrophes at word edges (`sp17`); among with a filter and a predicate |
+| `sparse` | 23 | Block-Max WAND giving the same documents and scores bit for bit as reading everything, and reading less; its edges; out of memory (`sp40` to `sp43`). `SearchOptions::among` scoring bit for bit as the posting lists. Sparse search identical to a brute-force reference (same float order: IDs and scores); input rules; 6,000 random changes against a model (results, document frequencies, compaction); filters and predicates; save and load (every truncation and damage rejected, deterministic bytes, wrong index kinds); BM25 against the formula computed directly; RRF and weighted fusion by hand; hybrid search with HNSW and Flat (a keyword-only match found, filters on both sides); deadlines and statistics; concurrent searches and changes; out of memory at every allocation of an add or upsert changes nothing; dead slots from empty-document updates compacted; a search nested in a predicate; `k = 0` and non-finite fusion options; search against a brute-force reference, bit for bit, with weights of both signs, ties, filters, predicates, every k, after removals and compaction (`sp14`); text analysis: the stemmer equal to Snowball's output on its whole English vocabulary (42,649 words, `tests/data/porter2_english.tsv`), Unicode tokens across scripts, punctuation, emoji and invalid UTF-8, stop words, stems in collections, the settings saved compatibly and damaged settings refused, and reopening with other analysis refused (`sp15`); Unicode tokens rule by rule: every character range at its edges, every lowercasing rule, four-byte letters and thirteen kinds of invalid UTF-8 (`sp16`, which found U+0130 lowercased to the dotless i); stems for rare paths with expected values from Snowball's own stemmer, and apostrophes at word edges (`sp17`); among with a filter and a predicate |
 | `collection` | 26 | group-by filling scattered groups exactly. Each side's own ranking, and RRF over two and three lists computed by hand; documents with some parts, parts removed by a new version, one-side collections; invalid input of every kind changes nothing; filters, predicates and metadata changes across sides; save and load (bytes identical, free slots reused alike, damage rejected); a crash after any change, recovered byte for byte; reopening rules, an unfinished operation, a torn record; calls from inside a search (reads allowed, changes refused); out of memory at every allocation of three kinds of change; concurrent changes, searches and checkpoints; BM25 settings; every combination of sides through every operation; files with valid checksums but invalid content; group-by equal to grouping the full ranking by hand for every field type and size, documents without the field, filters, the candidate cap, refusals, the vector side's invariants (`co19`); recommendations equal to a search from the independently computed query, both metrics, with and without filters; the examples excluded; every refusal, including expired documents; examples near float's limit (`co20`); group-by with a deadline already passed (a well-formed partial answer), with expired documents (two groups of only expired documents absent entirely) and with string keys (`co21`); edges found by measuring coverage: each analysis setting alone saved and reopened, damaged runtime settings, settings blocks out of order, group-by on an empty collection and under a passed deadline, a zero vector as a cosine example (`co22`, `co23`); documents' links decided alongside searches giving the same collection, byte for byte; groups filled by integer and boolean fields |
 | `maintenance` | 8 | Manual rounds doing only what is due (nothing, a health check, upkeep), counters reset after; checkpoints by records, bytes and age, then recovery from the snapshot alone; a drifted codec rebuilt (its error from 0.975 to 5e-7), and one that did not drift left alone; budgets and node limits, continued round after round to the end; the background thread (rounds, an error recorded and recovered from, switched off and on, stopped on close; in memory, upkeep only); invalid policies and calls from inside a search; background maintenance during changes and searches; mt08: status and maintain() read the log while checkpoints replace its writer |
 | `presets` | 3 | Each preset's settings below and above a million vectors; recall@10 and size measured against exact search (balanced 0.982, high recall 1.000, low memory 0.933 at a quarter of the size); the default search beam, identical to passing it, and taken from the caller when reopening |
-| `acorn` | 5 | The planner choosing exact scans, ACORN and the plain graph by selectivity, and settings that turn it off or change its beam; recall and distance computations against the plain graph search for matches spread evenly and clustered (42 times fewer at 5% spread, recall 1.000; recall at least 0.98 clustered), which fails without looking through rejected neighbors (recall 0.935); every result matching filter and predicate, sorted, unique and live after removals; the fallback when fewer than k match; compression with and without full vectors; deadlines, batches and search by ID; collections, whose filters reach HNSW as predicates |
+| `acorn` | 6 | The planner choosing exact scans, ACORN and the plain graph by selectivity, and settings that turn it off or change its beam; recall and distance computations against the plain graph search for matches spread evenly and clustered (42 times fewer at 5% spread, recall 1.000; recall at least 0.98 clustered), which fails without looking through rejected neighbors (recall 0.935); every result matching filter and predicate, sorted, unique and live after removals; the fallback when fewer than k match; compression with and without full vectors; deadlines, batches and search by ID; collections, whose filters reach HNSW as predicates |
 | `reorder` | 7 | Identical results after reordering (unfiltered, filtered, range, by id) and reordering twice changing nothing; every vector, metadata value and code kept and removed slots dropped; codes-only indexes; cancellation and every out-of-memory point leaving the index untouched; durable replay; locality measured (neighbors stored within 128 positions: 8% to 17%) |
 | `scoring` | 8 | Dates: ISO 8601 forms, offsets, leap days, before 1970, round trips, 15 invalid inputs; each modifier's arithmetic exactly (exponential and linear decay at one and two half-lives, the future, floors, missing fields, keywords as missing, clamped multipliers, booleans, bonuses with and without a match, the combined formula, pool sizes); every invalid setting, at search time too; boosts promoting a result from outside the top k on HNSW, flat, sparse, hybrid and collection searches, empty modifiers changing nothing |
 | `features` | 8 | Expiry: past, future and absent expiry times, hidden at once from searches, counts, get and contains, freed by remove_expired() and maintenance, default lifetimes, strict schemas, reserved names refused, durable recovery keeping expiry times; string keys: keyed add, upsert, get, contains and remove, keys on hits, duplicates refused, a numeric document never mistaken for a key's, durable reopen; MMR diversity on HNSW, flat and collection searches (one group plain, three or more diversified, 1.0 keeping the ranking), invalid values, sparse and text-only refusals |
 | `half` | 6 | Half precision: float16 and bfloat16 conversions at every edge (ties, subnormals, the 65504 boundary, saturation, every finite float16 round trip); kernels and exact decoding on every instruction set the CPU has, against the scalar ones; the codec on three metrics; graph recall@10 within 0.005 of float32, and exact scans at least 0.995 (float16) or 0.99 (bfloat16, about 2.4 digits: near-ties can swap); every path (filters, batches, updates, compaction, reordering, rebuilds, IVF, save and load, durable recovery, collections); refusals before any change and damaged files |
 | `facets` | 14 | Faceted search: values and counts on every field type (HNSW, flat, collections) against brute force; the indexed fast path equal to counting, through churn; filters and top hits; range buckets and distinct counts; refusals before counting; expired documents never counted; posting lists equal to scanning under heavy churn on all three types (inserts, metadata changes, `set_metadata_where`, removals, moved rows, dictionary compaction, save and load); out-of-memory sweeps on writes and updates; selective searches visiting only matching rows; edges (empty indexes, a tag field holding no tags, negative and extreme integers in ranges, an unknown field with ranges, a boolean holding one value, expiry with a filter, removed and repeated IDs) |
 | `stress` | 12 | Limits and long-run memory: a filter chained 200,000 times stops cleanly at the depth limit; a balanced 4,096-condition filter; the string dictionary bounded under 100,000 inserts of unique strings; dictionary compaction keeping filters and payload counts correct; thread counts capped; upper-level link blocks recycled over 30,000 churn steps; `compact()` releasing visited lists; unsigned values beyond `int64` rejected; a 10,000-value `in()` list; 60,000 mixed operations with bounded slots, dictionary and link memory; out-of-memory sweeps of dictionary compaction and block recycling |
-| `concurrency` | 26 | Up to 8 threads searching HNSW and Flat at once, every answer matching the single-threaded one; plus scenarios C1 to C20 for the index lock: searches during adds, updates, saves and compaction (results always sorted, unique, finite, and every saved snapshot valid), several writers, the same ID added or removed by two threads (exactly one wins), atomic `upsert`, metadata and planner changes during filtered searches, predicates searching their own and other indexes while writers queue (no deadlock), changes from predicates refused on every thread, writers not starved, exceptions (including a predicate's own, on batch worker threads) and running out of memory releasing the lock, the nesting limit, accessors and saves during compaction, and simultaneous saves to one file (each complete, no temporary files left). Tests that could deadlock run under a watchdog that fails the run instead of hanging it; the lock's change of several steps (searches run, other changes wait without holding them back, settled reads wait); c21: searches during batches see none of a batch or all of it, a cancelled one never |
+| `concurrency` | 27 | A collection's changes getting their turn under searches that overlap without a pause. Up to 8 threads searching HNSW and Flat at once, every answer matching the single-threaded one; plus scenarios C1 to C20 for the index lock: searches during adds, updates, saves and compaction (results always sorted, unique, finite, and every saved snapshot valid), several writers, the same ID added or removed by two threads (exactly one wins), atomic `upsert`, metadata and planner changes during filtered searches, predicates searching their own and other indexes while writers queue (no deadlock), changes from predicates refused on every thread, writers not starved, exceptions (including a predicate's own, on batch worker threads) and running out of memory releasing the lock, the nesting limit, accessors and saves during compaction, and simultaneous saves to one file (each complete, no temporary files left). Tests that could deadlock run under a watchdog that fails the run instead of hanging it; the lock's change of several steps (searches run, other changes wait without holding them back, settled reads wait); c21: searches during batches see none of a batch or all of it, a cancelled one never |
 | `e2e` | 6 | Add, remove and re-add lifecycles for every metric; 6,000 vectors at 48 dimensions; 5,000 random adds, removes and searches checked against Flat after every step; all metrics on the same data |
+| `metrics` | 16 | L1 and Hamming: every kernel against a double-precision reference, bits packed and unpacked, exact and graph searches, every operation, codecs with L1, refused values, damaged files, durable recovery, collections |
+| `mapped` | 13 | Files used in place: the same results as in memory (HNSW, flat, IVF, codecs, metadata), read-only, opening time independent of size, **every damaged byte found**, hostile content behind right checksums, a file replaced while open, 8 threads, cancellation and out of memory, loading without checksums |
+| `layout` | 6 | Links kept beside vectors: byte-identical files, changing over while in use, durability, out of memory |
+| `small_codes` | 11 | RaBitQ of 2 and 4 bits and PQ4: kernels identical on every instruction set, codes against the best possible, extreme vectors, 32-code blocks in step with the codes through every change, recall, impossible codes refused, out of memory |
+| `tuning` | 7 | `target_recall`: reached on queries not seen, measured again after growing, every kind of index and search, edges, many threads asking at once |
+| `multivector` | 12 | MaxSim against its definition; search against comparing everything; random changes against a model; every codec; damaged files; out of memory; searches during changes |
+| `named` | 9 | Named vectors: each field equal to an index of its own; fusion computed by hand; refusals changing nothing; crash recovery; maintenance and rebuilding of every graph; files without them unchanged byte for byte; damaged files; out of memory |
+| `tenants` | 9 | Each tenant equal to a collection of its own under random operations; nothing of another's ever seen, through any operation; every call without a tenant refused; clearing; expiry, maintenance and codecs; tenants coming and going during searches; damaged files; out of memory |
+| `observe` | 11 | Every search and change of every index reported exactly once; the Prometheus and OTLP formats; sampled recall; failures and observers that throw; many threads; out of memory |
+| `json` | 7 | The JSON reader (each kind of malformed input, limits, UTF-8, numbers) and writer; filters, settings, documents, searches and tenants as JSON |
+| `c_api` | 4 | The C interface from C++: indexes, everything that can go wrong as a status, files, metrics (`test_c_abi.c` uses it from C, as a shared library) |
+| `vector_files` | 3 | `.fvecs`, `.bvecs`, `.ivecs` and `.fbin`: exact bytes, parts of large files, damaged and wrong files |
+| `server` | 11 | HTTP requests split at every byte; requests that must be refused; every route; keys and tenants; restarts; other sites' pages refused; slow, silent and very many clients; answers of megabytes; collections created and deleted under load; the OpenAPI description |
 
 Tests share large indexes where possible: a 3,000-vector HNSW and Flat pair per metric is built the first time a test needs it, then reused, so the whole suite runs in about 4 to 7 minutes in Release as one process (measured: 252 s in a one-core sandbox, 249 to 445 s on a 20-thread laptop), and in about a minute through CTest on 20 threads.
 
@@ -74,7 +87,7 @@ Tests share large indexes where possible: a 3,000-vector HNSW and Flat pair per 
 
 ```
 test_comprehensive                      # run every test
-test_comprehensive --list               # list all 978 test names
+test_comprehensive --list               # list all 1,109 test names
 test_comprehensive --group hnsw         # run one group (repeatable)
 test_comprehensive recall               # every test whose "group.name" contains "recall"
 test_comprehensive flat.k_zero          # a single test
@@ -144,76 +157,76 @@ gcovr -r . build-cov --merge-lines --filter "$PWD/include/" --filter "$PWD/src/"
 
 ### CTest
 
-CTest runs the comprehensive suite as one entry per group, the heaviest groups split into shards (`--shard K/N` runs every N-th test of a group; `disk` in 4, `pq`, `binary`, `codes_only`, `sq8`, `add_batch`, `deletion`, `control` and `upkeep` in 2), 65 entries in total. Each CTest entry runs one group, or one shard of a heavy group, so its log starts with a line such as `12 of 978 tests selected`: that entry's share, not tests left out. Together the 65 entries run all 971 tests; `test_comprehensive` on its own runs them all in one process. Shards start first, so a parallel run (`ctest -j 4`) is not held up by one long group. In CI every job runs four entries at a time (`CTEST_PARALLEL_LEVEL`), and the emulated-CPU jobs run the same entries, read from `ctest -N -V`, each under QEMU. Each group runs in its own process, so a crash in one group cannot stop the others:
+CTest runs the comprehensive suite as one entry per group, the heaviest groups split into shards (`--shard K/N` runs every N-th test of a group; `disk` in 4, `pq`, `binary`, `codes_only`, `sq8`, `add_batch`, `deletion`, `control` and `upkeep` in 2), 80 entries in total. Each CTest entry runs one group, or one shard of a heavy group, so its log starts with a line such as `12 of 1,109 tests selected`: that entry's share, not tests left out. Together the 80 entries run all 1,109 tests; `test_comprehensive` on its own runs them all in one process. Shards start first, so a parallel run (`ctest -j 4`) is not held up by one long group. In CI every job runs four entries at a time (`CTEST_PARALLEL_LEVEL`), and the emulated-CPU jobs run the same entries, read from `ctest -N -V`, each under QEMU. Each group runs in its own process, so a crash in one group cannot stop the others:
 
 The environment variable `HNSW_LITE_TEST_EXCLUDE` adds exclusions (space- or comma-separated, like `--exclude`) to every run, including runs through CTest, which cannot pass arguments: CI's sanitizer job uses it to skip the seven heavy measurement tests, which run natively on every platform.
 
 ```
- 1/65 Test # 1: comprehensive.layer1 .............   Passed
- 2/65 Test # 2: comprehensive.layer2 .............   Passed
- 3/65 Test # 3: comprehensive.helpers ............   Passed
- 4/65 Test # 4: comprehensive.flat ...............   Passed
- 5/65 Test # 5: comprehensive.hnsw ...............   Passed
- 6/65 Test # 6: comprehensive.robustness .........   Passed
- 7/65 Test # 7: comprehensive.deletion.1of2 ......   Passed
- 8/65 Test # 8: comprehensive.deletion.2of2 ......   Passed
- 9/65 Test # 9: comprehensive.concurrency ........   Passed
-10/65 Test #10: comprehensive.metadata ...........   Passed
-11/65 Test #11: comprehensive.filter .............   Passed
-12/65 Test #12: comprehensive.planner ............   Passed
-13/65 Test #13: comprehensive.payload ............   Passed
-14/65 Test #14: comprehensive.batch ..............   Passed
-15/65 Test #15: comprehensive.range ..............   Passed
-16/65 Test #16: comprehensive.search_e2e .........   Passed
-17/65 Test #17: comprehensive.update .............   Passed
-18/65 Test #18: comprehensive.hardening ..........   Passed
-19/65 Test #19: comprehensive.persistence ........   Passed
-20/65 Test #20: comprehensive.add_batch.1of2 .....   Passed
-21/65 Test #21: comprehensive.add_batch.2of2 .....   Passed
-22/65 Test #22: comprehensive.bulk ...............   Passed
-23/65 Test #23: comprehensive.records ............   Passed
-24/65 Test #24: comprehensive.control.1of2 .......   Passed
-25/65 Test #25: comprehensive.control.2of2 .......   Passed
-26/65 Test #26: comprehensive.codec ..............   Passed
-27/65 Test #27: comprehensive.sq8.1of2 ...........   Passed
-28/65 Test #28: comprehensive.sq8.2of2 ...........   Passed
-29/65 Test #29: comprehensive.matryoshka .........   Passed
-30/65 Test #30: comprehensive.lean ...............   Passed
-31/65 Test #31: comprehensive.review .............   Passed
-32/65 Test #32: comprehensive.codes_only.1of2 ....   Passed
-33/65 Test #33: comprehensive.codes_only.2of2 ....   Passed
-34/65 Test #34: comprehensive.binary.1of2 ........   Passed
-35/65 Test #35: comprehensive.binary.2of2 ........   Passed
-36/65 Test #36: comprehensive.pq.1of2 ............   Passed
-37/65 Test #37: comprehensive.pq.2of2 ............   Passed
-38/65 Test #38: comprehensive.ivf ................   Passed
-39/65 Test #39: comprehensive.edges ..............   Passed
-40/65 Test #40: comprehensive.vamana .............   Passed
-41/65 Test #41: comprehensive.disk.1of4 ..........   Passed
-42/65 Test #42: comprehensive.disk.2of4 ..........   Passed
-43/65 Test #43: comprehensive.disk.3of4 ..........   Passed
-44/65 Test #44: comprehensive.disk.4of4 ..........   Passed
-45/65 Test #45: comprehensive.health .............   Passed
-46/65 Test #46: comprehensive.upkeep.1of2 ........   Passed
-47/65 Test #47: comprehensive.upkeep.2of2 ........   Passed
-48/65 Test #48: comprehensive.rebuild ............   Passed
-49/65 Test #49: comprehensive.wal ................   Passed
-50/65 Test #50: comprehensive.durable ............   Passed
-51/65 Test #51: comprehensive.sparse .............   Passed
-52/65 Test #52: comprehensive.collection .........   Passed
-53/65 Test #53: comprehensive.maintenance ........   Passed
-54/65 Test #54: comprehensive.presets ............   Passed
-55/65 Test #55: comprehensive.acorn ..............   Passed
-56/65 Test #56: comprehensive.reorder ............   Passed
-57/65 Test #57: comprehensive.scoring ............   Passed
-58/65 Test #58: comprehensive.features ...........   Passed
-59/65 Test #59: comprehensive.half ...............   Passed
-60/65 Test #60: comprehensive.facets .............   Passed
-61/65 Test #61: comprehensive.stress .............   Passed
-62/65 Test #62: comprehensive.e2e ................   Passed
-63/65 Test #63: adversarial ......................   Passed
-64/65 Test #64: races ............................   Passed
-65/65 Test #65: cli ..............................   Passed
+ 1/80 Test # 1: comprehensive.layer1 .............   Passed
+ 2/80 Test # 2: comprehensive.layer2 .............   Passed
+ 3/80 Test # 3: comprehensive.helpers ............   Passed
+ 4/80 Test # 4: comprehensive.flat ...............   Passed
+ 5/80 Test # 5: comprehensive.hnsw ...............   Passed
+ 6/80 Test # 6: comprehensive.robustness .........   Passed
+ 7/80 Test # 7: comprehensive.deletion.1of2 ......   Passed
+ 8/80 Test # 8: comprehensive.deletion.2of2 ......   Passed
+ 9/80 Test # 9: comprehensive.concurrency ........   Passed
+10/80 Test #10: comprehensive.metadata ...........   Passed
+11/80 Test #11: comprehensive.filter .............   Passed
+12/80 Test #12: comprehensive.planner ............   Passed
+13/80 Test #13: comprehensive.payload ............   Passed
+14/80 Test #14: comprehensive.batch ..............   Passed
+15/80 Test #15: comprehensive.range ..............   Passed
+16/80 Test #16: comprehensive.search_e2e .........   Passed
+17/80 Test #17: comprehensive.update .............   Passed
+18/80 Test #18: comprehensive.hardening ..........   Passed
+19/80 Test #19: comprehensive.persistence ........   Passed
+20/80 Test #20: comprehensive.add_batch.1of2 .....   Passed
+21/80 Test #21: comprehensive.add_batch.2of2 .....   Passed
+22/80 Test #22: comprehensive.bulk ...............   Passed
+23/80 Test #23: comprehensive.records ............   Passed
+24/80 Test #24: comprehensive.control.1of2 .......   Passed
+25/80 Test #25: comprehensive.control.2of2 .......   Passed
+26/80 Test #26: comprehensive.codec ..............   Passed
+27/80 Test #27: comprehensive.sq8.1of2 ...........   Passed
+28/80 Test #28: comprehensive.sq8.2of2 ...........   Passed
+29/80 Test #29: comprehensive.matryoshka .........   Passed
+30/80 Test #30: comprehensive.lean ...............   Passed
+31/80 Test #31: comprehensive.review .............   Passed
+32/80 Test #32: comprehensive.codes_only.1of2 ....   Passed
+33/80 Test #33: comprehensive.codes_only.2of2 ....   Passed
+34/80 Test #34: comprehensive.binary.1of2 ........   Passed
+35/80 Test #35: comprehensive.binary.2of2 ........   Passed
+36/80 Test #36: comprehensive.pq.1of2 ............   Passed
+37/80 Test #37: comprehensive.pq.2of2 ............   Passed
+38/80 Test #38: comprehensive.ivf ................   Passed
+39/80 Test #39: comprehensive.edges ..............   Passed
+40/80 Test #40: comprehensive.vamana .............   Passed
+41/80 Test #41: comprehensive.disk.1of4 ..........   Passed
+42/80 Test #42: comprehensive.disk.2of4 ..........   Passed
+43/80 Test #43: comprehensive.disk.3of4 ..........   Passed
+44/80 Test #44: comprehensive.disk.4of4 ..........   Passed
+45/80 Test #45: comprehensive.health .............   Passed
+46/80 Test #46: comprehensive.upkeep.1of2 ........   Passed
+47/80 Test #47: comprehensive.upkeep.2of2 ........   Passed
+48/80 Test #48: comprehensive.rebuild ............   Passed
+49/80 Test #49: comprehensive.wal ................   Passed
+50/80 Test #50: comprehensive.durable ............   Passed
+51/80 Test #51: comprehensive.sparse .............   Passed
+52/80 Test #52: comprehensive.collection .........   Passed
+53/80 Test #53: comprehensive.maintenance ........   Passed
+54/80 Test #54: comprehensive.presets ............   Passed
+55/80 Test #55: comprehensive.acorn ..............   Passed
+56/80 Test #56: comprehensive.reorder ............   Passed
+57/80 Test #57: comprehensive.scoring ............   Passed
+58/80 Test #58: comprehensive.features ...........   Passed
+59/80 Test #59: comprehensive.half ...............   Passed
+60/80 Test #60: comprehensive.facets .............   Passed
+61/80 Test #61: comprehensive.stress .............   Passed
+62/80 Test #62: comprehensive.e2e ................   Passed
+63/80 Test #63: adversarial ......................   Passed
+64/80 Test #64: races ............................   Passed
+65/80 Test #65: cli ..............................   Passed
 ```
 
 Run one group through CTest with, for example, `ctest --test-dir build -R comprehensive.hnsw`.
@@ -492,6 +505,14 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 137. **A damaged record length silently cut off the log.** A record's checksum does not cover its length, so a length damaged to point past the end of the file looked like a torn write, and opening deleted that record and every one after it. Found by flipping each bit of a middle record's length: 17 of 32 lost data. (`wl03` tried only a length above the 1 GiB limit.) Before taking a record for a torn one, reading now looks for a complete valid record after it, which a crash cannot leave. Tests `wl20`, `wl21`, `du22`.
 138. **A refused creation left a durable directory that could never be opened.** `DURABLE`, which marks a directory as complete, was written before the index was even constructed. It is now written last. Test `du23`.
 139. **A checkpoint did not heal a log that failed while its segment was empty:** the snapshot for that point already existed, so it returned at once. It now restarts the segment first. Tests `wl22`, `du24`.
+
+**Found while building the features after 0.4.1:**
+
+140. **A collection's changes could wait forever behind searches.** With searches overlapping without a pause, a waiting `add` or `upsert` never got the lock. The lock is now fair both ways. Found by a benchmark that never ended.
+141. **Collections with more than 4 GB of vectors could not be saved.** One length was 32 bits, so `save()` and checkpoints threw. Larger parts are now written in a form with a 64-bit length; smaller ones are written as before.
+142. **A reloaded collection forgot its codec's settings,** so `maintain()` never checked it for drift. Test `nv06`.
+143. **Python: a list of IDs on both sides of 2^63 was refused,** as NumPy makes floats of it; IDs of string keys are such numbers. Test `test_ids_on_both_sides_of_two_to_the_63`.
+144. **Two mistakes in new code that only their tests under load, or sanitizers, showed:** the server could lose a wake-up between two threads and then never answer (`sv10`, one run in some twenty), and the Python module returned a collection through the wrong kind of pointer, which corrupted memory without a compiler warning.
 
 ## Adversarial tests
 

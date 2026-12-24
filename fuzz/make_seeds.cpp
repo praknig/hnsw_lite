@@ -8,6 +8,7 @@
 #include "disk_index.h"
 #include "flat_index.h"
 #include "hnsw_index.h"
+#include "multivector.h"
 #include "sparse.h"
 #include "wal.h"
 #include "wal_ops.h"
@@ -135,6 +136,45 @@ int main(int argc, char** argv) {
         tc.add("text" + std::to_string(i), d);
     }
     write(root + "/4", "collection_analysis.col", tc);
+    CollectionOptions no;  // named vectors, one of them multi, and tenants: the later blocks
+    no.dim = 4;
+    no.vectors = {{"title", 3, Metric::L2, false, {}}, {"tokens", 2, Metric::Cosine, true, {}}};
+    Collection nc(no);
+    no.tenant_field = "who";
+    Collection oc(no);
+    for (std::uint64_t i = 0; i < 10; ++i) {
+        Document d;
+        d.vector = vec(4);
+        d.text = "word " + std::to_string(i);
+        if (i % 3) d.vectors["title"] = vec(3);
+        if (i % 2) d.vectors["tokens"] = vec(2 * (i % 4 + 1));
+        nc.add(i, d);
+        d.metadata.set("who", i % 2 ? "ann" : "bob");
+        oc.add(i, d);
+    }
+    write(root + "/4", "collection_named.col", nc);
+    write(root + "/4", "collection_tenants.col", oc);
+    MultiVectorIndex mv(3, Metric::Cosine);
+    for (std::uint64_t i = 0; i < 12; ++i) mv.add(i, vec(3 * (i % 5 + 1)));
+    (void)mv.remove(4);
+    write(root + "/7", "multivector.mv", mv);
+    const auto text = [&](const std::string& dir, const std::string& name, const std::string& content) {
+        fs::create_directories(root + "/" + dir);
+        std::ofstream(root + "/" + dir + "/" + name, std::ios::binary) << content;
+    };
+    int n = 0;
+    for (const char* call : {
+             "search\n{\"vector\":[1,0],\"text\":\"red\",\"k\":3,\"filter\":{\"n\":{\"$gte\":1},\"$or\":[{\"l\":\"en\"},{\"tags\":{\"$has\":\"x\"}}]},\"with_metadata\":true}",
+             "search\n{\"vectors\":{\"t\":[[1,0]]},\"vector_weights\":{\"t\":2},\"sparse\":{\"indices\":[1],\"values\":[1]},\"fusion\":\"weighted\",\"target_recall\":0.9}",
+             "upsert\n{\"documents\":[{\"key\":\"c\",\"vector\":[1,1],\"text\":\"\\u00e9t\\u00e9\",\"metadata\":{\"n\":null,\"f\":1.5},\"expires_at\":\"2030-01-01\"}]}",
+             "get\n{\"ids\":[\"a\",\"b\",\"nope\"]}", "scan\n{\"limit\":1,\"filter\":{\"l\":{\"$exists\":false}}}", "count\n{\"filter\":{\"$not\":{\"n\":[1,2]}}}",
+             "remove\n{\"filter\":{\"n\":1}}", "set_metadata\n{\"ids\":[\"a\"],\"metadata\":{\"n\":5}}", "facets\n{\"fields\":[\"n\",{\"field\":\"l\",\"limit\":3}]}",
+             "search_groups\n{\"vector\":[1,0],\"group_by\":\"l\",\"groups\":2}", "recommend\n{\"positive\":[\"a\"],\"k\":2}", "info\n{}", "rebuild\n{}", "maintain\n{}",
+             "options\n{\"dim\":4,\"metric\":\"l2\",\"sparse\":true,\"schema\":{\"n\":\"int\"},\"hnsw\":{\"M\":8,\"quantization\":{\"codec\":\"sq8\"}}}"})
+        text("8", "call" + std::to_string(n++), call);
+    text("9", "get", "GET /collections/a%20b?limit=5&x=%2F+1 HTTP/1.1\r\nHost: localhost\r\n\r\nGET / HTTP/1.0\r\n\r\n");
+    text("9", "post", "POST /collections/a/search HTTP/1.1\r\nHost: x\r\nContent-Length: 12\r\nExpect: 100-continue\r\n\r\n{\"text\":\"a\"}GET /health HTTP/1.1\r\nhost: x\r\nconnection: close\r\n\r\n");
+    text("9", "chunked", "POST /a HTTP/1.1\r\nHost: x\r\nTransfer-Encoding: chunked\r\n\r\n5;q=1\r\nhello\r\n0\r\nTrailer: 1\r\n\r\nPUT /b HTTP/1.1\r\nHost: x\r\nContent-Length: 0\r\n\r\n");
     fs::create_directories(root + "/5");
     const std::string seg = root + "/5/segment.wal";
     fs::remove(seg);

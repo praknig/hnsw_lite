@@ -23,7 +23,7 @@ These are deliberate for the current stage:
 - **HNSW reclaims memory by reuse.** A removed vector's slot is reused by the next insert, so memory stays bounded by the peak number of live vectors, but it is not returned to the system until `compact()` is called.
 - **Index IDs are 64-bit integers.** Collections can also take string keys (`string_ids`): each is hashed to a 64-bit ID, and two keys with the same hash are refused, never mixed up.
 - **Text analysis is English-first:** stemming and stop words are English; other languages get Unicode-aware tokens (`unicode`) without stemming. No synonyms.
-- **Sparse search is exact without pruning:** very common terms make long posting lists (MaxScore pruning was tried and searched slower; block-max WAND is on the roadmap). A standalone `SparseIndex` can be durable (`open_durable`), as collections are.
+- **Sparse search reads queries of many terms in full.** Short queries over long lists skip blocks that cannot matter (Block-Max WAND); for long ones that was measured not to pay. A standalone `SparseIndex` can be durable (`open_durable`), as collections are.
 - **Group-by with very large groups** (over 4,096 documents per value) fills short groups with the full filtered search rather than a search among the group's members; grouping by a field with few, large values (a category) stays slow.
 - **One process per durable directory**, enforced with a lock file; a checkpoint holds changes (not searches) while its snapshot is written.
 - **Filters are limited to 256 levels of nesting.** Combine many conditions with `in()`, `has_any_tag()` or a balanced tree instead.
@@ -65,7 +65,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Durability: a write-ahead log with snapshots and crash recovery (`open_durable()`)
 - [x] Sparse vectors, BM25 and hybrid search with rank fusion (`SparseIndex`, `hybrid_search()`)
 - [x] Write-ahead log for `SparseIndex`
-- [ ] MaxScore pruning for long posting lists. Tried: an exact document-at-a-time MaxScore read 29% fewer postings but searched 4× slower than the term-at-a-time loop (measured on 50,000 SPLADE-like documents, k = 10 and 100): finding the next document across the query's cursors costs more than the postings it saves. A faster version needs block-max indexes or skip structures.
+- [x] MaxScore pruning for long posting lists. Tried: an exact document-at-a-time MaxScore read 29% fewer postings but searched 4× slower than the term-at-a-time loop (measured on 50,000 SPLADE-like documents, k = 10 and 100): finding the next document across the query's cursors costs more than the postings it saves. A faster version needs block-max indexes or skip structures: since done, as Block-Max WAND (below).
 - [x] Fuzzing the file and log loaders
 - [x] Collections: documents over dense, text and sparse sides, durable as a whole (`Collection`)
 - [x] Automatic maintenance of collections (`MaintenancePolicy`, `maintain()`, a background thread)
@@ -75,7 +75,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Python bindings with NumPy and pandas integration (`hnsw_lite_lib`)
 - [x] Python wheels for Linux, macOS and Windows (`pip install hnsw-lite-lib`)
 - [x] C++ packaging: an installable CMake package (`find_package(hnsw_lite)`), a vcpkg port and a Conan recipe
-- [ ] A C API (see the [suggested order](feature-catalog.md#suggested-order))
+- [x] A stable [C interface](c-api.md), and bindings for Rust, Go and Node.js
 - [x] Search features: metadata, filtered search with a query planner, payload index (counts), batch search, range search
 - [x] Payload index posting lists; faceted search (top values, numeric ranges, distinct counts)
 - [ ] Filter-aware graph construction. Measured first (30,000 vectors, filters from 0.5% to 30%, correlated with the clusters or not, indexed or ranges): recall was already 0.995 or better everywhere; the gap was cost, for correlated filters past exact search's limits. Built instead: the planner's exact fallback (4.3 to 6.2× faster there). Construction changes stay open for data where recall does fall.
@@ -87,7 +87,9 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Faceted search: counts by field over the top hits and the whole corpus, filtered counts, numeric ranges
 - [x] A command-line tool: `inspect`, `verify`, `health` and `export` for any file
 - [x] A first release on PyPI (v0.4.0), with a [changelog](../CHANGELOG.md) (from v0.4.1)
-- [ ] LangChain and LlamaIndex integrations; an ann-benchmarks adapter
+- [x] LangChain and LlamaIndex vector stores
+- [ ] An ann-benchmarks adapter
+- [ ] Publishing the Rust, Go and Node.js bindings
 - [x] Integer SIMD kernels for SQ8 distances (inner product and cosine)
 - [x] Half precision for the disk index (float16, bfloat16)
 - [x] Group-by (`search_groups`): the best documents rather than many chunks of one
@@ -107,12 +109,19 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [ ] Bulk removals and maintenance (`upkeep`, `compact`, `reorder`) in short exclusive steps, so searches do not wait for them as a whole
 - [ ] A bulk-load mode for `add_batch` when nothing searches meanwhile: applying links is now sequential (about a fifth of the work, measured on one core), so on many cores a batch may take longer than the former fully parallel path
 - [ ] Cheaper update planning: an update decided alongside searches costs 45% more in all than one done under the lock (its repair is simulated ahead), measured on collections
-- [ ] Memory layout and prefetching for indexes larger than the cache (vectors next to their links; neighbors fetched ahead)
-- [ ] Block-max WAND for long posting lists (BM25 text and hybrid search at scale)
-- [ ] Filter-aware traversal for filters correlated with the data (ACORN for clustered matches)
-- [ ] Re-ranking pools sized per codec (RaBitQ and binary need far more candidates), and float16 originals for cosine indexes
-- [ ] Multi-vector documents (several vectors per document, late interaction)
-- [ ] Read-only, memory-mapped opening shared by several processes
+- [x] Memory layout: vectors next to their links (`colocate_links`, opt-in: no faster on the machine measured)
+- [ ] Prefetching neighbors further ahead, for indexes larger than the cache
+- [x] Block-Max WAND for long posting lists (BM25 text and hybrid search at scale)
+- [x] Filter-aware traversal for filters correlated with the data (ACORN for clustered matches)
+- [x] Float16 originals, or none, for cosine indexes
+- [ ] Re-ranking pools sized per codec (RaBitQ and binary need far more candidates)
+- [x] Multi-vector documents: named vectors, and late interaction (`MultiVectorIndex`)
+- [x] Read-only, memory-mapped opening shared by several processes (`open_mmap`)
+- [x] L1 and Hamming metrics; kernels for AVX-512 VNNI and FP16, ARM DotProd and FP16; RaBitQ of 2 and 4 bits; PQ4 scanned 32 codes at a time
+- [x] A recall to reach instead of a beam width (`target_recall`)
+- [x] Tenants with indexes of their own (`tenant_field`)
+- [x] Observability: Prometheus, OpenTelemetry, a log of slow operations ([guide](observability.md))
+- [x] An [HTTP server](server.md); `compact`, `convert` and `serve` in the command-line tool
 
 The core capabilities (real deletion, updating vectors, saving and loading, thread safety and parallel building, all done) were planned in [docs/core-capabilities-plan.md](core-capabilities-plan.md), with 119 test scenarios in [docs/core-capabilities-test-plan.md](core-capabilities-test-plan.md). The [hardening and performance plan](hardening-and-performance-plan.md) schedules the remaining work together with edge-case fixes and optimizations.
 
