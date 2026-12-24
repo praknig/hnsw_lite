@@ -29,6 +29,7 @@ vcpkg_cmake_configure(
         -DHNSW_LITE_BUILD_EXAMPLES=OFF
         -DHNSW_LITE_BUILD_TOOLS=OFF
         -DHNSW_LITE_BUILD_PYTHON=OFF
+        -DHNSW_LITE_BUILD_C=OFF
 )
 vcpkg_cmake_install()
 vcpkg_cmake_config_fixup(PACKAGE_NAME hnsw_lite CONFIG_PATH lib/cmake/hnsw_lite)

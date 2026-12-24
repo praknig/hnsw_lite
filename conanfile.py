@@ -44,7 +44,7 @@ class HnswLiteConan(ConanFile):
 
     def generate(self):
         tc = CMakeToolchain(self)
-        for part in ("TESTS", "BENCHMARKS", "EXAMPLES", "TOOLS", "PYTHON"):
+        for part in ("TESTS", "BENCHMARKS", "EXAMPLES", "TOOLS", "PYTHON", "C"):
             tc.cache_variables[f"HNSW_LITE_BUILD_{part}"] = False
         tc.cache_variables["HNSW_LITE_INSTALL"] = True
         tc.generate()

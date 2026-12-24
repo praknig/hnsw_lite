@@ -27,6 +27,14 @@ option(HNSW_LITE_BUILD_TESTS "Build the test suite" ${HNSW_LITE_IS_MAIN_PROJECT}
 option(HNSW_LITE_BUILD_BENCHMARKS "Build the benchmarks" ${HNSW_LITE_IS_MAIN_PROJECT})
 option(HNSW_LITE_BUILD_EXAMPLES "Build the example programs" ${HNSW_LITE_IS_MAIN_PROJECT})
 option(HNSW_LITE_BUILD_TOOLS "Build the hnsw-lite command-line tool" ${HNSW_LITE_IS_MAIN_PROJECT})
+# The C interface (include/hnsw_lite_c.h) is in the library itself; this builds it as a shared
+# library of its own as well, for languages that load one (Go, Python's ctypes, ...).
+if(HNSW_LITE_IS_MAIN_PROJECT AND NOT HNSW_LITE_BUILD_PYTHON)
+  set(HNSW_LITE_C_DEFAULT ON)
+else()
+  set(HNSW_LITE_C_DEFAULT OFF)
+endif()
+option(HNSW_LITE_BUILD_C "Build the C interface as a shared library (hnsw_lite_c)" ${HNSW_LITE_C_DEFAULT})
 option(HNSW_LITE_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang, Linux/macOS)" OFF)
 option(HNSW_LITE_BUILD_PYTHON "Build the Python extension module (hnsw_lite_lib._core)" OFF)
 # Installing the library and its CMake package (for find_package, vcpkg and Conan). Off for
@@ -47,7 +55,7 @@ file(GLOB HNSW_LITE_HEADERS CONFIGURE_DEPENDS include/*.h src/*.h)
 add_library(hnsw_lite STATIC
         src/dispatch.cpp src/distance_scalar.cpp src/distance_neon.cpp   # Layer 2
         src/flat_index.cpp src/hnsw_index.cpp src/query_planner.cpp src/persistence.cpp src/mapped.cpp      # Layer 3
-        src/kmeans.cpp src/codec.cpp src/facets.cpp src/text_analysis.cpp src/vamana.cpp src/disk_index.cpp src/health.cpp src/upkeep.cpp src/rebuild.cpp src/wal.cpp src/wal_ops.cpp src/wal_replay.cpp src/durable.cpp src/observe.cpp src/sparse.cpp src/multivector.cpp src/collection.cpp src/scoring.cpp  # ..., durability, sparse and hybrid search, collections
+        src/kmeans.cpp src/codec.cpp src/facets.cpp src/text_analysis.cpp src/vamana.cpp src/disk_index.cpp src/health.cpp src/upkeep.cpp src/rebuild.cpp src/wal.cpp src/wal_ops.cpp src/wal_replay.cpp src/durable.cpp src/observe.cpp src/json.cpp src/json_api.cpp src/c_api.cpp src/sparse.cpp src/multivector.cpp src/collection.cpp src/scoring.cpp  # ..., durability, sparse and hybrid search, collections
         ${HNSW_LITE_HEADERS})
 # Installed headers go into include/hnsw_lite/ (their names, such as common.h, are generic);
 # #include "hnsw_index.h" works in every setup; #include <hnsw_lite/hnsw_index.h> only against an
@@ -155,6 +163,27 @@ function(hnsw_lite_setup target)
   endif()
 endfunction()
 hnsw_lite_setup(hnsw_lite)
+set_source_files_properties(src/c_api.cpp PROPERTIES COMPILE_DEFINITIONS HNSW_LITE_VERSION="${PROJECT_VERSION}")
+
+# The C interface as a shared library: only its functions are visible from outside.
+if(HNSW_LITE_BUILD_C)
+  set_target_properties(hnsw_lite PROPERTIES POSITION_INDEPENDENT_CODE ON)
+  add_library(hnsw_lite_c SHARED src/c_api.cpp)
+  add_library(hnsw_lite::hnsw_lite_c ALIAS hnsw_lite_c)
+  set_target_properties(hnsw_lite_c PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+          VERSION ${PROJECT_VERSION} SOVERSION 1)  # HNSW_LITE_C_ABI_VERSION
+  target_compile_definitions(hnsw_lite_c PRIVATE HNSW_LITE_C_BUILD INTERFACE HNSW_LITE_C_SHARED)
+  target_include_directories(hnsw_lite_c PRIVATE src INTERFACE
+          $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+          $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/hnsw_lite>)
+  target_link_libraries(hnsw_lite_c PRIVATE $<BUILD_INTERFACE:hnsw_lite>)
+  if(APPLE)
+    target_link_options(hnsw_lite_c PRIVATE "LINKER:-exported_symbol,_hnsw_lite_*")
+  elseif(NOT WIN32)
+    target_link_options(hnsw_lite_c PRIVATE "LINKER:--exclude-libs,ALL")
+  endif()
+  hnsw_lite_setup(hnsw_lite_c)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests, benchmarks and examples
@@ -171,9 +200,10 @@ if(HNSW_LITE_BUILD_TESTS)
           add_batch bulk records control codec sq8 matryoshka lean review codes_only
           binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
           collection maintenance presets acorn reorder scoring features half facets
-          stress e2e metrics mapped layout small_codes tuning multivector named tenants observe)
+          stress e2e metrics mapped layout small_codes tuning multivector named tenants observe json c_api)
   list(TRANSFORM HNSW_LITE_TEST_GROUPS REPLACE "(.+)" "tests/comprehensive/test_\\1.cpp" OUTPUT_VARIABLE HNSW_LITE_TEST_FILES)
   add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
+  target_include_directories(test_comprehensive PRIVATE src)  # json.h and json_api.h are internal
   target_precompile_headers(test_comprehensive PRIVATE tests/comprehensive/helpers.h)  # every file starts with it
   target_compile_definitions(test_comprehensive PRIVATE HNSW_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   target_link_libraries(test_comprehensive PRIVATE hnsw_lite)
@@ -196,6 +226,19 @@ if(HNSW_LITE_BUILD_TESTS)
       endforeach()
     endif()
   endforeach()
+
+  # The C interface from a C program, through the shared library.
+  if(HNSW_LITE_BUILD_C)
+    enable_language(C)
+    add_executable(test_c_abi tests/test_c_abi.c)
+    set_target_properties(test_c_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    target_link_libraries(test_c_abi PRIVATE hnsw_lite_c)
+    hnsw_lite_setup(test_c_abi)
+    if(WIN32)  # the DLL beside the program
+      add_custom_command(TARGET test_c_abi POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:hnsw_lite_c> $<TARGET_FILE_DIR:test_c_abi>)
+    endif()
+    add_test(NAME c_abi COMMAND test_c_abi)
+  endif()
 
   # A separate program that tries to break the library: absurd sizes, leaks and
   # unbounded growth, hostile numbers, structural abuse, corrupt files, concurrent
@@ -267,6 +310,14 @@ if(HNSW_LITE_INSTALL)
           ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
           LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
           RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+  if(HNSW_LITE_BUILD_C)
+    install(TARGETS hnsw_lite_c EXPORT hnsw_liteTargets
+            ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+            RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    configure_file(cmake/hnsw_lite_c.pc.in ${CMAKE_CURRENT_BINARY_DIR}/hnsw_lite_c.pc @ONLY)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hnsw_lite_c.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
+  endif()
   install(DIRECTORY include/ DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/hnsw_lite FILES_MATCHING PATTERN "*.h")
   install(EXPORT hnsw_liteTargets NAMESPACE hnsw_lite:: DESTINATION ${HNSW_LITE_CMAKE_DIR})
   configure_package_config_file(cmake/hnsw_liteConfig.cmake.in ${CMAKE_CURRENT_BINARY_DIR}/hnsw_liteConfig.cmake

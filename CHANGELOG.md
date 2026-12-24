@@ -22,6 +22,10 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 - **Tenants (namespaces)** (`CollectionOptions::tenant_field`). Each tenant of a collection gets indexes of its own, chosen by a metadata field: its searches cost what its own documents cost, return exactly what a separate collection would, and cannot meet another tenant's documents. A search must say whose documents it wants (`tenant`, or `all_tenants`). `Collection::tenant(name)` is a handle that only ever sees and changes one tenant's documents, with string keys of its own; clearing a tenant drops its indexes at once (2,000 documents in 0.4 ms). `Collection::tenants()` lists them.
 - `CollectionSearchOptions::target_recall`, as for `HnswIndex`.
 - **Observability** (`observe.h`, [guide](docs/observability.md)). `observe()` on every index and collection reports each search (time, distances, beam, strategy, whether a deadline stopped it, and the recall of every Nth) and each change, compaction, rebuild, checkpoint and flush of the write-ahead log. `MetricsObserver` counts them for Prometheus and OpenTelemetry (OTLP JSON), `LogObserver` writes slow and failed ones as JSON lines, and an `Observer` of your own gets the events themselves. `unsynced_log_bytes()` tells how far the log on disk is behind.
+- A stable C interface, `hnsw_lite_c.h`, in the library and as a shared library of its own
+  (`-DHNSW_LITE_BUILD_C=ON`, with a pkg-config file): indexes with arrays, collections with JSON
+  in and out, statuses instead of exceptions, and a strict JSON reader that names what is wrong
+  and where. The basis of the Rust, Go and Node.js bindings. See `docs/c-api.md`.
 
 ### Fixed
 

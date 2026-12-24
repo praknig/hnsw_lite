@@ -1,0 +1,9 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+libdir=${prefix}/@CMAKE_INSTALL_LIBDIR@
+includedir=${prefix}/@CMAKE_INSTALL_INCLUDEDIR@
+
+Name: hnsw_lite_c
+Description: Vector search: the C interface of hnsw-lite
+Version: @PROJECT_VERSION@
+Libs: -L${libdir} -lhnsw_lite_c
+Cflags: -I${includedir}/hnsw_lite

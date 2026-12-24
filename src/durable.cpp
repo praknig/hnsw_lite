@@ -388,6 +388,7 @@ const char* stored_kind_name(StoredKind kind) {
         case StoredKind::Hnsw: return "hnsw";
         case StoredKind::Sparse: return "sparse";
         case StoredKind::Collection: return "collection";
+        case StoredKind::MultiVector: return "multivector";
         default: return "disk";
     }
 }
@@ -408,6 +409,7 @@ StoredInfo identify_file(const std::string& path) {
             case 2: info.kind = StoredKind::Hnsw; return info;
             case 3: info.kind = StoredKind::Sparse; return info;
             case 4: info.kind = StoredKind::Collection; return info;
+            case 5: info.kind = StoredKind::MultiVector; return info;
             default: throw FormatError("an hnsw-lite file of an unknown kind: " + path);
         }
     }

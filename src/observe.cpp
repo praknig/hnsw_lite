@@ -5,73 +5,24 @@
 #include "observe.h"
 
 #include <algorithm>
-#include <charconv>
 #include <cmath>
-#include <cstdio>
 #include <limits>
 #include <stdexcept>
+
+#include "json.h"
 
 namespace vecdb {
 
 namespace {
 
-/// The shortest text that reads back as the same number, whatever the locale.
+using json::quote;
+
+/// As Prometheus writes numbers, infinity and NaN included; whole ones without an exponent.
 std::string number(double v) {
     if (std::isnan(v)) return "NaN";
     if (std::isinf(v)) return v > 0 ? "+Inf" : "-Inf";
-    char buf[40];
-    if (std::abs(v) < 1e15 && v == std::floor(v)) {
-        const auto r = std::to_chars(buf, buf + sizeof buf, static_cast<long long>(v));
-        return std::string(buf, r.ptr);
-    }
-    for (int digits = 6; digits <= 17; ++digits) {  // (std::to_chars for doubles is missing from older libc++)
-        std::snprintf(buf, sizeof buf, "%.*g", digits, v);
-        for (char* c = buf; *c; ++c)
-            if (*c == ',') *c = '.';
-        double back = 0;
-        std::string text(buf);
-        try {
-            std::size_t used = 0;
-            back = std::stod(text, &used);
-            if (used != text.size()) break;  // a locale with another decimal point: 17 digits, below
-        } catch (const std::out_of_range&) {
-            break;  // a subnormal
-        }
-        if (back == v) return text;
-    }
-    std::snprintf(buf, sizeof buf, "%.17g", v);
-    for (char* c = buf; *c; ++c)
-        if (*c == ',') *c = '.';
-    return buf;
-}
-
-/// Quoted for JSON. Bytes that are not UTF-8 are replaced, as JSON must be UTF-8.
-std::string json(std::string_view s) {
-    std::string out = "\"";
-    for (std::size_t i = 0; i < s.size(); ++i) {
-        const unsigned char c = static_cast<unsigned char>(s[i]);
-        if (c == '"' || c == '\\') (out += '\\') += char(c);
-        else if (c < 0x20) {
-            char buf[8];
-            std::snprintf(buf, sizeof buf, "\\u%04x", unsigned(c));
-            out += buf;
-        } else if (c < 0x80) out += char(c);
-        else {
-            const std::size_t n = c >= 0xF0 && c < 0xF5 ? 4 : c >= 0xE0 && c < 0xF0 ? 3 : c >= 0xC2 && c < 0xE0 ? 2 : 0;
-            bool good = n != 0 && i + n <= s.size();
-            for (std::size_t j = 1; good && j < n; ++j) good = (static_cast<unsigned char>(s[i + j]) & 0xC0) == 0x80;
-            if (good && n == 3) {  // neither overlong nor half of a surrogate pair
-                const unsigned char d = static_cast<unsigned char>(s[i + 1]);
-                good = !(c == 0xE0 && d < 0xA0) && !(c == 0xED && d >= 0xA0);
-            } else if (good && n == 4) {
-                const unsigned char d = static_cast<unsigned char>(s[i + 1]);
-                good = !(c == 0xF0 && d < 0x90) && !(c == 0xF4 && d >= 0x90);
-            }
-            if (good) out.append(s.substr(i, n)), i += n - 1;
-            else out += "\xEF\xBF\xBD";
-        }
-    }
-    return out + "\"";
+    if (std::abs(v) < 1e15 && v == std::floor(v)) return std::to_string(static_cast<long long>(v));
+    return json::number(v);
 }
 
 const std::vector<double>& seconds_bounds() {
@@ -108,7 +59,7 @@ std::string attributes(const Metrics::Labels& labels) {
     std::string out = "[";
     for (const auto& [k, v] : labels) {
         if (out.size() > 1) out += ',';
-        out += "{\"key\":" + json(k) + ",\"value\":{\"stringValue\":" + json(v) + "}}";
+        out += "{\"key\":" + quote(k) + ",\"value\":{\"stringValue\":" + quote(v) + "}}";
     }
     return out + "]";
 }
@@ -259,13 +210,13 @@ std::string Metrics::otlp_json(const Labels& resource) const {
         return "\"" + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count()) + "\"";
     };
     const std::string start = nanos(since_), now = nanos(std::chrono::system_clock::now());
-    const auto finite = [](double v) { return std::isfinite(v) ? number(v) : json(number(v) == "+Inf" ? "Infinity" : number(v) == "-Inf" ? "-Infinity" : "NaN"); };  // as protobuf's JSON has them
+    const auto finite = [](double v) { return std::isfinite(v) ? number(v) : quote(number(v) == "+Inf" ? "Infinity" : number(v) == "-Inf" ? "-Infinity" : "NaN"); };  // as protobuf's JSON has them
     std::string out = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":" + attributes(resource) + "},\"scopeMetrics\":[{\"scope\":{\"name\":\"hnsw_lite\"},\"metrics\":[";
     bool first = true;
     for (const auto& [name, f] : families_) {
         if (f.kind == Kind::None) continue;
         if (!std::exchange(first, false)) out += ',';
-        out += "{\"name\":" + json(name) + ",\"description\":" + json(f.help) + ",\"unit\":" + json(f.unit) + ",\"" +
+        out += "{\"name\":" + quote(name) + ",\"description\":" + quote(f.help) + ",\"unit\":" + quote(f.unit) + ",\"" +
                (f.kind == Kind::Counter ? "sum" : f.kind == Kind::Gauge ? "gauge" : "histogram") + "\":{\"dataPoints\":[";
         bool first_point = true;
         for (const auto& [labels, s] : f.series) {
@@ -355,7 +306,7 @@ void LogObserver::write(const std::string& line) {
 namespace {
 std::string line_start(const char* event, std::string_view name, std::string_view kind, std::string_view call, std::chrono::nanoseconds elapsed) {
     const auto ms = std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
-    return "{\"time_ms\":" + std::to_string(ms) + ",\"event\":\"" + event + "\",\"index\":" + json(name) + ",\"kind\":" + json(kind) + ",\"call\":" + json(call) +
+    return "{\"time_ms\":" + std::to_string(ms) + ",\"event\":\"" + event + "\",\"index\":" + quote(name) + ",\"kind\":" + quote(kind) + ",\"call\":" + quote(call) +
            ",\"elapsed_us\":" + std::to_string(elapsed.count() / 1000);
 }
 }  // namespace
