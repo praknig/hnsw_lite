@@ -183,7 +183,7 @@ TEST(c_api, ca02_whatever_goes_wrong) {
         failures += s != HNSW_LITE_OK;
         if (s == HNSW_LITE_OK && failures) break;
     }
-    CHECK(failures > 5);
+    CHECK(failures > 5 || !HNSW_ALLOC_HOOK);
 }
 
 TEST(c_api, ca03_files_and_directories) {

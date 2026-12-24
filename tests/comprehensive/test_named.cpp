@@ -250,6 +250,7 @@ TEST(named, nv04_changes_reloads_and_recovery) {
 }
 
 TEST(named, nv05_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     std::mt19937 rng(9905);
     Collection c(options());
     for (std::uint64_t i = 0; i < 30; ++i) c.add(i, random_document(rng));

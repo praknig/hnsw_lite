@@ -26,6 +26,9 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   (`-DHNSW_LITE_BUILD_C=ON`, with a pkg-config file): indexes with arrays, collections with JSON
   in and out, statuses instead of exceptions, and a strict JSON reader that names what is wrong
   and where. The basis of the Rust, Go and Node.js bindings. See `docs/c-api.md`.
+- Bindings for Rust (`bindings/rust`), Go (`bindings/go`) and Node.js (`bindings/node`, with
+  TypeScript types), built on the C interface: indexes, collections, tenants, metrics; errors
+  of each language's own kind; safe from several threads, and tested in CI on Linux and macOS.
 
 ### Fixed
 

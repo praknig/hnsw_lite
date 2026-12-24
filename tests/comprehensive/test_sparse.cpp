@@ -981,6 +981,7 @@ TEST(sparse, sp42_skipping_edges) {
 }
 
 TEST(sparse, sp43_out_of_memory_with_block_bounds) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     SparseIndex x;
     for (std::uint64_t i = 0; i < 64; ++i) x.add(i, SparseVector{{1, 2}, {1.0f + float(i), 1.0f}});  // the next entry starts a block
     const auto bytes = [&] {

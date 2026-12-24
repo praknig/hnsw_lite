@@ -146,7 +146,7 @@ Only `id` is required. With `string_ids`, it is a string (or the number of an ex
 document); documents and results then have both, `"id"` and `"key"`. Metadata values are
 numbers, booleans, strings, arrays of strings (tags) or dates; a whole number given for a
 field of floats becomes one. `null` means the field has no value. `expires_at` is a date or
-milliseconds since 1970.
+milliseconds since 1970, and needs the setting `ttl`.
 
 ## Filters
 

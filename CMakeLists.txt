@@ -231,9 +231,15 @@ if(HNSW_LITE_BUILD_TESTS)
   if(HNSW_LITE_BUILD_C)
     enable_language(C)
     add_executable(test_c_abi tests/test_c_abi.c)
-    set_target_properties(test_c_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+    set_target_properties(test_c_abi PROPERTIES C_STANDARD 99 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF
+            LINKER_LANGUAGE CXX)  # the C++ compiler's flags (its standard library, sanitizers) are for it
     target_link_libraries(test_c_abi PRIVATE hnsw_lite_c)
-    hnsw_lite_setup(test_c_abi)
+    if(NOT MSVC)
+      target_compile_options(test_c_abi PRIVATE -Wall -Wextra -Wpedantic)
+      if(HNSW_LITE_SANITIZE)
+        target_link_options(test_c_abi PRIVATE -fsanitize=address,undefined)
+      endif()
+    endif()
     if(WIN32)  # the DLL beside the program
       add_custom_command(TARGET test_c_abi POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different $<TARGET_FILE:hnsw_lite_c> $<TARGET_FILE_DIR:test_c_abi>)
     endif()
@@ -315,6 +321,8 @@ if(HNSW_LITE_INSTALL)
             ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
             LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
             RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR})
+    # Relative to the file itself, so that "cmake --install --prefix" and moving it work.
+    file(RELATIVE_PATH HNSW_LITE_PC_PREFIX "/p/${CMAKE_INSTALL_LIBDIR}/pkgconfig" "/p")
     configure_file(cmake/hnsw_lite_c.pc.in ${CMAKE_CURRENT_BINARY_DIR}/hnsw_lite_c.pc @ONLY)
     install(FILES ${CMAKE_CURRENT_BINARY_DIR}/hnsw_lite_c.pc DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig)
   endif()

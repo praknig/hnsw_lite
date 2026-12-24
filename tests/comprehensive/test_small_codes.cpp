@@ -405,6 +405,7 @@ TEST(small_codes, sc09_impossible_codes_are_refused) {
 }
 
 TEST(small_codes, sc10_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     const auto data = random_vectors(60, 9, 9510);
     FlatIndex f(9, Metric::Cosine, Schema::dynamic(), small(CodecKind::PQ4, 0));
     for (std::uint64_t i = 0; i < 32; ++i) f.add(i, data[i]);

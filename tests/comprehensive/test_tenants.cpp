@@ -334,6 +334,7 @@ TEST(tenants, tn05_many_small_ones) {
 }
 
 TEST(tenants, tn06_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     std::mt19937 rng(9927);
     Collection c(options());
     Document full = random_document(rng, "a");

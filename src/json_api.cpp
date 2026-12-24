@@ -599,7 +599,7 @@ std::string write_documents(Collection& c, Members& m, const char* what, bool re
                 else name.key ? t.add(*name.key, d) : t.add(name.id, d), ++added;
             } catch (const std::invalid_argument& e) {
                 if (one) throw;
-                throw std::invalid_argument("documents[" + std::to_string(i) + "]: " + e.what() + " (the " + std::to_string(i) + " before it are stored)");
+                throw std::invalid_argument("documents[" + std::to_string(i) + "]: " + e.what() + (i == 0 ? " (nothing is stored)" : " (the " + std::to_string(i) + " before it are stored)"));
             }
         }
         return "{\"added\":" + std::to_string(added) + (replace ? ",\"replaced\":" + std::to_string(replaced) : "") + "}";

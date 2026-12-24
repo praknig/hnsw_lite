@@ -695,6 +695,7 @@ TEST(observe, ob10_from_many_threads) {
 }
 
 TEST(observe, ob11_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     // Wherever memory runs out, the call either works or fails as it would unobserved,
     // and later calls and events are whole.
     std::mt19937 rng(8108);

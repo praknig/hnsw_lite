@@ -463,6 +463,7 @@ TEST(mapped, mm11_cancelled_or_out_of_memory) {
     o.cancel = &cancel;
     CHECK_THROWS_AS(Cancelled, h.save_mapped(path, o));
     CHECK(!std::filesystem::exists(path) && temporaries_left(path) == 0);
+    if constexpr (!HNSW_ALLOC_HOOK) return;  // (disabled under sanitizers)
     h.save_mapped(path);
     CHECK(sweep_allocation_failures([&] { (void)HnswIndex::open_mmap(path); }, [] {}) > 0);
     CHECK(sweep_allocation_failures([&] { (void)HnswIndex::open_mmap(path, trusting()); }, [] {}) > 0);

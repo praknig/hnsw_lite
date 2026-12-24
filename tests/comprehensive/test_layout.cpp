@@ -154,6 +154,7 @@ TEST(layout, ly05_durable_and_collections) {
 }
 
 TEST(layout, ly06_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     const auto data = random_vectors(40, 9, 9406);
     HnswIndex h(9, Metric::Cosine, apart(2));
     for (std::uint64_t i = 0; i < 30; ++i) h.add(i, data[i]);

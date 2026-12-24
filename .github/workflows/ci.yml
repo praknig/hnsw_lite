@@ -296,7 +296,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DHNSW_LITE_SANITIZE=ON -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli
+        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli test_c_abi
 
       - name: Test (shard ${{ matrix.shard }}/2)
         # Half of CTest's entries (strided, so heavy shards spread evenly), four at a time.
@@ -330,7 +330,7 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS=--coverage
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli
+        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli test_c_abi
 
       - name: Test (shard ${{ matrix.shard }}/6)
         # Strided across CTest entries so heavy sharded groups spread evenly across all 6 runners;
@@ -532,10 +532,62 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
+  # The Rust, Go and Node.js bindings (bindings/), each built and tested as its users do.
+  bindings:
+    name: Bindings (Rust, Go, Node.js) / ${{ matrix.os }}
+    needs: changes
+    if: needs.changes.outputs.code == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/setup-go@v6
+        with:
+          go-version: stable
+          cache: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+
+      - name: "Rust"
+        working-directory: bindings/rust
+        run: |
+          cargo test
+          cargo run --example search
+
+      - name: "Go: install the shared library, then test with the race detector"
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON -DHNSW_LITE_BUILD_TESTS=OFF \
+            -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF -DHNSW_LITE_BUILD_TOOLS=OFF
+          cmake --build build --parallel
+          cmake --install build --prefix "$PWD/prefix"
+          command -v pkg-config || brew install pkgconf
+          cd bindings/go
+          export PKG_CONFIG_PATH="$OLDPWD/prefix/lib/pkgconfig" CGO_LDFLAGS="-Wl,-rpath,$OLDPWD/prefix/lib"
+          go vet ./...
+          go test -race ./...
+
+      - name: "Node.js"
+        working-directory: bindings/node
+        run: |
+          npm install
+          npm test
+
+      - name: "TypeScript types"
+        if: runner.os == 'Linux'
+        working-directory: bindings/node
+        run: npx -y -p typescript@5 tsc --noEmit --strict --target es2022 --lib es2023,dom index.d.ts
+
   ci-passed:
     name: CI passed
     if: always()
-    needs: [changes, docs, build-and-test, emulated-cpus, windows-mingw, address-sanitizer, coverage-shard, coverage, thread-sanitizer, python, fuzz, packaging]
+    needs: [changes, docs, build-and-test, emulated-cpus, windows-mingw, address-sanitizer, coverage-shard, coverage, thread-sanitizer, python, fuzz, packaging, bindings]
     runs-on: ubuntu-24.04
     permissions:
       actions: read  # to list this run's jobs: which never got a machine, and for which system

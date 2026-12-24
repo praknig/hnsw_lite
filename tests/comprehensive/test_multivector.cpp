@@ -399,6 +399,7 @@ TEST(multivector, mv08_damaged_files) {
 }
 
 TEST(multivector, mv09_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     MultiVectorIndex x(8, Metric::Cosine);
     const auto docs = texts(40, 6, 8, 5, 9861);
     for (std::size_t i = 0; i < 30; ++i) x.add(i, docs[i]);

@@ -1,0 +1,17 @@
+{
+  "name": "hnsw-lite",
+  "version": "0.4.1",
+  "description": "Vector search: HNSW, flat and IVF indexes, metadata filters, hybrid search and durable collections",
+  "license": "MIT",
+  "repository": {"type": "git", "url": "git+https://github.com/praknig/hnsw_lite.git", "directory": "bindings/node"},
+  "keywords": ["vector-search", "hnsw", "nearest-neighbor", "embeddings", "hybrid-search"],
+  "main": "index.js",
+  "types": "index.d.ts",
+  "files": ["index.js", "index.d.ts", "addon.cpp", "build.js", "CMakeLists.txt"],
+  "engines": {"node": ">=22"},
+  "scripts": {
+    "install": "node build.js",
+    "build": "node build.js",
+    "test": "node --test --expose-gc test/*.test.js"
+  }
+}

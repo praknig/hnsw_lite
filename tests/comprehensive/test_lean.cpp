@@ -438,6 +438,7 @@ TEST(lean, or05_an_index_that_keeps_less_recovers_from_its_log) {
 }
 
 TEST(lean, or06_out_of_memory) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation hook disabled under sanitizers");
     const auto data = random_vectors(40, 9, 9205);
     HnswIndex h(9, Metric::Cosine, with(keeping(OriginalsKind::F16)));
     FlatIndex f(9, Metric::Cosine, Schema::dynamic(), keeping(OriginalsKind::F16));
