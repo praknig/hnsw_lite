@@ -345,7 +345,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in, const LoadOptions& 
         index->metadata_ = MetadataStore::load(r, index->vectors_.size(), [](NodeId) { return true; });
         r.end_section();
         read_end(r);
-        return index;
+        return std::move(index);  // a structured binding is not moved by itself
     });
 }
 
@@ -571,7 +571,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in, const LoadOptions& 
         index->metadata_ = MetadataStore::load(r, static_cast<std::size_t>(n), [&](NodeId s) { return !removed[s]; });
         r.end_section();
         read_end(r);
-        return index;
+        return std::move(index);  // a structured binding is not moved by itself
     });
 }
 

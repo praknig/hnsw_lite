@@ -212,7 +212,7 @@ Isa active_isa() {
 
 CodeKernels get_code_kernels(Isa isa) {
     if (!isa_supported(isa)) throw std::invalid_argument(std::string("code kernels: CPU does not support ") + isa_name(isa));
-    CodeKernels k{};
+    [[maybe_unused]] CodeKernels k{};  // unused where the compiler has none of the newer levels
     switch (isa) {
         // The newer levels: an earlier level's kernels, some of them replaced.
 #if defined(HNSW_LITE_HAVE_AVX512VNNI)

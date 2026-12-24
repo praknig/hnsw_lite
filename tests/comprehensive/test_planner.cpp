@@ -404,7 +404,10 @@ TEST(planner, pl22_filters_that_follow_the_data) {
         return v;
     };
     HnswIndex h(d, Metric::L2);
-    for (std::uint64_t i = 0; i < n; ++i) h.add(i, near(i / 200), Metadata().set("c", std::int64_t(i / 200)).set("u", std::int64_t(rng() % 10)));  // cluster by cluster
+    for (std::uint64_t i = 0; i < n; ++i) {  // cluster by cluster
+        const auto v = near(i / 200);  // drawn before the field: compilers order arguments differently
+        h.add(i, v, Metadata().set("c", std::int64_t(i / 200)).set("u", std::int64_t(rng() % 10)));
+    }
     for (std::uint64_t i = 0; i < n; i += 9) h.remove(i);
     PlannerParams on = h.planner_params(), off = on;
     on.max_exact_matches = off.max_exact_matches = 0;  // otherwise few enough to scan
@@ -431,6 +434,8 @@ TEST(planner, pl22_filters_that_follow_the_data) {
         return hits / double(10 * queries.size());
     };
     std::vector<std::vector<float>> far, inside, all;
+    // How many queries count as far or inside depends on where the clusters fall. Over 60 seeds: 26 to
+    // 40 of the 40 far ones, 0 to 8 of those inside (at the edge of the matches), recall 1.000 always.
     for (std::size_t i = 0; i < 40; ++i) far.push_back(near(20 + i % 10)), inside.push_back(near(i % 6)), all.push_back(near(i % 30));
     std::size_t correlated = 0;
     double spent = 0, spent_off = 0;
@@ -442,8 +447,8 @@ TEST(planner, pl22_filters_that_follow_the_data) {
         CHECK(correlated == 0);
         const double on_recall = run(few, on, far, correlated, spent);
         std::printf("    %s, far away: %.0f distances instead of %.0f, recall %.3f instead of %.3f\n", by_predicate ? "predicate" : "filter", spent, spent_off, on_recall, off_recall);
-        CHECK(correlated >= 28 && on_recall >= 0.97 && on_recall >= off_recall - 0.01 && spent < 0.6 * spent_off);
-        CHECK(run(few, on, inside, correlated, spent) >= 0.97 && correlated == 0);  // the matches are right here
+        CHECK(correlated >= 20 && on_recall >= 0.97 && on_recall >= off_recall - 0.01 && spent < 0.6 * spent_off);
+        CHECK(run(few, on, inside, correlated, spent) >= 0.97 && correlated <= 12);  // the matches are right here
     }
     SearchOptions spread;  // unrelated to the vectors: nothing changes
     spread.filter = Filter::lt("u", std::int64_t(3));
@@ -453,7 +458,7 @@ TEST(planner, pl22_filters_that_follow_the_data) {
     few.filter = Filter::lt("c", std::int64_t(6));
     PlannerParams one = on;
     one.seeds = 1;
-    CHECK(run(few, one, far, correlated, spent) >= 0.8 && correlated >= 28);
+    CHECK(run(few, one, far, correlated, spent) >= 0.8 && correlated >= 20);
     few.strategy = Strategy::ForceGraph;
     (void)run(few, on, far, correlated, spent);
     CHECK(correlated == 0);

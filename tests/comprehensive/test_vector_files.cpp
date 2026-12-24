@@ -79,7 +79,7 @@ TEST(vector_files, vf03_damaged_or_wrong) {
     write(d / "bad.fvecs", bad);
     CHECK_THROWS_AS(FormatError, read_fvecs(d / "bad.fvecs"));
     CHECK(read_fvecs(d / "bad.fvecs", 1).size() == 1);
-    for (const std::string head : {std::string(4, '\0'), std::string("\xff\xff\xff\xff"), std::string("\xff\xff\xff\x7f")}) {  // lengths of 0, and beyond any memory
+    for (const std::string& head : {std::string(4, '\0'), std::string("\xff\xff\xff\xff"), std::string("\xff\xff\xff\x7f")}) {  // lengths of 0, and beyond any memory
         write(d / "bad.fvecs", head + good.substr(4));
         CHECK_THROWS_AS(FormatError, read_fvecs(d / "bad.fvecs"));
         CHECK_THROWS_AS(FormatError, read_bvecs(d / "bad.fvecs"));
