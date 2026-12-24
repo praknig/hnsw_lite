@@ -53,7 +53,7 @@ HnswIndex::HnswIndex(std::size_t dim, Metric metric, HnswParams params, Schema s
       level_factor_(1.0 / std::log(static_cast<double>(params.M))),
       // Cosine and truncation keep the vectors as given (for get_vector).
       storage_(stored_dim(params.quantization, metric, dim), params.M,
-               keeps_originals(params.quantization, metric, dim), dim),
+               keeps_originals(params.quantization, metric, dim), dim, params.quantization.originals),
       stride_(storage_.vectors().stride()),
       scratch_(stored_dim(params.quantization, metric, dim)),
       rng_(params.seed),
@@ -67,6 +67,7 @@ HnswIndex::HnswIndex(std::size_t dim, Metric metric, HnswParams params, Schema s
 void HnswIndex::prepare_checked(std::span<const float> vector) {
     prepare_truncated(scratch_, vector, dim(), metric_);
     if (codec_ && codec_->trained()) codec_->check(scratch_.values());  // before any change: encoding must not fail
+    if (storage_.originals()) storage_.originals()->check(vector);  // likewise
 }
 
 int HnswIndex::random_level() { return random_level(rng_); }
@@ -240,16 +241,17 @@ std::vector<float> HnswIndex::stored_copy(NodeId slot) const {
 }
 
 std::vector<float> HnswIndex::read_back(NodeId slot) const {
-    if (storage_.originals()) {
-        const auto v = storage_.original(slot);
-        return std::vector<float>(v.begin(), v.end());
-    }
+    if (storage_.originals()) return storage_.originals()->read(slot);
     if (metric_ == Metric::Hamming) {
         std::vector<float> bits(dim());
         unpack_bits(storage_.vectors().get(slot).data(), bits);
         return bits;
     }
     return stored_copy(slot);
+}
+
+std::vector<float> HnswIndex::original_copy(NodeId slot) const {
+    return storage_.originals() && !storage_.exact_originals() ? storage_.originals()->read(slot) : std::vector<float>{};
 }
 
 bool HnswIndex::same_vector(NodeId a, NodeId b) const {
@@ -844,7 +846,7 @@ void HnswIndex::add(std::uint64_t id, std::span<const float> vector, const Metad
 }
 
 void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, const Metadata& metadata, bool prepared,
-                             const InsertPlan* plan) {
+                             const InsertPlan* plan, std::span<const float> original) {
     const RngGuard rng_guard(rng_);  // a failed change draws no level
     note_change(id);  // for a running rebuild(); harmless if nothing changes
     // 1. Validate everything before changing anything (or drawing a random level).
@@ -852,6 +854,7 @@ void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, co
     else prepare_checked(vector);
     metadata_.validate(metadata);
     if (storage_.ids().find(id)) throw std::invalid_argument("external id already exists");
+    if (original.empty()) original = vector;
     reserve_one_more(free_slots_);  // so a failed insert can always hand its slot back
 
     // 2. Metadata first (into the slot the vector will take), then the vector and
@@ -859,16 +862,16 @@ void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, co
     const NodeId slot = free_slots_.empty() ? static_cast<NodeId>(storage_.size()) : free_slots_.back();
     reserve_code(slot);  // may throw: before any change
     const auto undo = metadata_.write(slot, metadata);
-    const bool planned = !prepared && plan_holds(plan, kEmpty, slot);
+    const bool planned = plan_holds(plan, kEmpty, slot);
     const int level = planned ? plan->level : random_level();
     if (planned) rng_ = plan->rng;  // the same draw: the generator is as the plan copied it
     NodeId node;
     try {
         if (!free_slots_.empty()) {
-            node = storage_.insert_into(slot, id, scratch_.values(), level, vector);
+            node = storage_.insert_into(slot, id, scratch_.values(), level, original);
             free_slots_.pop_back();
         } else {
-            node = storage_.insert(id, scratch_.values(), level, vector);
+            node = storage_.insert(id, scratch_.values(), level, original);
         }
     } catch (...) {
         metadata_.undo_write(slot, undo);
@@ -2525,7 +2528,7 @@ CompactStats HnswIndex::reorder_unlocked(const OperationOptions& options) {
     for (const NodeId n : order) {
         const std::vector<float> decoded = values ? std::vector<float>{} : stored_copy(n);  // codes only: as stored
         const std::span<const float> v = values ? storage_.vectors().get(n) : std::span<const float>(decoded);
-        const std::span<const float> original = storage_.originals() ? storage_.original(n) : std::span<const float>{};
+        const std::vector<float> original = storage_.originals() ? storage_.originals()->read(n) : std::vector<float>{};  // float16 converts back exactly
         const NodeId placed = fresh.storage_.insert(ids.external(n), v, graph.level(n), original);
         (void)fresh.metadata_.write(placed, metadata_.read(n));
         control.advance();
@@ -2593,10 +2596,12 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
     // The vector each node is inserted from: the original as given, or, where the stored
     // vector is the original (L2 and inner product, full width, floats kept), the stored
     // one, which preparing again copies exactly. Elsewhere (cosine without originals, whose
-    // normalizing again could move a bit, packed bits, or codes only), the insertion is as before.
-    const bool batched = storage_.originals() || (!codes_only() && metric_ != Metric::Cosine && metric_ != Metric::Hamming && indexed_dim() == dim());
+    // normalizing again could move a bit, packed bits, or codes only), the insertion is as before;
+    // but where QuantizationParams::originals says what to keep, stored vectors are copied in batches.
+    const bool copied = storage_.vectors().has_values() && keeps_as_stored(params_.quantization, metric_, dim());
+    const bool batched = copied || storage_.exact_originals() || (!storage_.originals() && !codes_only() && metric_ != Metric::Cosine && metric_ != Metric::Hamming && indexed_dim() == dim());
     auto source = [&](NodeId n) {
-        return storage_.originals() ? storage_.original(n) : storage_.vectors().get(n).first(dim());
+        return storage_.exact_originals() ? storage_.original(n) : copied ? storage_.vectors().get(n) : storage_.vectors().get(n).first(dim());
     };
     if (batched) {
         // In batches: every node of a batch decides its links at once, in parallel, against
@@ -2615,7 +2620,7 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
             const std::size_t batch = fresh.live_ < 1024 ? 1 : std::min<std::size_t>(256, fresh.live_ / 32);
             const std::size_t end = std::min(live.size(), start + batch);
             if (end - start == 1) {
-                fresh.add_unlocked(ids.external(live[start]), source(live[start]), metadata_.read(live[start]));
+                fresh.add_unlocked(ids.external(live[start]), source(live[start]), metadata_.read(live[start]), copied, nullptr, original_copy(live[start]));
                 control.advance();
                 start = end;
                 continue;
@@ -2634,14 +2639,15 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
             const NodeId entry = fresh.entry_;
             pool_.get(options.threads)->parallel_for(end - start, [&](std::size_t j) {  // reading only: the graph as the batch began
                 InsertPlan& plan = plans[j];
-                prepare_truncated(plan.vector, source(live[start + j]), dim(), metric_);
+                if (copied) plan.vector.prepare(source(live[start + j]), Metric::L2);  // copied exactly
+                else prepare_truncated(plan.vector, source(live[start + j]), dim(), metric_);
                 if (plan.level <= top)
                     plan.chosen = fresh.decide_levels(plan.slot, plan.level, kEmpty, plan.vector.data(), entry, top, nullptr, plan.vector.data());
             });
             for (std::size_t j = start; j < end; ++j) {
                 const InsertPlan& plan = plans[j - start];
-                fresh.add_unlocked(ids.external(live[j]), source(live[j]), metadata_.read(live[j]), false,
-                                   plan.level <= top ? &plan : nullptr);
+                fresh.add_unlocked(ids.external(live[j]), source(live[j]), metadata_.read(live[j]), copied,
+                                   plan.level <= top ? &plan : nullptr, original_copy(live[j]));
                 control.advance();
             }
             start = end;
@@ -2652,10 +2658,10 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
             // Nobody else sees `fresh`. Vectors as given are prepared again exactly as
             // at their first insert; without them, the stored vectors are copied exactly
             // (normalizing an already normalized vector again could change its last bits).
-            if (storage_.originals()) fresh.add_unlocked(ids.external(n), storage_.original(n), metadata_.read(n));
+            if (storage_.exact_originals()) fresh.add_unlocked(ids.external(n), storage_.original(n), metadata_.read(n));
             else {  // codes only: the decoded vector places the node, and its code is kept as it is
                 fresh.code_given_ = codes_only() ? codes_.data() + std::size_t(n) * codec_->code_size() : nullptr;
-                fresh.add_unlocked(ids.external(n), stored_copy(n), metadata_.read(n), true);
+                fresh.add_unlocked(ids.external(n), stored_copy(n), metadata_.read(n), true, nullptr, original_copy(n));
                 fresh.code_given_ = nullptr;
             }
             control.advance();

@@ -26,6 +26,7 @@
 #include "prepared_vector.h"
 #include "search_result.h"
 #include "codec.h"
+#include "original_store.h"
 #include "thread_pool.h"
 #include "vector_store.h"
 
@@ -392,7 +393,7 @@ private:
     Metric metric_;
     DistanceFn distance_;     // fastest kernel for this CPU, chosen once
     VectorStore vectors_;
-    std::optional<VectorStore> originals_;  // cosine: the vectors as given, slot by slot
+    std::optional<OriginalStore> originals_;  // cosine: the vectors as given, slot by slot
     QuantizationParams quant_;
     std::unique_ptr<VectorCodec> codec_;  // null without quantization
     std::vector<std::uint8_t> codes_;     // trained: code_size() bytes per row (at least as many rows as stored)

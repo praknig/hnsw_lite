@@ -8,6 +8,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 - **L1 and Hamming metrics.** `Metric::L1` (Manhattan distance) works with every index in memory, with SQ8, PQ, binary, float16 and bfloat16 codes, and with inverted files. `Metric::Hamming` is for binary embeddings: vectors of 0s and 1s, stored packed (24 dimensions in 4 bytes, about 21 times smaller than floats) and compared with popcount instructions. `bits_from_bytes()` unpacks embeddings that arrive as bytes.
 - **Kernels for newer CPUs, chosen at run time:** AVX-512 VNNI and ARM DotProd for SQ8 inner product and cosine (the same results), AVX-512 VPOPCNTDQ for Hamming, and AVX-512 FP16 and ARM FHM for graph searches over float16 codes (they choose candidates; the distances reported are computed as before). A compiler without these instructions (GCC 11 has no FP16) builds the library without them.
+- **Cosine indexes can stop keeping two copies of every vector.** `QuantizationParams::originals`: `Exact` (default, as before), `F16` (the copy as given in float16: a quarter less vector memory) or `None` (half: `get_vector()` returns the normalized vector). Searches never read these copies, so results are identical. Applies to truncating (Matryoshka) indexes too, in memory and in files. Files of the default setting are unchanged; older versions refuse the others.
 
 ### Fixed
 

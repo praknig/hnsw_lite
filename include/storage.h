@@ -4,6 +4,7 @@
 #include <stdexcept>
 #include "graph_storage.h"
 #include "id_map.h"
+#include "original_store.h"
 #include "vector_store.h"
 
 namespace vecdb {
@@ -30,10 +31,11 @@ public:
     /// With `keep_originals` (cosine indexes), each slot also keeps the vector
     /// exactly as given, before normalization, so get_vector() can return it.
     /// `original_dim` (0: `dim`) is the size of the vectors as given, larger than
-    /// `dim` when the index truncates them (Matryoshka).
-    explicit Storage(std::size_t dim, std::size_t M = 16, bool keep_originals = false, std::size_t original_dim = 0)
+    /// `dim` when the index truncates them (Matryoshka). `kind`: exactly, or as float16.
+    explicit Storage(std::size_t dim, std::size_t M = 16, bool keep_originals = false, std::size_t original_dim = 0,
+                     OriginalsKind kind = OriginalsKind::Exact)
         : vectors_(dim), graph_(M) {
-        if (keep_originals) originals_.emplace(original_dim == 0 ? dim : original_dim);
+        if (keep_originals) originals_.emplace(original_dim == 0 ? dim : original_dim, kind);
     }
 
     // `level` will be chosen randomly by the HNSW layer later.
@@ -116,10 +118,14 @@ public:
     void drop_vector_values() noexcept { vectors_.drop_values(); }
 
     /// The vectors as given, before normalization; null unless kept (cosine).
-    const VectorStore* originals() const { return originals_ ? &*originals_ : nullptr; }
+    const OriginalStore* originals() const { return originals_ ? &*originals_ : nullptr; }
 
-    /// The vector of `slot` as given: the original if kept, else the stored one.
-    std::span<const float> original(NodeId slot) const { return originals_ ? originals_->get(slot) : vectors_.get(slot); }
+    /// Whether every vector is kept exactly as given: preparing one again (compaction,
+    /// rebuild) then gives the stored vector bit for bit.
+    bool exact_originals() const { return originals_ && originals_->exact(); }
+
+    /// The vector of `slot` as given, exactly: with exact_originals(), the original, else the stored one.
+    std::span<const float> original(NodeId slot) const { return exact_originals() ? originals_->view(slot) : vectors_.get(slot); }
     GraphStorage& graph() { return graph_; }
     const GraphStorage& graph() const { return graph_; }
     IdMap& ids() { return ids_; }
@@ -155,7 +161,7 @@ private:
     }
 
     VectorStore vectors_;
-    std::optional<VectorStore> originals_;  // cosine: the vectors as given
+    std::optional<OriginalStore> originals_;  // cosine: the vectors as given
     GraphStorage graph_;
     IdMap ids_;
 };

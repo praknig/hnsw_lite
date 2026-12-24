@@ -82,6 +82,28 @@ bool read_flag(Reader& r, const char* what) {
     return b == 1;
 }
 
+/// What an index keeps besides codes, one byte: 0 nothing (keep_full_vectors off), 1 every
+/// vector exactly as given (the only two before originals could be chosen: a file that uses
+/// the default reads the same in older versions, which refuse the others), 2 no originals,
+/// 3 float16 originals.
+void write_kept(Writer& w, const QuantizationParams& q) {
+    static constexpr std::uint8_t kKept[] = {1, 3, 2};  // by OriginalsKind
+    w.put<std::uint8_t>(q.keep_full_vectors ? kKept[static_cast<int>(q.originals)] : 0);
+}
+void read_kept(Reader& r, QuantizationParams& q) {
+    const auto b = r.get<std::uint8_t>();
+    if (b > 3) throw FormatError("invalid keep-full-vectors flag");
+    q.keep_full_vectors = b != 0;
+    q.originals = b == 2 ? OriginalsKind::None : b == 3 ? OriginalsKind::F16 : OriginalsKind::Exact;
+}
+
+/// One vector as given, read into `out`.
+void read_original(Reader& r, const OriginalStore& store, std::vector<std::uint32_t>& row, std::vector<float>& out) {
+    row.resize(store.row_values());
+    r.get_u32s(row.data(), row.size());
+    if (!store.from_file(row, out)) throw FormatError("a vector value is NaN or infinite");
+}
+
 /// Reads what write_codec wrote; every value is checked.
 struct LoadedCodec {
     QuantizationParams params;
@@ -370,7 +392,7 @@ void FlatIndex::save_unlocked(std::ostream& out, const OperationOptions& options
         w.put<std::uint64_t>(dim());
         w.put<std::uint32_t>(static_cast<std::uint32_t>(metric_));
         w.put<std::uint64_t>(quant_.truncate_to);  // version 3: Matryoshka truncation
-        w.put<std::uint8_t>(quant_.keep_full_vectors ? 1 : 0);
+        write_kept(w, quant_);
         w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
     });
     persist::write_section(out, kNode, [&](Writer& w) {
@@ -378,7 +400,7 @@ void FlatIndex::save_unlocked(std::ostream& out, const OperationOptions& options
         for (NodeId n = 0; n < vectors_.size(); ++n) {
             w.put<std::uint64_t>(ids_.external(n));
             if (!codes_only()) w.put_floats(vectors_.get(n).data(), indexed_dim());
-            if (originals_) w.put_floats(originals_->get(n).data(), dim());  // version 2: cosine originals (3: and truncation)
+            if (originals_) w.put_floats(originals_->view(n).data(), originals_->row_values());  // version 2: cosine originals (3: and truncation)
             if (!w.counting()) control.advance();
         }
     });
@@ -417,7 +439,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
         bool values = true;  // versions 1 and 2 always hold vector values
         if (r.version() >= 3) {
             truncation.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
-            truncation.keep_full_vectors = read_flag(r, "keep-full-vectors flag");
+            read_kept(r, truncation);
             values = read_flag(r, "vector-values flag");
         }
         r.end_section();
@@ -432,13 +454,14 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
         // Version 2 and later hold each vector as given exactly when the index keeps
         // them (version 1 never did: the stored vector stands in, for cosine).
         const bool has_original = r.version() >= 2 && index->originals_.has_value();
-        const auto n = r.get_count(8 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(dim) : 0), "vectors");
+        const auto n = r.get_count(8 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(index->originals_->row_values()) : 0), "vectors");
         std::vector<float> v(stored), original(dim);
+        std::vector<std::uint32_t> row;
         for (std::uint64_t i = 0; i < n; ++i) {
             const auto id = r.get<std::uint64_t>();
             if (values) r.get_floats(v.data(), stored);  // codes only: v stays zero, and is not stored
             if (metric == Metric::Hamming && !valid_packed_bits(v.data(), dim)) throw FormatError("a stored vector does not hold packed bits");
-            if (has_original) r.get_floats(original.data(), dim);
+            if (has_original) read_original(r, *index->originals_, row, original);
             index->ids_.add(id);  // a repeated user ID throws (and becomes a FormatError)
             index->vectors_.add(v);
             if (index->originals_) index->originals_->add(has_original ? original : v);
@@ -451,6 +474,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
             LoadedCodec c = read_codec(r, stored, metric, index->vectors_.size());
             c.params.truncate_to = index->quant_.truncate_to;  // set by CONF, like the next one
             c.params.keep_full_vectors = index->quant_.keep_full_vectors;
+            c.params.originals = index->quant_.originals;
             r.end_section();
             index->quant_ = c.params;
             index->codec_ = std::move(c.codec);
@@ -538,7 +562,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
         w.put<std::uint64_t>(planner_.sample_size);
         w.put<double>(planner_.max_ef_multiplier);
         w.put<std::uint64_t>(params_.quantization.truncate_to);  // version 3: Matryoshka truncation
-        w.put<std::uint8_t>(params_.quantization.keep_full_vectors ? 1 : 0);
+        write_kept(w, params_.quantization);
         w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
     });
     persist::write_section(out, kNode, [&](Writer& w) {
@@ -549,7 +573,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
             w.put<std::uint8_t>(ids.is_deleted(n) ? 1 : 0);
             w.put<std::uint8_t>(static_cast<std::uint8_t>(level));
             if (!codes_only()) w.put_floats(storage_.vectors().get(n).data(), indexed_dim());
-            if (storage_.originals()) w.put_floats(storage_.originals()->get(n).data(), dim());  // version 2: cosine originals (3: and truncation)
+            if (storage_.originals()) w.put_floats(storage_.originals()->view(n).data(), storage_.originals()->row_values());  // version 2: cosine originals (3: and truncation)
             if (!w.counting()) control.advance();
             for (int l = 0; l <= level; ++l) {
                 const auto links = graph.links(n, l);
@@ -602,7 +626,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
         bool values = true;  // versions 1 and 2 always hold vector values
         if (r.version() >= 3) {
             params.quantization.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
-            params.quantization.keep_full_vectors = read_flag(r, "keep-full-vectors flag");
+            read_kept(r, params.quantization);
             values = read_flag(r, "vector-values flag");
         }
         r.end_section();
@@ -615,10 +639,11 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
         // Every slot, live or removed, with its level, vector and links.
         r.begin_section(kNode, "NODE");
         const bool has_original = r.version() >= 2 && index->storage_.originals() != nullptr;  // see FlatIndex::load
-        const auto n = r.get_count(8 + 1 + 1 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(dim) : 0) + 4, "vectors");
+        const auto n = r.get_count(8 + 1 + 1 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(index->storage_.originals()->row_values()) : 0) + 4, "vectors");
         if (n >= kEmpty) throw FormatError("too many vectors");  // GCOVR_EXCL_BR_LINE: needs a file over 100 GB
         const std::size_t M0 = 2 * params.M;
         std::vector<float> v(stored), original(dim);
+        std::vector<std::uint32_t> row;
         std::vector<NodeId> links;
         std::vector<std::uint8_t> removed(static_cast<std::size_t>(n));
         std::vector<int> levels(static_cast<std::size_t>(n));
@@ -633,7 +658,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
             const int level = r.get<std::uint8_t>();
             if (values) r.get_floats(v.data(), stored);  // codes only: v stays zero, and is not stored
             if (metric == Metric::Hamming && !valid_packed_bits(v.data(), dim)) throw FormatError("a stored vector does not hold packed bits");
-            if (has_original) r.get_floats(original.data(), dim);
+            if (has_original) read_original(r, *index->storage_.originals(), row, original);
             const std::span<const float> as_given = has_original ? std::span<const float>(original) : std::span<const float>(v);
             if (is_removed) {
                 st.insert_unmapped(id, v, level, as_given);  // holds its old user ID, not findable
@@ -665,6 +690,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
             LoadedCodec c = read_codec(r, stored, metric, static_cast<std::size_t>(n));
             c.params.truncate_to = index->params_.quantization.truncate_to;  // set by CONF, like the next one
             c.params.keep_full_vectors = index->params_.quantization.keep_full_vectors;
+            c.params.originals = index->params_.quantization.originals;
             r.end_section();
             index->params_.quantization = c.params;
             index->codec_ = std::move(c.codec);

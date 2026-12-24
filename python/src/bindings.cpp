@@ -594,6 +594,8 @@ PYBIND11_MODULE(_core, m) {
         .def("__repr__", [](const Filter& f) { return f.is_all() ? std::string("Filter.all()") : std::string("<hnsw_lite_lib.Filter>"); });
 
     // ------------------------------------------------------------ parameters
+    py::enum_<OriginalsKind>(m, "OriginalsKind", "What a cosine or truncating index keeps of each vector as given.")
+        .value("EXACT", OriginalsKind::Exact).value("F16", OriginalsKind::F16).value("NONE", OriginalsKind::None);
     py::class_<QuantizationParams>(m, "QuantizationParams")
         .def(py::init<>())
         .def_readwrite("codec", &QuantizationParams::codec)
@@ -602,7 +604,8 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("rerank_factor", &QuantizationParams::rerank_factor)
         .def_readwrite("truncate_to", &QuantizationParams::truncate_to)
         .def_readwrite("keep_full_vectors", &QuantizationParams::keep_full_vectors)
-        .def_readwrite("pq_subspaces", &QuantizationParams::pq_subspaces);
+        .def_readwrite("pq_subspaces", &QuantizationParams::pq_subspaces)
+        .def_readwrite("originals", &QuantizationParams::originals);
     py::class_<HnswParams>(m, "HnswParams")
         .def(py::init<>())
         .def_readwrite("M", &HnswParams::M)

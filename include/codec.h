@@ -42,6 +42,14 @@ enum class CodecKind : std::uint8_t {
     RaBitQ = 6,  ///< RaBitQ: one bit per dimension (rounded up to a power of two) and two numbers per vector
 };
 
+/// What an index that changes its vectors (cosine normalizes them, Matryoshka truncation
+/// shortens them) keeps of each vector as given, for get_vector() to return.
+enum class OriginalsKind : std::uint8_t {
+    Exact = 0,  ///< as given, bit for bit: as much memory as the vectors searched
+    F16 = 1,    ///< as float16: half of that; about 3.3 significant digits, values up to 65504 (larger ones are refused)
+    None = 2,   ///< nothing: get_vector() returns the stored vector (normalized, or its first truncate_to values)
+};
+
 /// How an index stores its vectors in compact form (see the compression and
 /// index types plan). Full-precision vectors are kept as well, for re-ranking
 /// and get_vector().
@@ -69,6 +77,12 @@ struct QuantizationParams {
     /// vectors once the codec is trained, keeping only codes: re-ranking is then
     /// off, vectors read back decoded, and that first training is final.
     bool keep_full_vectors = true;
+    /// What to keep of each vector as given, where the index stores a changed copy (cosine,
+    /// truncation; elsewhere the stored vector is the vector given, and this has no effect).
+    /// None or F16 cut a cosine index's vector memory by half or by a quarter, searches and
+    /// re-ranking unchanged: they never read these copies. Nothing is kept either way when
+    /// keep_full_vectors is off.
+    OriginalsKind originals = OriginalsKind::Exact;
     /// Product quantization: the number of parts each vector is split into (one
     /// byte of code each). 0: one part per 8 dimensions. At most the (indexed)
     /// dimension; dimensions that do not divide evenly go to the first parts.
@@ -76,10 +90,18 @@ struct QuantizationParams {
 };
 
 /// Whether an index keeps each vector as given besides the stored one: when it
-/// changes them (cosine normalizes, truncation shortens) and keep_full_vectors.
+/// changes them (cosine normalizes, truncation shortens), keep_full_vectors, and
+/// QuantizationParams::originals is not None.
 inline std::size_t indexed_dim(const QuantizationParams& q, std::size_t dim);
 inline bool keeps_originals(const QuantizationParams& q, Metric metric, std::size_t dim) {
-    return q.keep_full_vectors && (metric == Metric::Cosine || indexed_dim(q, dim) < dim);
+    return q.keep_full_vectors && q.originals != OriginalsKind::None && (metric == Metric::Cosine || indexed_dim(q, dim) < dim);
+}
+
+/// Whether QuantizationParams::originals, set to something else than Exact, leaves the stored
+/// vectors as the only exact copy (compaction and rebuilds then copy those).
+inline bool keeps_as_stored(const QuantizationParams& q, Metric metric, std::size_t dim) {
+    return q.keep_full_vectors && q.originals != OriginalsKind::Exact && metric != Metric::Hamming &&
+           (metric == Metric::Cosine || indexed_dim(q, dim) < dim);
 }
 
 /// The number of dimensions an index stores and searches: `dim`, or the
@@ -127,6 +149,7 @@ inline std::size_t saturating_mul(std::size_t a, std::size_t b) {
 /// Throws std::invalid_argument for settings that cannot work.
 inline void validate(const QuantizationParams& q) {
     if (static_cast<int>(q.codec) > static_cast<int>(CodecKind::RaBitQ)) throw std::invalid_argument("QuantizationParams: unknown codec");
+    if (static_cast<int>(q.originals) > static_cast<int>(OriginalsKind::None)) throw std::invalid_argument("QuantizationParams: unknown originals kind");
     if (q.rerank_factor < 1) throw std::invalid_argument("QuantizationParams::rerank_factor must be at least 1");
 }
 

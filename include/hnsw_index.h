@@ -761,9 +761,12 @@ private:
     bool replace(std::uint64_t id, std::span<const float> vector, const Metadata* metadata, const InsertPlan* plan = nullptr);  // caller holds the write lock
     /// The caller holds the write lock. `prepared`: `vector` is a stored vector of
     /// this index (indexed_dim() values, already normalized), copied exactly; for
-    /// compact() without originals, so rebuilding never changes a stored vector.
+    /// compact() without exact originals, so rebuilding never changes a stored vector.
+    /// `original`: with `prepared`, the vector as given, where the index keeps it (as float16).
     void add_unlocked(std::uint64_t id, std::span<const float> vector, const Metadata& metadata, bool prepared = false,
-                      const InsertPlan* plan = nullptr);
+                      const InsertPlan* plan = nullptr, std::span<const float> original = {});
+    /// The original of `slot` for such an add: empty unless this index keeps float16 originals.
+    std::vector<float> original_copy(NodeId slot) const;
     // Compaction and rebuild with codes only re-add decoded vectors: the node's code is
     // copied (set here for the add) instead of encoding the decoded vector again, which
     // not every codec reproduces exactly (RaBitQ's factors change). Byte for byte, as

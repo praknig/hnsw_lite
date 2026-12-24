@@ -25,7 +25,7 @@ FlatIndex::FlatIndex(std::size_t dim, Metric metric, Schema schema, Quantization
     if (metric == Metric::Hamming && ivf.lists > 0) throw std::invalid_argument("Metric::Hamming does not support an inverted file");
     quant_ = quantization;
     ivf_ = ivf;
-    if (keeps_originals(quant_, metric, dim)) originals_.emplace(dim);  // keep the vectors as given
+    if (keeps_originals(quant_, metric, dim)) originals_.emplace(dim, quant_.originals);  // keep the vectors as given
     codec_ = make_codec(quant_.codec, vectors_.dim(), metric, quant_.pq_subspaces);
     if (codec_ && codec_->trained() && !quant_.keep_full_vectors) vectors_.drop_values();  // half precision: codes only from the start
 }
@@ -33,6 +33,7 @@ FlatIndex::FlatIndex(std::size_t dim, Metric metric, Schema schema, Quantization
 void FlatIndex::prepare_checked(std::span<const float> vector) {
     prepare_truncated(scratch_, vector, dim(), metric_);
     if (codec_ && codec_->trained()) codec_->check(scratch_.values());  // before any change: encoding must not fail
+    if (originals_) originals_->check(vector);  // likewise
 }
 
 void FlatIndex::add(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
@@ -197,10 +198,7 @@ std::vector<float> FlatIndex::stored_copy(NodeId slot) const {
 }
 
 std::vector<float> FlatIndex::read_back(NodeId slot) const {
-    if (originals_) {
-        const auto v = originals_->get(slot);
-        return std::vector<float>(v.begin(), v.end());
-    }
+    if (originals_) return originals_->read(slot);
     if (metric_ == Metric::Hamming) {
         std::vector<float> bits(dim());
         unpack_bits(vectors_.get(slot).data(), bits);
