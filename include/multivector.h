@@ -105,6 +105,7 @@ public:
     static std::unique_ptr<MultiVectorIndex> load(std::istream& in);
 
 private:
+    friend class Collection;  // looks after the inner index (maintain())
     struct Row {
         std::uint64_t id = 0;
         std::uint32_t count = 0;  // vectors; 0: a free row

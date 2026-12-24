@@ -48,6 +48,12 @@ enum Type : std::uint8_t {
 };
 
 /// A decoded operation; only the fields its type uses are set.
+/// A named vector of a document (CollectionOptions::vectors), or several, one after another.
+struct NamedVector {
+    std::string name;
+    std::vector<float> values;
+};
+
 struct Op {
     Type type = kAdd;
     std::vector<std::uint64_t> ids;  ///< one for kAdd, kUpdate, kSetMetadata
@@ -59,9 +65,10 @@ struct Op {
     std::string field;
     PlannerParams planner;
     double fraction = 0;
-    std::uint8_t parts = 0;  ///< kDocument: 1 vector, 2 text, 4 sparse vector
+    std::uint8_t parts = 0;  ///< kDocument: 1 vector, 2 text, 4 sparse vector, 8 named vectors
     std::string text;
     SparseVector sparse;
+    std::vector<NamedVector> named;   ///< kDocument: the named vectors it has
     std::uint8_t ttl_enabled = 0;     ///< kCollectionSettings
     std::int64_t ttl_default_ms = 0;
     std::uint8_t string_ids = 0;
@@ -86,7 +93,7 @@ std::vector<unsigned char> encode_fraction(double fraction);
 std::vector<unsigned char> encode_sparse_write(std::uint8_t mode, std::uint64_t id, const SparseVector& vector, const Metadata* metadata);
 std::vector<unsigned char> encode_collection_settings(bool ttl_enabled, std::int64_t ttl_default_ms, bool string_ids);
 std::vector<unsigned char> encode_document(std::uint64_t id, std::uint8_t parts, std::span<const float> vector, std::string_view text,
-                                           const SparseVector& sparse, const Metadata& metadata);
+                                           const SparseVector& sparse, const Metadata& metadata, std::span<const NamedVector> named = {});
 
 /// Decodes a record. Throws FormatError for an unknown type or a payload that
 /// does not match its type (a checksum guards the bytes; this guards the meaning).

@@ -323,11 +323,24 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
     const CollectionOptions& got = o.index->options_;
     if (got.dim != options.dim || got.metric != options.metric || got.text != options.text || got.sparse != options.sparse)
         throw std::invalid_argument("Collection::open: the directory holds a collection with another dimension, metric or sides");
+    const auto same_field = [](const VectorField& a, const VectorField& b) { return a.name == b.name && a.dim == b.dim && a.metric == b.metric && a.multi == b.multi; };
+    if (!std::equal(got.vectors.begin(), got.vectors.end(), options.vectors.begin(), options.vectors.end(), same_field))
+        throw std::invalid_argument("Collection::open: the directory holds a collection with other named vectors");
+    if (got.tenant_field != options.tenant_field)
+        throw std::invalid_argument("Collection::open: the directory holds a collection with " + (got.tenant_field.empty() ? std::string("no tenants") : "tenants by another field: " + got.tenant_field));
     if (got.bm25.unicode != options.bm25.unicode || got.bm25.stop_words != options.bm25.stop_words || got.bm25.stem != options.bm25.stem)
         throw std::invalid_argument("Collection::open: the directory holds a collection with other text analysis (queries would not match its documents)");
     o.index->options_.durability = durability;
     o.index->options_.ef = options.ef;  // runtime settings come from the caller
-    if (options.hnsw.colocate_links && o.index->dense_) o.index->dense_->colocate_links(true);  // likewise, how memory is laid out
+    // Likewise, how memory is laid out: of what is there, and (options_) of tenants to come.
+    if (options.hnsw.colocate_links) o.index->options_.hnsw.colocate_links = true;
+    for (std::size_t f = 0; f < options.vectors.size(); ++f)
+        if (options.vectors[f].hnsw.colocate_links) o.index->options_.vectors[f].hnsw.colocate_links = true;
+    for (const auto& [tenant, sides] : o.index->all_sides()) {
+        if (options.hnsw.colocate_links && sides->dense) sides->dense->colocate_links(true);
+        for (std::size_t f = 0; f < options.vectors.size(); ++f)
+            if (options.vectors[f].hnsw.colocate_links) (sides->named[f]->multi ? *sides->named[f]->multi->tokens_ : *sides->named[f]->single).colocate_links(true);
+    }
     // The settings stored with the collection are kept. The caller can switch a feature
     // on (and set a default lifetime), never off by leaving it out: set_ttl() and
     // set_string_ids() switch them off. Checked before anything is attached.

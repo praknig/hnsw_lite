@@ -28,19 +28,13 @@ constexpr std::uint32_t kDocs = persist::tag("CDOC");
 constexpr std::uint32_t kMeta = persist::tag("CMET");
 constexpr std::uint32_t kSide = persist::tag("CSID");
 
-constexpr std::uint8_t kPartVector = 1, kPartText = 2, kPartSparse = 4;
+constexpr std::uint8_t kPartVector = 1, kPartText = 2, kPartSparse = 4, kPartNamed = 8;
 
 using detail::inside;
 using detail::read_lock;
 using detail::Searching;
 
 std::unique_lock<SharedMutex> write_lock(SharedMutex& m, const void* c) { return detail::write_lock(m, c, "Collection"); }
-
-template <class Index, class Old>
-void restore(Index& index, std::uint64_t id, const std::optional<Old>& old) {
-    if (old) (void)index.upsert(id, *old);
-    else (void)index.remove(id);
-}
 
 std::string to_bytes(const auto& index) {
     std::ostringstream out;
@@ -52,12 +46,20 @@ std::string to_bytes(const auto& index) {
 
 struct Collection::Prepared {
     std::uint8_t parts = 0;
-    std::vector<float> vector;
     std::string text;
-    SparseVector text_terms;
-    SparseVector sparse;
+    Parts sides;  // what each side will hold
     Metadata metadata;
+    std::string tenant;
     HnswIndex::UpsertPlan dense_plan;  // empty: the dense side inserts directly
+    std::shared_ptr<Sides> planned;    // whose dense side the plan is for: kept alive, so that no other index can take its address
+
+    std::vector<unsigned char> logged(std::uint64_t id, const std::vector<VectorField>& fields) const {
+        std::vector<walop::NamedVector> named;
+        for (std::size_t i = 0; i < sides.named.size(); ++i)
+            if (sides.named[i]) named.push_back({fields[i].name, *sides.named[i]});
+        return walop::encode_document(id, parts, sides.vector ? std::span<const float>(*sides.vector) : std::span<const float>(), text,
+                                      sides.sparse ? *sides.sparse : SparseVector(), metadata, named);
+    }
 };
 
 // ---------------------------------------------------------------- presets
@@ -101,18 +103,24 @@ namespace {
 constexpr const char* kExpiresField = "_expires_at";
 constexpr const char* kKeyField = "_key";
 
-/// A strict schema gains the reserved fields of the features turned on.
+/// The schema gains the fields that features turned on need: reserved ones and the tenant's.
 CollectionOptions with_reserved_fields(CollectionOptions o) {
-    if (o.schema.mode() != SchemaMode::Strict) return o;
     std::vector<FieldSpec> fields = o.schema.fields();
-    auto add = [&](const char* name, FieldType type) {
+    auto add = [&](const std::string& name, FieldType type) {
         for (const FieldSpec& f : fields)
             if (f.name == name) return;
         fields.push_back({name, type});
     };
-    if (o.ttl.enabled) add(kExpiresField, FieldType::Int);
-    if (o.string_ids) add(kKeyField, FieldType::Keyword);
-    o.schema = Schema::strict(std::move(fields));
+    const bool strict = o.schema.mode() == SchemaMode::Strict;
+    if (strict && o.ttl.enabled) add(kExpiresField, FieldType::Int);
+    if (strict && o.string_ids) add(kKeyField, FieldType::Keyword);
+    if (!o.tenant_field.empty()) {
+        if (o.tenant_field == kExpiresField || o.tenant_field == kKeyField) throw std::invalid_argument("CollectionOptions::tenant_field: " + o.tenant_field + " is reserved");
+        for (const FieldSpec& f : fields)
+            if (f.name == o.tenant_field && f.type != FieldType::Keyword) throw std::invalid_argument("CollectionOptions::tenant_field must be a keyword field");
+        add(o.tenant_field, FieldType::Keyword);  // in a dynamic schema too, so that its first value cannot be of another type
+    }
+    o.schema = strict ? Schema::strict(std::move(fields)) : Schema::dynamic(std::move(fields));
     return o;
 }
 
@@ -127,11 +135,18 @@ void check_unreserved(const Metadata& md) {
 Collection::Collection(CollectionOptions options)
     : options_(with_reserved_fields(std::move(options))), bm25_(options_.bm25), metadata_(options_.schema) {
     if (options_.ttl.default_ms < 0) throw std::invalid_argument("TtlOptions::default_ms must not be negative");
-    if (options_.dim == 0 && !options_.text && !options_.sparse)
-        throw std::invalid_argument("Collection: no side at all (set dim, text or sparse)");
-    if (options_.dim > 0) dense_ = std::make_unique<HnswIndex>(options_.dim, options_.metric, options_.hnsw);
-    if (options_.text) text_ = std::make_unique<SparseIndex>();
-    if (options_.sparse) sparse_ = std::make_unique<SparseIndex>();
+    if (options_.dim == 0 && !options_.text && !options_.sparse && options_.vectors.empty())
+        throw std::invalid_argument("Collection: no side at all (set dim, text, sparse or vectors)");
+    for (std::size_t i = 0; i < options_.vectors.size(); ++i) {
+        if (options_.vectors[i].name.empty()) throw std::invalid_argument("CollectionOptions::vectors: a name is empty");
+        for (std::size_t j = 0; j < i; ++j)
+            if (options_.vectors[i].name == options_.vectors[j].name) throw std::invalid_argument("CollectionOptions::vectors: the name " + options_.vectors[i].name + " appears twice");
+    }
+    shared_ = make_sides();  // with tenants too, so that settings no tenant could be created with are refused now
+    if (!options_.tenant_field.empty()) {
+        shared_.reset();
+        metadata_.index_field(options_.tenant_field);  // counting and listing a tenant's documents: at once
+    }
     checkpoint_time_ = std::chrono::steady_clock::now().time_since_epoch().count();
     const MaintenancePolicy policy = options_.maintenance;
     options_.maintenance = MaintenancePolicy{};
@@ -141,6 +156,97 @@ Collection::Collection(CollectionOptions options)
 Collection::~Collection() { stop_maintenance(); }  // before any member goes
 
 bool Collection::searching_here() const { return inside(this); }
+
+// ---------------------------------------------------------------- sides
+
+std::shared_ptr<Collection::Sides> Collection::make_sides() const {
+    auto s = std::make_shared<Sides>();
+    if (options_.dim > 0) s->dense = std::make_unique<HnswIndex>(options_.dim, options_.metric, options_.hnsw);
+    if (options_.text) s->text = std::make_unique<SparseIndex>();
+    if (options_.sparse) s->sparse = std::make_unique<SparseIndex>();
+    for (const VectorField& f : options_.vectors) {
+        auto n = std::make_unique<Sides::Named>();
+        if (f.multi) n->multi = std::make_unique<MultiVectorIndex>(f.dim, f.metric, f.hnsw);
+        else n->single = std::make_unique<HnswIndex>(f.dim, f.metric, f.hnsw);
+        s->named.push_back(std::move(n));
+    }
+    return s;
+}
+
+bool Collection::has_side(std::size_t side) const {
+    return side == 0 ? options_.dim > 0 : side == 1 ? options_.text : side == 2 ? options_.sparse : side < side_count();
+}
+
+/// Reads what a side holds of a document (nothing, if it does not know it).
+void Collection::read_side(const Sides& s, std::size_t side, std::uint64_t id, Parts& out) const {
+    out.named.resize(options_.vectors.size());
+    if (side == 0) out.vector = s.dense->get_vector(id);
+    else if (side == 1) out.text = s.text->get_vector(id);
+    else if (side == 2) out.sparse = s.sparse->get_vector(id);
+    else if (const Sides::Named& n = *s.named[side - 3]; n.multi) out.named[side - 3] = n.multi->get(id);
+    else out.named[side - 3] = n.single->get_vector(id);
+}
+
+/// Makes a side hold of a document what `parts` says: replaced, or removed. All or nothing.
+void Collection::set_side(Sides& s, std::size_t side, std::uint64_t id, const Parts& parts, const HnswIndex::UpsertPlan* plan) const {
+    const auto put = [&](auto& index, const auto& part) {
+        if (part) (void)index.upsert(id, *part);
+        else (void)index.remove(id);
+    };
+    if (side == 0 && parts.vector && plan) (void)s.dense->upsert(id, *parts.vector, *plan);
+    else if (side == 0) put(*s.dense, parts.vector);
+    else if (side == 1) put(*s.text, parts.text);
+    else if (side == 2) put(*s.sparse, parts.sparse);
+    else if (Sides::Named& n = *s.named[side - 3]; n.multi) put(*n.multi, parts.named[side - 3]);
+    else put(*n.single, parts.named[side - 3]);
+}
+
+std::string Collection::tenant_of(const Metadata& metadata) const {
+    if (options_.tenant_field.empty()) return {};
+    const auto v = metadata.get(options_.tenant_field);
+    if (!v || v->type != FieldType::Keyword || v->s.empty())
+        throw std::invalid_argument("Collection: every document needs a tenant: the metadata field " + options_.tenant_field + ", a non-empty string");
+    return v->s;
+}
+
+std::shared_ptr<Collection::Sides> Collection::find_sides(std::string_view tenant) const {
+    if (shared_) return shared_;
+    const auto it = tenants_.find(tenant);
+    return it == tenants_.end() ? nullptr : it->second;
+}
+
+std::vector<std::pair<std::string, std::shared_ptr<Collection::Sides>>> Collection::all_sides() const {
+    if (shared_) return {{std::string(), shared_}};
+    return {tenants_.begin(), tenants_.end()};
+}
+
+std::size_t Collection::field_index(std::string_view name) const {
+    for (std::size_t i = 0; i < options_.vectors.size(); ++i)
+        if (options_.vectors[i].name == name) return i;
+    throw std::invalid_argument("Collection: no vector field named " + std::string(name));
+}
+
+const HnswIndex* Collection::dense_index(std::string_view tenant) const {
+    const auto lock = read_lock(mutex_, this);
+    const auto s = find_sides(tenant);
+    return s ? s->dense.get() : nullptr;
+}
+
+const HnswIndex* Collection::vector_index(std::string_view field, std::string_view tenant) const {
+    const auto lock = read_lock(mutex_, this);
+    const auto s = find_sides(tenant);
+    for (std::size_t i = 0; s && i < options_.vectors.size(); ++i)
+        if (options_.vectors[i].name == field) return s->named[i]->single.get();
+    return nullptr;
+}
+
+const MultiVectorIndex* Collection::multivector_index(std::string_view field, std::string_view tenant) const {
+    const auto lock = read_lock(mutex_, this);
+    const auto s = find_sides(tenant);
+    for (std::size_t i = 0; s && i < options_.vectors.size(); ++i)
+        if (options_.vectors[i].name == field) return s->named[i]->multi.get();
+    return nullptr;
+}
 
 void Collection::check_changeable() const {
     if (failed_) throw std::runtime_error("Collection: a failed change could not be rolled back; changes are refused until it is reopened");  // GCOVR_EXCL_BR_LINE: needs a second failure while restoring (see apply_upsert)
@@ -169,23 +275,24 @@ Collection::Prepared Collection::prepare_keyed(const Document& d, std::optional<
     if (!replaying_) check_unreserved(d.metadata);  // a logged document carries its reserved fields
     if (d.expires_at && !rt.ttl.enabled) throw std::invalid_argument("Collection: expires_at needs CollectionOptions::ttl.enabled");
     Prepared p;
+    p.sides.named.resize(options_.vectors.size());
     if (!d.vector.empty()) {
-        if (!dense_) throw std::invalid_argument("Collection: a vector given, but the collection has no dense side (dim 0)");
+        if (options_.dim == 0) throw std::invalid_argument("Collection: a vector given, but the collection has no dense side (dim 0)");
         if (d.vector.size() != options_.dim) throw std::invalid_argument("Collection: vector has the wrong dimension");
         for (const float x : d.vector)
             if (!std::isfinite(x)) throw std::invalid_argument("Collection: vector contains NaN or infinity");
             else if (options_.metric == Metric::Hamming && x != 0.0f && x != 1.0f) throw std::invalid_argument("Collection: Hamming vectors must hold only 0 and 1");
         p.parts |= kPartVector;
-        p.vector = d.vector;
+        p.sides.vector = d.vector;
     }
     if (!d.text.empty()) {
-        if (!text_) throw std::invalid_argument("Collection: text given, but the collection has no text side");
+        if (!options_.text) throw std::invalid_argument("Collection: text given, but the collection has no text side");
         p.parts |= kPartText;
         p.text = d.text;
-        p.text_terms = bm25_.encode_document(d.text);
+        p.sides.text = bm25_.encode_document(d.text);
     }
     if (!d.sparse.empty() || !d.sparse.values.empty()) {
-        if (!sparse_) throw std::invalid_argument("Collection: a sparse vector given, but the collection has no sparse side");
+        if (!options_.sparse) throw std::invalid_argument("Collection: a sparse vector given, but the collection has no sparse side");
         if (d.sparse.indices.size() != d.sparse.values.size()) throw std::invalid_argument("Collection: sparse vector indices and values differ in length");
         std::vector<std::uint32_t> sorted = d.sparse.indices;
         std::sort(sorted.begin(), sorted.end());
@@ -193,8 +300,22 @@ Collection::Prepared Collection::prepare_keyed(const Document& d, std::optional<
         for (const float w : d.sparse.values)
             if (!std::isfinite(w)) throw std::invalid_argument("Collection: sparse weight is NaN or infinite");
         p.parts |= kPartSparse;
-        p.sparse = d.sparse;
+        p.sides.sparse = d.sparse;
     }
+    for (const auto& [name, values] : d.vectors) {
+        const std::size_t i = field_index(name);
+        const VectorField& f = options_.vectors[i];
+        if (values.empty() || (f.multi ? values.size() % f.dim != 0 : values.size() != f.dim))
+            throw std::invalid_argument("Collection: the vector " + name + " has the wrong dimension");
+        if (f.multi && values.size() / f.dim > MultiVectorIndex::kMaxVectors)
+            throw std::invalid_argument("Collection: the field " + name + " has more than " + std::to_string(MultiVectorIndex::kMaxVectors) + " vectors");
+        for (const float x : values)
+            if (!std::isfinite(x)) throw std::invalid_argument("Collection: the vector " + name + " contains NaN or infinity");
+            else if (f.metric == Metric::Hamming && x != 0.0f && x != 1.0f) throw std::invalid_argument("Collection: Hamming vectors must hold only 0 and 1");
+        p.parts |= kPartNamed;
+        p.sides.named[i] = values;
+    }
+    p.tenant = tenant_of(d.metadata);
     p.metadata = d.metadata;  // checked under the lock: the field table changes with dynamic schemas
     if (rt.ttl.enabled && !replaying_) {  // the expiry time, fixed now, is logged with the document
         if (d.expires_at) p.metadata.set(kExpiresField, *d.expires_at);
@@ -210,24 +331,33 @@ void Collection::plan_dense(std::uint64_t id, Prepared& p) const {
     // The dense side's insertion is most of a document's cost: its links are decided here,
     // under the shared lock, so searches run meanwhile; the write lock then only applies them
     // (or, if another change came first, does it all, with the same result).
-    if (!dense_ || !(p.parts & kPartVector)) return;
+    if (!p.sides.vector) return;
     const auto lock = read_lock(mutex_, this);
-    p.dense_plan = dense_->plan_upsert(id, p.vector);
+    p.planned = find_sides(p.tenant);
+    if (p.planned) p.dense_plan = p.planned->dense->plan_upsert(id, *p.sides.vector);
 }
 
 bool Collection::apply_upsert(std::uint64_t id, const Prepared& p) {
     const auto it = slot_of_.find(id);
     const bool existed = it != slot_of_.end();
     // The old parts, to restore the sides if a later step fails.
-    std::optional<std::vector<float>> old_vector;
-    std::optional<SparseVector> old_text, old_sparse;
+    Parts old;
+    old.named.resize(options_.vectors.size());
     Metadata old_metadata;
+    std::shared_ptr<Sides> from;  // where the document is now
+    std::string old_tenant;
     if (existed) {
-        if (dense_) old_vector = dense_->get_vector(id);
-        if (text_) old_text = text_->get_vector(id);
-        if (sparse_) old_sparse = sparse_->get_vector(id);
         old_metadata = metadata_.read(it->second);
+        old_tenant = tenant_of(old_metadata);
+        from = find_sides(old_tenant);
+        for (std::size_t s = 0; s < side_count(); ++s)
+            if (has_side(s)) read_side(*from, s, id, old);
     }
+    const auto holds = [](const Parts& parts, std::size_t s) {
+        return s == 0 ? parts.vector.has_value() : s == 1 ? parts.text.has_value() : s == 2 ? parts.sparse.has_value() : parts.named[s - 3].has_value();
+    };
+    Parts nothing;
+    nothing.named.resize(options_.vectors.size());
     NodeId slot = 0;
     if (existed) {
         slot = it->second;
@@ -235,34 +365,35 @@ bool Collection::apply_upsert(std::uint64_t id, const Prepared& p) {
         reserve_one_more(id_of_);
         reserve_one_more(live_);
         reserve_one_more(texts_);
+        if (!shared_) reserve_one_more(home_);
         slot = free_.empty() ? static_cast<NodeId>(id_of_.size()) : free_.back();
         slot_of_.emplace(id, slot);  // may throw: nothing changed yet
     }
+    std::shared_ptr<Sides> to = find_sides(p.tenant);  // where it will be
+    bool new_tenant = false;
     std::optional<MetadataStore::WriteUndo> undo;
-    std::size_t sides_done = 0;
+    std::size_t entered = 0, left = 0;  // sides done where it goes, and where it leaves
     try {
+        if (!to) {  // the tenant's first document
+            to = make_sides();
+            tenants_.emplace(p.tenant, to);
+            new_tenant = true;
+        }
+        const bool moves = from && from != to;
         std::string text = options_.store_text ? p.text : std::string();
         undo = metadata_.write(slot, p.metadata);
-        if (dense_) {
-            if (p.parts & kPartVector) (void)dense_->upsert(id, p.vector, p.dense_plan);
-            else if (old_vector) (void)dense_->remove(id);
-        }
-        ++sides_done;
-        if (text_) {
-            if (p.parts & kPartText) (void)text_->upsert(id, p.text_terms);
-            else if (old_text) (void)text_->remove(id);
-        }
-        ++sides_done;
-        if (sparse_) {
-            if (p.parts & kPartSparse) (void)sparse_->upsert(id, p.sparse);
-            else if (old_sparse) (void)sparse_->remove(id);
-        }
+        for (; entered < side_count(); ++entered)
+            if (holds(p.sides, entered) || (!moves && holds(old, entered)))
+                set_side(*to, entered, id, p.sides, p.planned == to ? &p.dense_plan : nullptr);
+        for (; moves && left < side_count(); ++left)
+            if (holds(old, left)) set_side(*from, left, id, nothing, nullptr);
         // Nothing below throws (reserved above, or swaps).
         if (!existed) {
             if (slot == id_of_.size()) {
                 id_of_.push_back(id);
                 live_.push_back(1);
                 texts_.emplace_back();
+                if (!shared_) home_.push_back(nullptr);
             } else {
                 free_.pop_back();
                 id_of_[slot] = id;
@@ -270,14 +401,20 @@ bool Collection::apply_upsert(std::uint64_t id, const Prepared& p) {
             }
         }
         texts_[slot].swap(text);
-        if (old_vector) {  // churn: a dense vector replaced or dropped (additions do not damage the graph)
-            ++changed_since_upkeep_;
-            ++changed_since_rebuild_;
+        if (!shared_) home_[slot] = to.get();
+        ++to->documents;
+        if (existed) {  // churn: a vector replaced or dropped (additions do not damage a graph)
+            --from->documents;
+            count_churn(*from, old);
+            if (from->documents == 0 && !shared_) tenants_.erase(tenants_.find(old_tenant));  // its last document moved away
         }
     } catch (...) {
         try {  // restore the sides already changed, newest first
-            if (sides_done >= 2 && text_) restore(*text_, id, old_text);
-            if (sides_done >= 1 && dense_) restore(*dense_, id, old_vector);
+            const bool moves = from && from != to;
+            while (left > 0)
+                if (--left; holds(old, left)) set_side(*from, left, id, old, nullptr);
+            while (entered > 0)
+                if (--entered; holds(p.sides, entered) || (!moves && holds(old, entered))) set_side(*to, entered, id, moves ? nothing : old, nullptr);
             if (undo) {
                 metadata_.undo_write(slot, *undo);
                 if (existed) (void)metadata_.write(slot, old_metadata);
@@ -285,72 +422,147 @@ bool Collection::apply_upsert(std::uint64_t id, const Prepared& p) {
         } catch (...) {
             failed_ = true;  // GCOVR_EXCL_LINE: needs a second failure while restoring; the sides may disagree, so changes are refused until reopened
         }
+        if (new_tenant) tenants_.erase(tenants_.find(p.tenant));
         if (!existed) slot_of_.erase(id);
         throw;
     }
     return !existed;
 }
 
-bool Collection::apply_remove(std::uint64_t id) {
-    const auto it = slot_of_.find(id);
-    if (it == slot_of_.end()) return false;  // GCOVR_EXCL_BR_LINE: callers pass known IDs only
-    const NodeId slot = it->second;
-    reserve_one_more(free_);
-    // Removals never fail on these indexes' side (they free memory).
-    if (dense_ && dense_->remove(id)) {
-        ++changed_since_upkeep_;
-        ++changed_since_rebuild_;
-    }
-    if (text_) (void)text_->remove(id);
-    if (sparse_) (void)sparse_->remove(id);
+void Collection::count_churn(Sides& s, const Parts& old) const {
+    const auto add = [](Churn& c, std::size_t vectors) { c.upkeep += vectors, c.rebuild += vectors; };
+    if (old.vector) add(s.churn, 1);
+    for (std::size_t i = 0; i < old.named.size(); ++i)
+        if (old.named[i]) add(s.named[i]->churn, old.named[i]->size() / options_.vectors[i].dim);
+}
+
+void Collection::release_slot(NodeId slot) {
     metadata_.clear(slot);
     std::string().swap(texts_[slot]);
     live_[slot] = 0;
+    if (!shared_) home_[slot] = nullptr;
     free_.push_back(slot);
+}
+
+bool Collection::apply_remove(std::uint64_t id) {
+    const auto it = slot_of_.find(id);
+    if (it == slot_of_.end()) return false;  // an ID given twice
+    const NodeId slot = it->second;
+    reserve_one_more(free_);
+    Sides& s = home(slot);
+    const std::string tenant = shared_ ? std::string() : tenant_of(metadata_.read(slot));
+    // Memory can run out while a side forgets the document: those before it get it back.
+    Parts old, nothing;
+    nothing.named.resize(options_.vectors.size());
+    old.named.resize(options_.vectors.size());
+    std::size_t side = 0;
+    try {
+        for (; side < side_count(); ++side)
+            if (has_side(side)) {
+                read_side(s, side, id, old);
+                set_side(s, side, id, nothing, nullptr);
+            }
+    } catch (...) {
+        try {
+            while (side > 0)
+                if (--side; has_side(side)) set_side(s, side, id, old, nullptr);
+        } catch (...) {
+            failed_ = true;  // GCOVR_EXCL_LINE: needs a second failure while restoring (see apply_upsert)
+        }
+        throw;
+    }
+    count_churn(s, old);
+    release_slot(slot);
     slot_of_.erase(it);
+    if (--s.documents == 0 && !shared_) tenants_.erase(tenants_.find(tenant));
     return true;
+}
+
+bool Collection::write(std::uint64_t id, Prepared& p, bool may_replace, const std::string_view* key, const std::string* only) {
+    plan_dense(id, p);
+    const auto lock = write_lock(mutex_, this);
+    check_changeable();
+    if (const auto it = slot_of_.find(id); it != slot_of_.end()) {
+        const Metadata stored = metadata_.read(it->second);
+        if (only && tenant_of(stored) != *only) throw std::invalid_argument("Collection: id " + std::to_string(id) + " is another tenant's document");
+        if (key) {
+            const auto v = stored.get(kKeyField);
+            if (v && v->s != *key) throw std::invalid_argument("Collection: key \"" + std::string(*key) + "\" has the same id as key \"" + v->s + "\"");  // GCOVR_EXCL_BR_LINE: needs a 64-bit hash collision between two keys
+        }
+        if (!may_replace) throw std::invalid_argument(key ? "Collection: duplicate key \"" + std::string(*key) + "\"" : "Collection: duplicate id " + std::to_string(id));
+    }
+    metadata_.validate(p.metadata);
+    const ChangeLog::Scope logged(log_, log_.begin(walop::kDocument, [&] { return p.logged(id, options_.vectors); }));
+    return apply_upsert(id, p);
 }
 
 void Collection::add(std::uint64_t id, const Document& document) {
     Prepared p = prepare(document);
-    plan_dense(id, p);
-    const auto lock = write_lock(mutex_, this);
-    check_changeable();
-    if (slot_of_.count(id)) throw std::invalid_argument("Collection: duplicate id " + std::to_string(id));
-    metadata_.validate(p.metadata);
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kDocument, [&] {
-        return walop::encode_document(id, p.parts, p.vector, p.text, p.sparse, p.metadata);
-    }));
-    (void)apply_upsert(id, p);
+    (void)write(id, p, false, nullptr, nullptr);
 }
 
 bool Collection::upsert(std::uint64_t id, const Document& document) {
     Prepared p = prepare(document);
-    plan_dense(id, p);
-    const auto lock = write_lock(mutex_, this);
-    check_changeable();
-    metadata_.validate(p.metadata);
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kDocument, [&] {
-        return walop::encode_document(id, p.parts, p.vector, p.text, p.sparse, p.metadata);
-    }));
-    return apply_upsert(id, p);
+    return write(id, p, true, nullptr, nullptr);
 }
 
 bool Collection::remove(std::uint64_t id) {
     const std::uint64_t one[1] = {id};
-    return remove_batch(one) == 1;
+    return remove_some(one, nullptr) == 1;
 }
 
-std::size_t Collection::remove_batch(std::span<const std::uint64_t> ids) {
+std::size_t Collection::remove_batch(std::span<const std::uint64_t> ids) { return remove_some(ids, nullptr); }
+
+/// Tenants whose every document is in `known` are forgotten whole: their indexes dropped,
+/// not emptied one document at a time. Takes those documents out of `known`; returns how many.
+/// Fails, if at all, before changing anything.
+std::size_t Collection::forget_tenants(std::vector<std::uint64_t>& known) {
+    std::unordered_map<const Sides*, std::size_t> leaving;
+    std::unordered_set<std::uint64_t> seen;
+    for (const std::uint64_t id : known)
+        if (seen.insert(id).second) ++leaving[home_[slot_of_.at(id)]];
+    std::vector<decltype(tenants_)::iterator> gone;
+    std::unordered_set<const Sides*> whole;
+    for (auto it = tenants_.begin(); it != tenants_.end(); ++it)
+        if (const auto n = leaving.find(it->second.get()); n != leaving.end() && n->second == it->second->documents) {
+            gone.push_back(it);
+            whole.insert(it->second.get());
+        }
+    if (gone.empty()) return 0;
+    free_.reserve(free_.size() + known.size());
+    std::size_t n = 0;
+    std::erase_if(known, [&](std::uint64_t id) {  // nothing from here on can fail
+        const auto it = slot_of_.find(id);
+        if (it == slot_of_.end()) return true;  // listed twice
+        if (!whole.count(home_[it->second])) return false;
+        release_slot(it->second);
+        slot_of_.erase(it);
+        ++n;
+        return true;
+    });
+    for (const auto& it : gone) tenants_.erase(it);
+    return n;
+}
+
+std::size_t Collection::remove_some(std::span<const std::uint64_t> ids, const std::string* only, const std::string_view* key) {
     const auto lock = write_lock(mutex_, this);
     check_changeable();
+    const std::shared_ptr<Sides> mine = only ? find_sides(*only) : nullptr;
+    if (only && !mine) return 0;
     std::vector<std::uint64_t> known;
-    for (const std::uint64_t id : ids)
-        if (slot_of_.count(id)) known.push_back(id);
+    for (const std::uint64_t id : ids) {
+        const auto it = slot_of_.find(id);
+        if (it == slot_of_.end() || (mine && &home(it->second) != mine.get())) continue;
+        if (key) {
+            const auto v = metadata_.read(it->second).get(kKeyField);
+            if (!v || v->s != *key) continue;  // another key's document: never removed by mistake
+        }
+        known.push_back(id);
+    }
     if (known.empty()) return 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentRemove, [&] { return walop::encode_ids(known); }));
-    std::size_t n = 0;
     const MetadataStore::BulkRemoval bulk(metadata_, known.size());
+    std::size_t n = shared_ ? 0 : forget_tenants(known);
     for (const std::uint64_t id : known) n += apply_remove(id);
     return n;
 }
@@ -381,13 +593,28 @@ std::size_t Collection::remove_where(const Filter& filter) {
     return remove_batch(ids);
 }
 
-bool Collection::set_metadata(std::uint64_t id, const Metadata& metadata) {
+/// A document stays its tenant's: changing the field would leave it in the wrong indexes.
+void Collection::check_tenant_unchanged(const Metadata& changes, std::span<const NodeId> slots) const {
+    if (options_.tenant_field.empty()) return;
+    for (const auto& [name, value] : changes.fields()) {
+        if (name != options_.tenant_field) continue;
+        for (const NodeId n : slots)
+            if (!value || value->type != FieldType::Keyword || tenant_of(metadata_.read(n)) != value->s)
+                throw std::invalid_argument("Collection: the tenant field " + options_.tenant_field + " cannot be changed on its own; upsert the document to move it");
+    }
+}
+
+bool Collection::set_metadata(std::uint64_t id, const Metadata& metadata) { return change_metadata(id, metadata, nullptr); }
+
+bool Collection::change_metadata(std::uint64_t id, const Metadata& metadata, const std::string* only) {
     if (!replaying_) check_unreserved(metadata);
     const auto lock = write_lock(mutex_, this);
     check_changeable();
     const auto it = slot_of_.find(id);
     if (it == slot_of_.end()) return false;
+    if (only && tenant_of(metadata_.read(it->second)) != *only) return false;
     metadata_.validate(metadata);
+    check_tenant_unchanged(metadata, std::span<const NodeId>(&it->second, 1));
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentMetadata, [&] {
         return walop::encode_set_metadata(std::span<const std::uint64_t>(&id, 1), metadata);
     }));
@@ -402,6 +629,7 @@ std::size_t Collection::set_metadata_where(const Filter& filter, const Metadata&
     metadata_.validate(changes);
     const std::vector<NodeId> slots = matching(filter);
     if (slots.empty()) return 0;
+    check_tenant_unchanged(changes, slots);
     std::vector<std::uint64_t> ids;
     for (const NodeId n : slots) ids.push_back(id_of_[n]);
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentMetadata, [&] { return walop::encode_set_metadata(ids, changes); }));
@@ -477,8 +705,16 @@ std::optional<DocumentRecord> Collection::get(std::uint64_t id) const {
 DocumentRecord Collection::record_unlocked(NodeId slot, bool vectors, bool text, bool metadata) const {
     DocumentRecord r;
     r.id = id_of_[slot];
-    if (vectors && dense_) r.vector = dense_->get_vector(r.id);
-    if (vectors && sparse_) r.sparse = sparse_->get_vector(r.id);
+    if (vectors) {
+        const Sides& s = home(slot);
+        Parts parts;
+        for (std::size_t side = 0; side < side_count(); ++side)
+            if (side != 1 && has_side(side)) read_side(s, side, r.id, parts);  // (the text side holds terms, not the text)
+        r.vector = std::move(parts.vector);
+        r.sparse = std::move(parts.sparse);
+        for (std::size_t i = 0; i < parts.named.size(); ++i)
+            if (parts.named[i]) r.vectors.emplace(options_.vectors[i].name, std::move(*parts.named[i]));
+    }
     if (text) r.text = texts_[slot];
     r.metadata = metadata_.read(slot);
     fill_reserved(r.metadata, r.key, &r.expires_at);  // the key and expiry time come back either way
@@ -517,12 +753,20 @@ CollectionPage Collection::scan(const CollectionScanOptions& options) const {
     return page;
 }
 
+void Collection::check_scope(const CollectionSearchOptions& o) const {
+    if (options_.tenant_field.empty() && (o.tenant || o.all_tenants))
+        throw std::invalid_argument("CollectionSearchOptions: the collection has no tenants (CollectionOptions::tenant_field)");
+    if (!options_.tenant_field.empty() && o.tenant.has_value() == o.all_tenants)
+        throw std::invalid_argument("CollectionSearchOptions: say whose documents to search: either tenant or all_tenants");
+}
+
 void Collection::check_query(const CollectionQuery& q, const CollectionSearchOptions& o) const {
+    check_scope(o);
     const bool use_vector = !q.vector.empty(), use_text = !q.text.empty(), use_sparse = !q.sparse.empty() || !q.sparse.values.empty();
-    if (!use_vector && !use_text && !use_sparse) throw std::invalid_argument("Collection::search: the query has no vector, text or sparse vector");
-    if (use_vector && !dense_) throw std::invalid_argument("Collection::search: a vector query, but the collection has no dense side");
-    if (use_text && !text_) throw std::invalid_argument("Collection::search: a text query, but the collection has no text side");
-    if (use_sparse && !sparse_) throw std::invalid_argument("Collection::search: a sparse query, but the collection has no sparse side");
+    if (!use_vector && !use_text && !use_sparse && q.vectors.empty()) throw std::invalid_argument("Collection::search: the query has no vector, text, sparse vector or named vector");
+    if (use_vector && options_.dim == 0) throw std::invalid_argument("Collection::search: a vector query, but the collection has no dense side");
+    if (use_text && !options_.text) throw std::invalid_argument("Collection::search: a text query, but the collection has no text side");
+    if (use_sparse && !options_.sparse) throw std::invalid_argument("Collection::search: a sparse query, but the collection has no sparse side");
     HybridOptions check;
     check.fusion = o.fusion;
     check.rrf_k = o.rrf_k;
@@ -531,6 +775,18 @@ void Collection::check_query(const CollectionQuery& q, const CollectionSearchOpt
     (void)fuse({}, {}, 0, check);  // validates rrf_k and weights
     if (!(o.text_weight >= 0) || !(o.sparse_weight >= 0) || !std::isfinite(o.text_weight) || !std::isfinite(o.sparse_weight))
         throw std::invalid_argument("CollectionSearchOptions: weights must be finite and non-negative");
+    for (const auto& [name, values] : q.vectors) {
+        const VectorField& f = options_.vectors[field_index(name)];
+        if (values.empty() || (f.multi ? values.size() % f.dim != 0 : values.size() != f.dim))
+            throw std::invalid_argument("Collection::search: the query of " + name + " has the wrong dimension");
+        for (const float x : values)
+            if (!std::isfinite(x)) throw std::invalid_argument("Collection::search: the query of " + name + " contains NaN or infinity");
+    }
+    for (const auto& [name, weight] : o.vector_weights) {
+        (void)field_index(name);
+        if (!(weight >= 0) || !std::isfinite(weight)) throw std::invalid_argument("CollectionSearchOptions: weights must be finite and non-negative");
+    }
+    if (o.target_recall && !(*o.target_recall > 0 && *o.target_recall <= 1)) throw std::invalid_argument("CollectionSearchOptions::target_recall must be above 0 and at most 1");
 }
 
 std::vector<CollectionHit> Collection::search(const CollectionQuery& q, std::size_t k, const CollectionSearchOptions& o) const {
@@ -545,6 +801,10 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
     const bool use_vector = !q.vector.empty(), use_text = !q.text.empty(), use_sparse = !q.sparse.empty() || !q.sparse.values.empty();
     if (o.stopped_early) *o.stopped_early = false;
     if (k == 0 || slot_of_.empty()) return {};
+    std::vector<std::pair<std::string, std::shared_ptr<Sides>>> scope;  // whose indexes to search
+    if (!o.tenant) scope = all_sides();
+    else if (const auto s = find_sides(*o.tenant)) scope.push_back({*o.tenant, s});
+    else return {};  // no documents
     // The filter runs on the collection's metadata, for every side, as a predicate.
     std::optional<CompiledFilter> compiled;
     const std::optional<Filter> alive = alive_filter();  // expiry: expired documents are never found
@@ -566,27 +826,52 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
     if (among) side.among = *among;  // every side scores only these documents, exactly
     if (o.modifiers && !o.modifiers->empty()) o.modifiers->validate();
     if (o.diversity && !(*o.diversity >= 0.0 && *o.diversity <= 1.0)) throw std::invalid_argument("CollectionSearchOptions::diversity must be in [0, 1]");
-    if (o.diversity && !dense_) throw std::invalid_argument("CollectionSearchOptions::diversity needs a dense side (the documents' vectors)");
+    if (o.diversity && options_.dim == 0) throw std::invalid_argument("CollectionSearchOptions::diversity needs a dense side (the documents' vectors)");
     const std::size_t depth = std::max<std::size_t>(o.candidates ? o.candidates : std::max<std::size_t>(4 * k, 20), o.modifiers && !o.modifiers->empty() ? o.modifiers->pool_for(k) : 0);
     struct List {
         std::vector<SearchResult> results;
         double weight;
-        int which;  // 0 vector, 1 text, 2 sparse
+        std::size_t which;  // the side: 0 vector, 1 text, 2 sparse, then the named vectors
     };
     std::vector<List> lists;
     const std::size_t ef = o.ef ? o.ef : options_.ef ? std::max(options_.ef, depth) : std::max<std::size_t>(depth, 64);
     bool stopped = false;
-    auto run = [&](auto&& search_side) {  // each side reports whether a deadline or cancel stopped it
-        SearchStats st;
-        SearchOptions with_stats = side;
-        with_stats.stats = &st;
-        auto results = search_side(with_stats);
-        stopped = stopped || st.stopped_early;
-        return results;
+    // One list per side the query uses: each tenant's best, merged, where several are searched.
+    const auto run = [&](std::size_t which, double weight, auto&& search_side) {
+        List l{{}, weight, which};
+        for (const auto& [name, sides] : scope) {
+            SearchStats st;  // each side reports whether a deadline or cancel stopped it
+            SearchOptions with_stats = side;
+            with_stats.stats = &st;
+            auto results = search_side(*sides, with_stats);
+            stopped = stopped || st.stopped_early;
+            if (scope.size() == 1) l.results = std::move(results);
+            else l.results.insert(l.results.end(), results.begin(), results.end());
+        }
+        if (scope.size() > 1) {
+            const std::size_t n = std::min(depth, l.results.size());
+            std::partial_sort(l.results.begin(), l.results.begin() + static_cast<std::ptrdiff_t>(n), l.results.end(), [](const SearchResult& a, const SearchResult& b) {
+                return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
+            });
+            l.results.resize(n);
+        }
+        lists.push_back(std::move(l));
     };
-    if (use_vector) lists.push_back({run([&](const SearchOptions& so) { return dense_->search(q.vector, depth, ef, so); }), o.vector_weight, 0});
-    if (use_text) lists.push_back({run([&](const SearchOptions& so) { return text_->search(bm25_.encode_query(q.text, *text_), depth, so); }), o.text_weight, 1});
-    if (use_sparse) lists.push_back({run([&](const SearchOptions& so) { return sparse_->search(q.sparse, depth, so); }), o.sparse_weight, 2});
+    const auto graph = [&](const HnswIndex& index, const std::vector<float>& query, SearchOptions& so) {
+        so.target_recall = o.target_recall;
+        return index.search(query, depth, ef, so);
+    };
+    if (use_vector) run(0, o.vector_weight, [&](const Sides& s, SearchOptions& so) { return graph(*s.dense, q.vector, so); });
+    if (use_text) run(1, o.text_weight, [&](const Sides& s, SearchOptions& so) { return s.text->search(bm25_.encode_query(q.text, *s.text), depth, so); });
+    if (use_sparse) run(2, o.sparse_weight, [&](const Sides& s, SearchOptions& so) { return s.sparse->search(q.sparse, depth, so); });
+    for (std::size_t i = 0; i < options_.vectors.size(); ++i) {  // in the fields' order, whatever the query's
+        const auto it = q.vectors.find(options_.vectors[i].name);
+        if (it == q.vectors.end()) continue;
+        const auto w = o.vector_weights.find(it->first);
+        run(3 + i, w == o.vector_weights.end() ? 1.0 : w->second, [&](const Sides& s, SearchOptions& so) {
+            return s.named[i]->multi ? s.named[i]->multi->search(it->second, depth, so) : graph(*s.named[i]->single, it->second, so);
+        });
+    }
     if (o.stopped_early) *o.stopped_early = stopped;
     // Fusion over any number of lists, as fuse() does for two: candidates as light records
     // (ranked, re-scored and ordered as such); full hits only for those returned.
@@ -594,9 +879,13 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         std::uint64_t id;
         double score = 0;
         double base = 0;                       // before modifiers
-        std::uint32_t rank[3] = {0, 0, 0};     // 1-based per side; 0: not in that list
-        float side[3] = {0, 0, 0};             // vector distance, text score, sparse score
+        std::size_t row = 0;                   // its places in the lists, in `places`
     };
+    struct Place {
+        std::uint32_t rank = 0;  // 1-based; 0: not in that list
+        float distance = 0;      // as the list has it
+    };
+    std::vector<Place> places;  // of each candidate, one per list
     std::vector<Fused> fused;
     std::unordered_map<std::uint64_t, std::uint32_t> at;  // ID -> its record
     std::size_t total = 0;
@@ -606,7 +895,10 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
     for (const List& l : lists) {
         for (std::size_t i = 0; i < l.results.size(); ++i) {
             const auto [it, fresh] = at.try_emplace(l.results[i].id, static_cast<std::uint32_t>(fused.size()));
-            if (fresh) fused.push_back(Fused{l.results[i].id});
+            if (fresh) {
+                fused.push_back(Fused{l.results[i].id, 0, 0, places.size()});
+                places.resize(places.size() + lists.size());
+            }
             Fused& h = fused[it->second];
             double part = 0;
             if (o.fusion == Fusion::Rrf) part = l.weight / (o.rrf_k + double(i + 1));
@@ -615,8 +907,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
                 part = l.weight * (hi == lo ? 1.0 : (-double(l.results[i].distance) - lo) / (hi - lo));
             }
             h.score += part;
-            h.rank[l.which] = static_cast<std::uint32_t>(i + 1);
-            h.side[l.which] = l.which == 0 ? l.results[i].distance : -l.results[i].distance;
+            places[h.row + std::size_t(&l - lists.data())] = {static_cast<std::uint32_t>(i + 1), l.results[i].distance};
         }
     }
     const bool modified = o.modifiers && !o.modifiers->empty();
@@ -634,7 +925,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         std::vector<std::optional<std::vector<float>>> vectors(fused.size());
         for (std::size_t i = 0; i < fused.size(); ++i) {
             relevance[i] = fused[i].score;
-            vectors[i] = dense_->get_vector(fused[i].id);
+            vectors[i] = home(slot_of_.at(fused[i].id)).dense->get_vector(fused[i].id);
         }
         const std::vector<std::size_t> order = mmr_order(relevance, vectors, n, *o.diversity);
         std::vector<Fused> chosen;
@@ -652,17 +943,15 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         h.id = f.id;
         h.score = f.score;
         if (modified) h.base_score = f.base;
-        if (f.rank[0]) {
-            h.vector_rank = f.rank[0];
-            h.vector_distance = f.side[0];
-        }
-        if (f.rank[1]) {
-            h.text_rank = f.rank[1];
-            h.text_score = f.side[1];
-        }
-        if (f.rank[2]) {
-            h.sparse_rank = f.rank[2];
-            h.sparse_score = f.side[2];
+        for (std::size_t j = 0; j < lists.size(); ++j) {
+            const Place& p = places[f.row + j];
+            if (p.rank == 0) continue;
+            switch (lists[j].which) {
+                case 0: h.vector_rank = p.rank, h.vector_distance = p.distance; break;
+                case 1: h.text_rank = p.rank, h.text_score = -p.distance; break;
+                case 2: h.sparse_rank = p.rank, h.sparse_score = -p.distance; break;
+                default: h.vectors.emplace(options_.vectors[lists[j].which - 3].name, std::pair<std::size_t, float>(p.rank, p.distance));
+            }
         }
     }
     for (CollectionHit& h : out) {
@@ -679,7 +968,8 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
 
 std::vector<CollectionHit> Collection::recommend(const Recommend& r, std::size_t k, const CollectionSearchOptions& o) const {
     if (r.positive.empty()) throw std::invalid_argument("recommend: give at least one positive example");
-    if (!dense_) throw std::invalid_argument("recommend: the collection has no vectors");
+    if (options_.dim == 0) throw std::invalid_argument("recommend: the collection has no vectors");
+    check_scope(o);
     std::unordered_set<std::uint64_t> examples(r.positive.begin(), r.positive.end());
     for (const std::uint64_t id : r.negative)  // the set holds the positives so far
         if (examples.count(id))
@@ -687,13 +977,14 @@ std::vector<CollectionHit> Collection::recommend(const Recommend& r, std::size_t
     examples.insert(r.negative.begin(), r.negative.end());
     const auto lock = read_lock(mutex_, this);
     const Searching guard(this);
+    const auto mine = o.tenant ? find_sides(*o.tenant) : nullptr;  // examples from the documents searched only
     // The examples' vectors, read with the search under one lock; averaged in double.
     const std::size_t d = options_.dim;
     auto average = [&](const std::vector<std::uint64_t>& ids) {
         std::vector<double> sum(d, 0.0);
         for (const std::uint64_t id : ids) {
             const auto it = slot_of_.find(id);
-            if (it == slot_of_.end() || expired(it->second)) throw std::invalid_argument("recommend: unknown document " + std::to_string(id));
+            if (it == slot_of_.end() || expired(it->second) || (o.tenant && &home(it->second) != mine.get())) throw std::invalid_argument("recommend: unknown document " + std::to_string(id));
             const DocumentRecord rec = record_unlocked(it->second, true, false, false);
             if (!rec.vector) throw std::invalid_argument("recommend: document " + std::to_string(id) + " has no vector");
             double norm = 0;
@@ -828,6 +1119,7 @@ bool Collection::replay(std::span<const WalRecord> records) {
                 case walop::kDocument: {
                     Document d;
                     d.vector = op.vectors;
+                    for (const walop::NamedVector& v : op.named) d.vectors.emplace(v.name, v.values);
                     d.text = op.text;
                     d.sparse = op.sparse;
                     d.metadata = op.metadata.at(0);
@@ -894,6 +1186,20 @@ void Collection::save_unlocked(std::ostream& out) const {
             w.put<std::uint8_t>(2);  // the text-analysis block
             w.put<std::uint8_t>(static_cast<std::uint8_t>((t.unicode ? 1 : 0) | (t.stop_words ? 2 : 0) | (t.stem ? 4 : 0)));
         }
+        if (!options_.vectors.empty()) {
+            w.put<std::uint8_t>(3);  // the named vectors
+            w.put<std::uint64_t>(options_.vectors.size());
+            for (const VectorField& f : options_.vectors) {
+                w.put_string(f.name);
+                w.put<std::uint64_t>(f.dim);
+                w.put<std::uint32_t>(static_cast<std::uint32_t>(f.metric));
+                w.put<std::uint8_t>(f.multi ? 1 : 0);
+            }
+        }
+        if (!options_.tenant_field.empty()) {
+            w.put<std::uint8_t>(4);  // tenants
+            w.put_string(options_.tenant_field);
+        }
     });
     persist::write_section(out, kDocs, [&](persist::Writer& w) {
         w.put<std::uint64_t>(id_of_.size());
@@ -906,12 +1212,23 @@ void Collection::save_unlocked(std::ostream& out) const {
         for (const NodeId n : free_) w.put<std::uint32_t>(n);
     });
     persist::write_section(out, kMeta, [&](persist::Writer& w) { metadata_.save(w); });
-    const std::string dense = dense_ ? to_bytes(*dense_) : std::string(), text = text_ ? to_bytes(*text_) : std::string(),
-                      sparse = sparse_ ? to_bytes(*sparse_) : std::string();
     persist::write_section(out, kSide, [&](persist::Writer& w) {
-        w.put_blob(dense);
-        w.put_blob(text);
-        w.put_blob(sparse);
+        const auto put = [&](const Sides& s) {
+            w.put_blob(s.dense ? to_bytes(*s.dense) : std::string());
+            w.put_blob(s.text ? to_bytes(*s.text) : std::string());
+            w.put_blob(s.sparse ? to_bytes(*s.sparse) : std::string());
+            for (const auto& n : s.named) w.put_blob(n->multi ? to_bytes(*n->multi) : to_bytes(*n->single));
+        };
+        if (shared_) {
+            put(*shared_);
+        } else {
+            put(*make_sides());  // empty ones, for their settings: new tenants get the same
+            w.put<std::uint64_t>(tenants_.size());
+            for (const auto& [name, s] : tenants_) {
+                w.put_string(name);
+                put(*s);
+            }
+        }
     });
 }
 
@@ -960,7 +1277,7 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
     std::uint8_t last_block = 0;
     while (r.section_left() > 0) {  // optional blocks, each written only when not the defaults, in order
         const std::uint8_t block = r.get<std::uint8_t>();
-        if (block <= last_block || block > 2) throw FormatError("collection: unknown settings block");
+        if (block <= last_block || block > 4) throw FormatError("collection: unknown settings block");
         last_block = block;
         if (block == 1) {  // runtime settings
             const std::uint8_t ttl = r.get<std::uint8_t>();
@@ -969,6 +1286,24 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
             if (ttl > 1 || keys > 1 || default_ms < 0) throw FormatError("collection: invalid settings");
             o.ttl = TtlOptions{ttl == 1, default_ms};
             o.string_ids = keys == 1;
+        } else if (block == 3) {  // named vectors
+            const std::uint64_t n = r.get_count(17, "vector fields");
+            if (n == 0) throw FormatError("collection: no vector fields");
+            for (std::uint64_t i = 0; i < n; ++i) {
+                VectorField f;
+                f.name = r.get_string();
+                const std::uint64_t d = r.get<std::uint64_t>();
+                const std::uint32_t m = r.get<std::uint32_t>();
+                const std::uint8_t multi = r.get<std::uint8_t>();
+                if (d == 0 || d > persist::kMaxDim || m > static_cast<std::uint32_t>(kLastMetric) || multi > 1) throw FormatError("collection: invalid vector field");
+                f.dim = static_cast<std::size_t>(d);
+                f.metric = static_cast<Metric>(m);
+                f.multi = multi == 1;
+                o.vectors.push_back(std::move(f));
+            }
+        } else if (block == 4) {
+            o.tenant_field = r.get_string();
+            if (o.tenant_field.empty()) throw FormatError("collection: an empty tenant field");
         } else {  // text analysis
             const std::uint8_t flags = r.get<std::uint8_t>();
             if (flags == 0 || flags > 7) throw FormatError("collection: invalid text analysis");
@@ -1017,10 +1352,8 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
     }
     r.end_section();
     r.begin_section(kSide, "sides");
-    const std::string dense = r.get_blob(), text_bytes = r.get_blob(), sparse_bytes = r.get_blob();
-    r.end_section();
-    r.expect_end_of_file();
-    auto side = [](const std::string& bytes, bool present, auto load) {
+    const auto read_part = [&](bool present, auto load) {  // a side: null if the collection has none
+        const std::string bytes = r.get_blob();
         if (!present) {
             if (!bytes.empty()) throw FormatError("collection: data for a side it does not have");
             return decltype(load(std::declval<std::istream&>()))();
@@ -1028,30 +1361,72 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
         std::istringstream s(bytes);
         return load(s);
     };
-    c->dense_ = side(dense, o.dim > 0, [](std::istream& s) { return HnswIndex::load(s); });
-    c->text_ = side(text_bytes, o.text, [](std::istream& s) { return SparseIndex::load(s); });
-    c->sparse_ = side(sparse_bytes, o.sparse, [](std::istream& s) { return SparseIndex::load(s); });
-    if (c->dense_ && (c->dense_->dim() != o.dim || c->dense_->metric() != o.metric)) throw FormatError("collection: dense side does not match");
-    // Every document of a side must be a document of the collection.
-    auto check = [&](auto& index_records_ids) {
-        for (const std::uint64_t id : index_records_ids)
-            if (!c->slot_of_.count(id)) throw FormatError("collection: a side holds an unknown document");
+    const auto graph = [](std::istream& s) { return HnswIndex::load(s); };
+    const auto postings = [](std::istream& s) { return SparseIndex::load(s); };
+    const auto read_sides = [&] {
+        auto s = std::make_shared<Sides>();
+        s->dense = read_part(o.dim > 0, graph);
+        s->text = read_part(o.text, postings);
+        s->sparse = read_part(o.sparse, postings);
+        if (s->dense && (s->dense->dim() != o.dim || s->dense->metric() != o.metric)) throw FormatError("collection: dense side does not match");
+        for (const VectorField& f : o.vectors) {
+            auto n = std::make_unique<Sides::Named>();
+            if (f.multi) n->multi = read_part(true, [](std::istream& in) { return MultiVectorIndex::load(in); });
+            else n->single = read_part(true, graph);
+            const HnswIndex& index = f.multi ? n->multi->index() : *n->single;
+            if (index.dim() != f.dim || index.metric() != f.metric) throw FormatError("collection: the vectors of " + f.name + " do not match");
+            s->named.push_back(std::move(n));
+        }
+        return s;
     };
-    if (c->text_) {
-        std::vector<std::uint64_t> ids;
-        for (const auto& rec : c->text_->records()) ids.push_back(rec.id);
-        check(ids);
+    // Every document of a side must be one of the documents given.
+    const auto check = [&](const Sides& s, const std::vector<std::uint64_t>& documents) {
+        const auto all_known = [&](const auto& index, const char* what) {
+            std::size_t found = 0;
+            for (const std::uint64_t id : documents) found += index.contains(id);
+            if (found != index.size()) throw FormatError(std::string("collection: ") + what + " holds an unknown document");
+        };
+        if (s.dense) all_known(*s.dense, "the dense side");
+        if (s.text) all_known(*s.text, "the text side");
+        if (s.sparse) all_known(*s.sparse, "the sparse side");
+        for (const auto& n : s.named)
+            if (n->multi) all_known(*n->multi, "a vector field");
+            else all_known(*n->single, "a vector field");
+    };
+    const std::shared_ptr<Sides> first = read_sides();  // all there is; or, with tenants, empty ones for their settings
+    if (o.tenant_field.empty()) {
+        std::vector<std::uint64_t> documents;
+        for (const auto& [id, slot] : c->slot_of_) documents.push_back(id);
+        check(*first, documents);
+        first->documents = documents.size();
+        c->shared_ = first;
+    } else {
+        check(*first, {});
+        std::map<std::string, std::vector<std::uint64_t>> of;  // each tenant's documents
+        for (NodeId n = 0; n < c->id_of_.size(); ++n)
+            if (c->live_[n]) try {
+                    of[c->tenant_of(c->metadata_.read(n))].push_back(c->id_of_[n]);
+                } catch (const std::invalid_argument&) {
+                    throw FormatError("collection: a document without a tenant");
+                }
+        if (r.get_count(16, "tenants") != of.size()) throw FormatError("collection: tenants do not match the documents");
+        for (const auto& [name, documents] : of) {  // written in the same order
+            if (r.get_string() != name) throw FormatError("collection: tenants do not match the documents");
+            const auto s = read_sides();
+            check(*s, documents);
+            s->documents = documents.size();
+            c->tenants_.emplace(name, s);
+        }
+        c->home_.assign(c->id_of_.size(), nullptr);
+        for (const auto& [name, documents] : of)
+            for (const std::uint64_t id : documents) c->home_[c->slot_of_.at(id)] = c->tenants_.find(name)->second.get();
     }
-    if (c->sparse_) {
-        std::vector<std::uint64_t> ids;
-        for (const auto& rec : c->sparse_->records()) ids.push_back(rec.id);
-        check(ids);
-    }
-    if (c->dense_) {
-        std::size_t found = 0;
-        for (const auto& [id, slot] : c->slot_of_) found += c->dense_->contains(id);
-        if (found != c->dense_->size()) throw FormatError("collection: the dense side holds an unknown document");
-    }
+    r.end_section();
+    r.expect_end_of_file();
+    // The settings of the graphs, as stored with them: for new tenants, and for maintenance.
+    if (first->dense) c->options_.hnsw = first->dense->params();
+    for (std::size_t i = 0; i < first->named.size(); ++i)
+        c->options_.vectors[i].hnsw = (first->named[i]->multi ? first->named[i]->multi->index() : *first->named[i]->single).params();
     return c;
 }
 
@@ -1108,39 +1483,14 @@ void Collection::add(std::string_view key, const Document& document) {
     const Runtime rt = runtime();
     const std::uint64_t id = keyed_id(key, rt);
     Prepared p = prepare_keyed(document, key, rt);
-    plan_dense(id, p);
-    const auto lock = write_lock(mutex_, this);
-    check_changeable();
-    if (slot_of_.count(id)) {
-        const auto v = metadata_.read(slot_of_.at(id)).get(kKeyField);
-        // GCOVR_EXCL_BR_START: the first branch needs two different keys with the same 64-bit hash, which no test can construct
-        throw std::invalid_argument(v && v->s != key ? "Collection: key \"" + std::string(key) + "\" has the same id as key \"" + v->s + "\""
-                                                     : "Collection: duplicate key \"" + std::string(key) + "\"");
-        // GCOVR_EXCL_BR_STOP
-    }
-    metadata_.validate(p.metadata);
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kDocument, [&] {
-        return walop::encode_document(id, p.parts, p.vector, p.text, p.sparse, p.metadata);
-    }));
-    (void)apply_upsert(id, p);
+    (void)write(id, p, false, &key, nullptr);
 }
 
 bool Collection::upsert(std::string_view key, const Document& document) {
     const Runtime rt = runtime();
     const std::uint64_t id = keyed_id(key, rt);
     Prepared p = prepare_keyed(document, key, rt);
-    plan_dense(id, p);
-    const auto lock = write_lock(mutex_, this);
-    check_changeable();
-    if (const auto it = slot_of_.find(id); it != slot_of_.end()) {
-        const auto v = metadata_.read(it->second).get(kKeyField);
-        if (v && v->s != key) throw std::invalid_argument("Collection: key \"" + std::string(key) + "\" has the same id as key \"" + v->s + "\"");  // GCOVR_EXCL_BR_LINE: needs a 64-bit hash collision between two keys
-    }
-    metadata_.validate(p.metadata);
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kDocument, [&] {
-        return walop::encode_document(id, p.parts, p.vector, p.text, p.sparse, p.metadata);
-    }));
-    return apply_upsert(id, p);
+    return write(id, p, true, &key, nullptr);
 }
 
 void Collection::check_runtime(const TtlOptions& ttl, bool string_ids) const {
@@ -1192,15 +1542,8 @@ bool Collection::set_metadata(std::string_view key, const Metadata& metadata) {
 }
 
 bool Collection::remove(std::string_view key) {
-    const std::uint64_t id = keyed_id(key, runtime());
-    {
-        const auto lock = read_lock(mutex_, this);
-        const auto it = slot_of_.find(id);
-        if (it == slot_of_.end()) return false;
-        const auto v = metadata_.read(it->second).get(kKeyField);
-        if (!v || v->s != key) return false;  // another key's document: never removed by mistake
-    }
-    return remove(id);
+    const std::uint64_t id[1] = {keyed_id(key, runtime())};
+    return remove_some(id, nullptr, &key) == 1;
 }
 
 bool Collection::contains(std::string_view key) const { return get(key).has_value(); }
@@ -1285,9 +1628,19 @@ MaintenanceStatus Collection::maintenance_status() const {
     }
     const auto now = std::chrono::steady_clock::now().time_since_epoch().count();
     st.since_checkpoint = std::chrono::duration_cast<std::chrono::seconds>(std::chrono::nanoseconds(now - checkpoint_time_.load()));
-    const double live = double(std::max<std::size_t>(dense_ ? dense_->size() : 0, 1));
-    st.churn_since_upkeep = double(changed_since_upkeep_.load()) / live;
-    st.churn_since_rebuild = double(changed_since_rebuild_.load()) / live;
+    std::uint64_t upkeep = 0, rebuild = 0;  // over every graph
+    std::size_t live = 0;
+    for (const auto& [name, s] : all_sides()) {
+        const auto count = [&](const HnswIndex& index, const Churn& c) {
+            live += index.size();
+            upkeep += c.upkeep.load();
+            rebuild += c.rebuild.load();
+        };
+        if (s->dense) count(*s->dense, s->churn);
+        for (const auto& n : s->named) count(n->multi ? n->multi->index() : *n->single, n->churn);
+    }
+    st.churn_since_upkeep = double(upkeep) / double(std::max<std::size_t>(live, 1));
+    st.churn_since_rebuild = double(rebuild) / double(std::max<std::size_t>(live, 1));
     {
         const std::lock_guard<std::mutex> l(report_mutex_);
         st.rounds = rounds_;
@@ -1306,88 +1659,110 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     const MaintenancePolicy p = options_.maintenance;
     MaintenanceReport r;
     r.when = std::chrono::system_clock::now();
-    if (dense_) {
-        const double live = double(std::max<std::size_t>(dense_->size(), 1));
+    // One graph: the main vectors', or a named field's; every tenant has its own.
+    const auto look_after = [&](const std::string& where, HnswIndex& index, Churn& changed) {
+        const auto note = [&](std::string text) { r.notes.push_back(where + std::move(text)); };
+        const double live = double(std::max<std::size_t>(index.size(), 1));
         // Upkeep: past one threshold always; past a lower one if a health check finds damage.
-        const std::uint64_t seen = changed_since_upkeep_.load();
+        const std::uint64_t seen = changed.upkeep.load();
         const double churn = double(seen) / live;
         bool upkeep = false;
         if (seen > 0 && churn >= p.upkeep_churn) {
             upkeep = true;
-            r.notes.push_back(fmt("upkeep due: churn %.3f reached %.3f", churn, p.upkeep_churn));
+            note(fmt("upkeep due: churn %.3f reached %.3f", churn, p.upkeep_churn));
         } else if (seen > 0 && churn >= p.health_check_churn) {
             if (out_of_time()) {  // GCOVR_EXCL_BR_LINE: nothing runs before it; only with a budget of microseconds
                 r.budget_exhausted = true;  // GCOVR_EXCL_LINE: as above
-                r.notes.push_back("health check due, but the budget is spent");  // GCOVR_EXCL_LINE: as above
+                note("health check due, but the budget is spent");  // GCOVR_EXCL_LINE: as above
             } else {
                 HealthOptions ho;
                 ho.recall_sample = 0;
                 ho.codec_sample = 0;
-                r.health = dense_->health(ho);
+                r.health = index.health(ho);
                 const std::size_t damage = r.health->unreachable + r.health->links_to_removed + r.health->stale_links;
                 if (damage > 0) {
                     upkeep = true;
-                    r.notes.push_back("upkeep due: health check found " + std::to_string(r.health->unreachable) + " unreachable vectors, " +
+                    note("upkeep due: health check found " + std::to_string(r.health->unreachable) + " unreachable vectors, " +
                                       std::to_string(r.health->links_to_removed) + " links to removed vectors, " +
                                       std::to_string(r.health->stale_links) + " stale links");
                 } else {
-                    changed_since_upkeep_ -= seen;
-                    r.notes.push_back(fmt("health check at churn %.3f: nothing to repair", churn, 0));
+                    changed.upkeep -= seen;
+                    note(fmt("health check at churn %.3f: nothing to repair", churn, 0));
                 }
             }
         } else if (seen > 0) {
-            r.notes.push_back(fmt("no upkeep: churn %.3f below %.3f", churn, p.health_check_churn));
+            note(fmt("no upkeep: churn %.3f below %.3f", churn, p.health_check_churn));
         }
         if (upkeep) {
             if (out_of_time()) {
                 r.budget_exhausted = true;
-                r.notes.push_back("upkeep due, but the budget is spent");
+                note("upkeep due, but the budget is spent");
             } else {
                 UpkeepOptions uo;
                 uo.max_nodes = p.upkeep_nodes;
                 OperationOptions oo;
                 oo.deadline = deadline;
-                r.upkeep = dense_->upkeep(uo, oo);
+                const UpkeepStats done = index.upkeep(uo, oo);
+                r.upkeep.complete = done.complete && (!r.upkept || r.upkeep.complete);  // all of them
+                r.upkeep.nodes_repaired += done.nodes_repaired;
+                r.upkeep.links_replaced += done.links_replaced;
+                r.upkeep.reconnected += done.reconnected;
+                r.upkeep.unreachable += done.unreachable;
                 r.upkept = true;
-                if (r.upkeep.complete) {
-                    changed_since_upkeep_ -= seen;
-                    r.notes.push_back("upkeep: " + std::to_string(r.upkeep.nodes_repaired) + " vectors repaired, " +
-                                      std::to_string(r.upkeep.reconnected) + " reconnected");
+                if (done.complete) {
+                    changed.upkeep -= seen;
+                    note("upkeep: " + std::to_string(done.nodes_repaired) + " vectors repaired, " +
+                                      std::to_string(done.reconnected) + " reconnected");
                 } else {
                     r.budget_exhausted = true;
-                    r.notes.push_back("upkeep stopped by the budget or node limit; the next round continues");
+                    note("upkeep stopped by the budget or node limit; the next round continues");
                 }
             }
         }
         // Rebuild: only with a codec, once enough changed for it to drift.
-        if (options_.hnsw.quantization.codec != CodecKind::None) {
-            const std::uint64_t seen_r = changed_since_rebuild_.load();
+        if (index.params().quantization.codec != CodecKind::None) {
+            const std::uint64_t seen_r = changed.rebuild.load();
             const double churn_r = double(seen_r) / live;
             if (seen_r > 0 && churn_r >= p.rebuild_check_churn) {
                 if (out_of_time()) {  // GCOVR_EXCL_BR_LINE: timing (only when upkeep just used the whole budget)
                     r.budget_exhausted = true;  // GCOVR_EXCL_LINE: as above
-                    r.notes.push_back("codec drift check due, but the budget is spent");  // GCOVR_EXCL_LINE: as above
+                    note("codec drift check due, but the budget is spent");  // GCOVR_EXCL_LINE: as above
                 } else {
                     HealthOptions ho;
                     ho.recall_sample = 0;
                     ho.codec_sample = 500;
                     ho.retrain_sample = 500;
-                    const HealthReport h = dense_->health(ho);
+                    const HealthReport h = index.health(ho);
                     r.health = h;
                     const bool drifted = h.codec_error && h.codec_error_retrained && *h.codec_error_retrained > 0 &&
                                          *h.codec_error > p.rebuild_drift * *h.codec_error_retrained;
                     if (drifted) {
-                        r.notes.push_back(fmt("rebuild due: codec error %.3g is over the drift limit (retrained: %.3g)", *h.codec_error,
+                        note(fmt("rebuild due: codec error %.3g is over the drift limit (retrained: %.3g)", *h.codec_error,
                                               *h.codec_error_retrained));
-                        r.rebuild = dense_->rebuild();
+                        const RebuildStats done = index.rebuild();
+                        r.rebuild.kept += done.kept;
+                        r.rebuild.reclaimed += done.reclaimed;
+                        r.rebuild.caught_up += done.caught_up;
+                        r.rebuild.codec_retrained = r.rebuild.codec_retrained || done.codec_retrained;
                         r.rebuilt = true;
                     } else {
-                        r.notes.push_back("codec drift check: within the limit");
+                        note("codec drift check: within the limit");
                     }
-                    changed_since_rebuild_ -= seen_r;
+                    changed.rebuild -= seen_r;
                 }
             }
         }
+    };
+    std::vector<std::pair<std::string, std::shared_ptr<Sides>>> all;
+    {
+        const auto lock = read_lock(mutex_, this);
+        all = all_sides();  // held on to: a tenant may lose its last document meanwhile
+    }
+    for (const auto& [tenant, s] : all) {
+        const std::string whose = tenant.empty() ? std::string() : "tenant " + tenant + ": ";
+        if (s->dense) look_after(whose, *s->dense, s->churn);
+        for (std::size_t f = 0; f < s->named.size(); ++f)
+            look_after(whose + options_.vectors[f].name + ": ", s->named[f]->multi ? *s->named[f]->multi->tokens_ : *s->named[f]->single, s->named[f]->churn);
     }
     if (runtime().ttl.enabled) {
         const std::size_t gone = remove_expired();
@@ -1416,6 +1791,138 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     const std::lock_guard<std::mutex> l(report_mutex_);
     last_report_ = r;
     ++rounds_;
+    return r;
+}
+
+// ---------------------------------------------------------------- one tenant
+
+CollectionTenant Collection::tenant(std::string name) {
+    if (options_.tenant_field.empty()) throw std::logic_error("Collection::tenant: the collection has no tenants (CollectionOptions::tenant_field)");
+    if (name.empty()) throw std::invalid_argument("Collection::tenant: the name is empty");
+    return CollectionTenant(*this, std::move(name));
+}
+
+std::vector<TenantInfo> Collection::tenants() const {
+    const auto lock = read_lock(mutex_, this);
+    std::vector<TenantInfo> out;
+    out.reserve(tenants_.size());
+    for (const auto& [name, s] : tenants_) out.push_back({name, s->documents});
+    return out;
+}
+
+Document CollectionTenant::owned(const Document& document) const {
+    Document d = document;
+    const std::string& field = c_->options_.tenant_field;
+    if (const auto v = d.metadata.get(field); v && (v->type != FieldType::Keyword || v->s != name_))
+        throw std::invalid_argument("CollectionTenant: the document's " + field + " names another tenant than " + name_);
+    d.metadata.set(field, name_);
+    return d;
+}
+
+Filter CollectionTenant::mine() const { return Filter::eq(c_->options_.tenant_field, name_); }
+
+CollectionSearchOptions CollectionTenant::within(const CollectionSearchOptions& options) const {
+    if (options.all_tenants || (options.tenant && *options.tenant != name_))
+        throw std::invalid_argument("CollectionTenant: a search of " + name_ + "'s documents cannot look at others'");
+    CollectionSearchOptions o = options;
+    o.tenant = name_;
+    return o;
+}
+
+void CollectionTenant::add(std::uint64_t id, const Document& document) {
+    Collection::Prepared p = c_->prepare(owned(document));
+    (void)c_->write(id, p, false, nullptr, &name_);
+}
+
+bool CollectionTenant::upsert(std::uint64_t id, const Document& document) {
+    Collection::Prepared p = c_->prepare(owned(document));
+    return c_->write(id, p, true, nullptr, &name_);
+}
+
+bool CollectionTenant::remove(std::uint64_t id) {
+    const std::uint64_t one[1] = {id};
+    return c_->remove_some(one, &name_) == 1;
+}
+
+std::size_t CollectionTenant::remove_where(const Filter& filter) { return c_->remove_where(filter && mine()); }
+std::size_t CollectionTenant::clear() { return c_->remove_where(mine()); }
+bool CollectionTenant::set_metadata(std::uint64_t id, const Metadata& metadata) { return c_->change_metadata(id, metadata, &name_); }
+
+std::optional<DocumentRecord> CollectionTenant::get(std::uint64_t id) const {
+    const auto lock = read_lock(c_->mutex_, c_);
+    const auto it = c_->slot_of_.find(id);
+    if (it == c_->slot_of_.end() || c_->expired(it->second) || &c_->home(it->second) != c_->find_sides(name_).get()) return std::nullopt;
+    return c_->record_unlocked(it->second, true, true, true);
+}
+
+bool CollectionTenant::contains(std::uint64_t id) const {
+    const auto lock = read_lock(c_->mutex_, c_);
+    const auto it = c_->slot_of_.find(id);
+    return it != c_->slot_of_.end() && !c_->expired(it->second) && &c_->home(it->second) == c_->find_sides(name_).get();
+}
+
+std::size_t CollectionTenant::size() const {
+    const auto lock = read_lock(c_->mutex_, c_);
+    const auto s = c_->find_sides(name_);
+    return s ? s->documents : 0;
+}
+
+std::size_t CollectionTenant::count_where(const Filter& filter) const { return c_->count_where(filter && mine()); }
+
+CollectionPage CollectionTenant::scan(const CollectionScanOptions& options) const {
+    CollectionScanOptions o = options;
+    o.filter = options.filter ? *options.filter && mine() : mine();
+    return c_->scan(o);
+}
+
+std::vector<FacetResult> CollectionTenant::facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter) const {
+    return c_->facets(requests, filter ? *filter && mine() : mine());
+}
+
+std::vector<CollectionHit> CollectionTenant::search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options) const {
+    return c_->search(query, k, within(options));
+}
+
+std::vector<CollectionGroup> CollectionTenant::search_groups(const CollectionQuery& query, const GroupBy& group_by, const CollectionSearchOptions& options) const {
+    return c_->search_groups(query, group_by, within(options));
+}
+
+std::vector<CollectionHit> CollectionTenant::recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options) const {
+    return c_->recommend(examples, k, within(options));
+}
+
+std::uint64_t CollectionTenant::id_of(std::string_view key) const {
+    std::string both = name_;  // a zero byte between them: no other name and key join to the same text
+    both.push_back('\0');
+    return Collection::id_of(both.append(key));
+}
+
+void CollectionTenant::add(std::string_view key, const Document& document) {
+    const Collection::Runtime rt = c_->runtime();
+    (void)c_->keyed_id(key, rt);  // refused without string ids
+    Collection::Prepared p = c_->prepare_keyed(owned(document), key, rt);
+    (void)c_->write(id_of(key), p, false, &key, &name_);
+}
+
+bool CollectionTenant::upsert(std::string_view key, const Document& document) {
+    const Collection::Runtime rt = c_->runtime();
+    (void)c_->keyed_id(key, rt);
+    Collection::Prepared p = c_->prepare_keyed(owned(document), key, rt);
+    return c_->write(id_of(key), p, true, &key, &name_);
+}
+
+bool CollectionTenant::remove(std::string_view key) {
+    (void)c_->keyed_id(key, c_->runtime());
+    const std::uint64_t id[1] = {id_of(key)};
+    return c_->remove_some(id, &name_, &key) == 1;
+}
+
+bool CollectionTenant::contains(std::string_view key) const { return get(key).has_value(); }
+
+std::optional<DocumentRecord> CollectionTenant::get(std::string_view key) const {
+    (void)c_->keyed_id(key, c_->runtime());
+    std::optional<DocumentRecord> r = get(id_of(key));
+    if (r && r->key != std::optional<std::string>(std::string(key))) return std::nullopt;  // GCOVR_EXCL_BR_LINE: needs a 64-bit hash collision between two keys
     return r;
 }
 
