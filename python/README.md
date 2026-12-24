@@ -25,4 +25,6 @@ ids, distances = index.search_batch(np.random.rand(5, 128), k=10)   # arrays of 
 docs.close()
 ```
 
+LangChain and LlamaIndex: `pip install "hnsw-lite-lib[langchain]"` or `"hnsw-lite-lib[llama-index]"`, then `HnswLiteVectorStore` from `hnsw_lite_lib.langchain` or `hnsw_lite_lib.llama_index`.
+
 Wheels for Linux (x86-64, ARM64), macOS (Intel, Apple Silicon) and Windows, for CPython 3.9 to 3.13. See [docs/python.md](https://github.com/praknig/hnsw_lite/blob/master/docs/python.md) for the full guide.

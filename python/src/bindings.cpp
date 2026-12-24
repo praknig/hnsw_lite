@@ -11,6 +11,7 @@
  *  - Metadata is a dict: int, float, bool, str, or a list/tuple/set of str
  *    (tags); None clears a field in set_metadata.
  *  - Sparse vectors are dicts {term: weight} or pairs (indices, values).
+ *  - Several vectors of one document are a 2-D array (n, dim); one is a single row.
  *  - Python objects are converted first; the library then runs without the GIL,
  *    so other Python threads can search at the same time.
  */
@@ -19,20 +20,39 @@
 #include <pybind11/stl.h>
 
 #include <cmath>
+#include <deque>
 #include <limits>
+#include <mutex>
 
 #include "inspect.h"
 #include "facets.h"
 #include "collection.h"
+#include "disk_index.h"
 #include "flat_index.h"
 #include "hnsw_index.h"
+#include "multivector.h"
+#include "observe.h"
 #include "serialize.h"
 #include "sparse.h"
+#include "vector_files.h"
+#if defined(HNSW_LITE_SERVER)
+#include "server.h"
+#endif
 
 namespace py = pybind11;
 using namespace vecdb;
 
 namespace {
+
+/// A Python integer, which may be larger than the library's.
+std::int64_t to_int(const py::handle& v) {
+    int over = 0;
+    const long long x = PyLong_AsLongLongAndOverflow(v.ptr(), &over);
+    if (over) throw py::value_error("integer out of range: 64 bits are the most");
+    if (x == -1 && PyErr_Occurred()) throw py::error_already_set();
+    return x;
+}
+
 
 using FloatArray = py::array_t<float, py::array::c_style | py::array::forcecast>;
 constexpr std::uint64_t kMissing = std::numeric_limits<std::uint64_t>::max();
@@ -67,6 +87,23 @@ std::vector<std::uint64_t> to_ids(const py::handle& obj) {
     py::array a = py::array::ensure(obj);
     if (!a) throw py::type_error("ids: expected integers");
     const char kind = a.dtype().kind();
+    if ((kind == 'f' || kind == 'O') && a.ndim() == 1 && !py::isinstance<py::array>(obj)) {
+        // NumPy has no type for a list with integers on both sides of 2^63, and makes them
+        // floats or objects: each is taken as it is.
+        std::vector<std::uint64_t> out;
+        for (const auto v : obj) {
+            if (py::isinstance<py::bool_>(v) || !PyIndex_Check(v.ptr())) throw py::type_error("ids: expected integers");
+            const auto whole = py::reinterpret_steal<py::object>(PyNumber_Index(v.ptr()));
+            if (!whole) throw py::error_already_set();
+            const unsigned long long x = PyLong_AsUnsignedLongLong(whole.ptr());
+            if (PyErr_Occurred()) {
+                PyErr_Clear();
+                throw py::value_error("ids must be from 0 to 2^64 - 1");
+            }
+            out.push_back(x);
+        }
+        return out;
+    }
     if (a.size() > 0 && kind != 'i' && kind != 'u') throw py::type_error("ids: expected integers");
     if (a.ndim() != 1) throw py::value_error("ids: expected a 1-D sequence");
     if (kind == 'i') {
@@ -89,7 +126,7 @@ Metadata to_metadata(const py::handle& obj) {
         const py::handle v = item.second;
         if (v.is_none()) m.unset(name);
         else if (py::isinstance<py::bool_>(v)) m.set(name, v.cast<bool>());  // before int: bool is an int in Python
-        else if (py::isinstance<py::int_>(v)) m.set(name, v.cast<std::int64_t>());
+        else if (py::isinstance<py::int_>(v)) m.set(name, to_int(v));
         else if (py::isinstance<py::float_>(v)) m.set(name, v.cast<double>());
         else if (py::isinstance<py::str>(v)) m.set(name, v.cast<std::string>());
         else if (is_tags(v)) {
@@ -249,15 +286,43 @@ py::dict from_sparse(const SparseVector& v) {
     return d;
 }
 
+/// Several vectors, one after another, as an array (n, dim).
+py::object rows_to_py(const std::vector<float>& v, std::size_t dim) {
+    py::array_t<float> a({static_cast<py::ssize_t>(dim ? v.size() / dim : 0), static_cast<py::ssize_t>(dim)});
+    std::copy(v.begin(), v.end(), a.mutable_data());
+    return a;
+}
+
+/// Named vectors, {name: a vector, or several as rows}: one after another either way.
+std::map<std::string, std::vector<float>> to_named(const py::handle& obj) {
+    std::map<std::string, std::vector<float>> out;
+    if (obj.is_none()) return out;
+    if (!py::isinstance<py::dict>(obj)) throw py::type_error("vectors: expected a dict {name: vector}");
+    for (auto item : py::reinterpret_borrow<py::dict>(obj)) {
+        const std::string name = py::str(item.first);
+        if (item.second.is_none()) continue;
+        const FloatArray a = to_matrix(item.second, ("vectors[" + name + "]").c_str());
+        out[name].assign(a.data(), a.data() + a.size());
+    }
+    return out;
+}
+
 /// A document as a dict, the same for get() and scan(): "id", "vector" (NumPy array or
 /// None), "text", "sparse" (dict or None), "metadata", plus "key" and "expires_at" when set.
-py::dict from_record(const DocumentRecord& r) {
+/// `fields`: the collection's named vectors, whose multi ones become 2-D arrays.
+py::dict from_record(const DocumentRecord& r, const std::vector<VectorField>& fields) {
     py::dict d;
     d["id"] = r.id;
     d["vector"] = r.vector ? py::object(py::array_t<float>(static_cast<py::ssize_t>(r.vector->size()), r.vector->data())) : py::none();
     d["text"] = r.text;
     d["sparse"] = r.sparse ? py::object(from_sparse(*r.sparse)) : py::none();
     d["metadata"] = from_metadata(r.metadata);
+    if (!fields.empty()) {
+        py::dict named;
+        for (const VectorField& f : fields)
+            if (const auto v = r.vectors.find(f.name); v != r.vectors.end()) named[py::str(f.name)] = f.multi ? rows_to_py(v->second, f.dim) : py::object(py::array_t<float>(static_cast<py::ssize_t>(v->second.size()), v->second.data()));
+        d["vectors"] = named;
+    }
     if (r.key) d["key"] = *r.key;
     if (r.expires_at) d["expires_at"] = *r.expires_at;
     return d;
@@ -274,7 +339,7 @@ Schema to_schema(const py::handle& fields, bool strict) {
 template <class Make>
 Filter with_value(const py::handle& v, Make&& make) {
     if (py::isinstance<py::bool_>(v)) return make(v.cast<bool>());
-    if (py::isinstance<py::int_>(v)) return make(v.cast<std::int64_t>());
+    if (py::isinstance<py::int_>(v)) return make(to_int(v));
     if (py::isinstance<py::float_>(v)) return make(v.cast<double>());
     if (py::isinstance<py::str>(v)) return make(v.cast<std::string>());
     if (py::hasattr(v, "item")) return with_value(v.attr("item")(), make);  // NumPy scalars
@@ -296,7 +361,11 @@ Filter filter_in(const std::string& field, const py::sequence& raw) {
     }
     if (py::len(values) == 0) return Filter::in(field, std::vector<std::string>{});  // matches nothing
     if (all_str) return Filter::in(field, values.cast<std::vector<std::string>>());
-    if (all_int) return Filter::in(field, values.cast<std::vector<std::int64_t>>());
+    if (all_int) {
+        std::vector<std::int64_t> ints;
+        for (auto v : values) ints.push_back(to_int(v));
+        return Filter::in(field, ints);
+    }
     if (all_bool) {
         std::optional<Filter> f;
         for (auto v : values) f = f ? (*f || Filter::eq(field, v.cast<bool>())) : Filter::eq(field, v.cast<bool>());
@@ -334,8 +403,16 @@ py::tuple results_2d(const std::vector<std::vector<SearchResult>>& r, std::size_
     return py::make_tuple(ids, dist);
 }
 
-SearchOptions search_options(const std::optional<Filter>& filter, Strategy strategy) {
+using Seconds = std::optional<double>;
+std::chrono::steady_clock::time_point deadline_in(double seconds) {
+    if (std::isnan(seconds)) throw py::value_error("timeout: expected a number of seconds");
+    // (A century is no limit, and stays in the clock's range.)
+    return std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(std::clamp(seconds, 0.0, 3e9)));
+}
+
+SearchOptions search_options(const std::optional<Filter>& filter, Strategy strategy, std::optional<double> target_recall = std::nullopt) {
     SearchOptions o;
+    o.target_recall = target_recall;
     o.filter = filter;
     o.strategy = strategy;
     return o;
@@ -418,6 +495,8 @@ py::dict maintenance_dict(const MaintenanceReport& r) {
 
 py::object opt(const std::optional<std::size_t>& v) { return v ? py::object(py::int_(*v)) : py::none(); }
 py::object optf(const std::optional<float>& v) { return v ? py::object(py::float_(*v)) : py::none(); }
+
+std::span<const float> queries_of(const FloatArray& a) { return {a.data(), static_cast<std::size_t>(a.size())}; }
 
 /// The index methods HnswIndex and FlatIndex share.
 template <class Index, class Class>
@@ -519,7 +598,13 @@ void bind_records(Class& c) {
         }, py::arg("recall_sample") = 100)
         .def("train_codec", [](Index& x) { py::gil_scoped_release free; x.train_codec(); })
         .def("save", [](const Index& x, const std::string& path) { py::gil_scoped_release free; x.save(path); }, py::arg("path"))
-        .def_static("load", [](const std::string& path) { py::gil_scoped_release free; return Index::load(path); }, py::arg("path"))
+        .def_static("load", [](const std::string& path, bool verify) { py::gil_scoped_release free; return Index::load(path, LoadOptions{verify}); }, py::arg("path"), py::arg("verify_checksum") = true)
+        .def("save_mapped", [](const Index& x, const std::string& path) { py::gil_scoped_release free; x.save_mapped(path); }, py::arg("path"),
+             "Saves a file that open_mmap() uses in place, without reading it into memory.")
+        .def_static("open_mmap", [](const std::string& path, bool verify) { py::gil_scoped_release free; return Index::open_mmap(path, LoadOptions{verify}); }, py::arg("path"), py::arg("verify_checksum") = true,
+                    "Opens a file written by save_mapped(), read-only. verify_checksum=False opens it at once, trusting it.")
+        .def_property_readonly("is_mapped", &Index::is_mapped)
+        .def("_observe", [](Index& x, std::shared_ptr<Observer> o, const std::string& name, std::size_t recall_every) { x.observe(std::move(o), {name, recall_every}); })
         .def_static("open_durable", [](const std::string& dir, std::size_t dim, Metric metric, const DurableOptions& options) {
             py::gil_scoped_release free;
             if constexpr (std::is_same_v<Index, HnswIndex>) return Index::open_durable(dir, dim, metric, {}, Schema::dynamic(), options);
@@ -527,6 +612,335 @@ void bind_records(Class& c) {
         }, py::arg("dir"), py::arg("dim"), py::arg("metric"), py::arg("options") = DurableOptions{})
         .def("checkpoint", [](Index& x) { py::gil_scoped_release free; return x.checkpoint(); })
         .def_property_readonly("durable", &Index::durable);
+}
+
+/// One document's vectors: rows of `dim` values.
+FloatArray to_rows(const py::handle& obj, std::size_t dim) {
+    FloatArray a = to_matrix(obj, "vectors");
+    if (static_cast<std::size_t>(a.shape(1)) != dim) throw py::value_error("vectors of " + std::to_string(a.shape(1)) + " values, not " + std::to_string(dim));
+    return a;
+}
+
+/// What LogObserver has to say, kept until Python asks: the newest `capacity` lines.
+class EventLog : public Observer {
+public:
+    EventLog(double slow_search_ms, double slow_change_ms, std::size_t capacity) : capacity_(capacity), log_([this](const std::string& l) { keep(l); }, options(slow_search_ms, slow_change_ms)) {
+        if (capacity == 0) throw std::invalid_argument("EventLog: capacity must be at least 1");
+    }
+    void on_search(const SearchEvent& e) override { log_.on_search(e); }
+    void on_operation(const OperationEvent& e) override { log_.on_operation(e); }
+    std::vector<std::string> drain() {
+        const std::lock_guard<std::mutex> one(mutex_);
+        std::vector<std::string> out(std::make_move_iterator(lines_.begin()), std::make_move_iterator(lines_.end()));
+        lines_.clear();
+        return out;
+    }
+    std::uint64_t dropped() const {
+        const std::lock_guard<std::mutex> one(mutex_);
+        return dropped_;
+    }
+
+private:
+    static LogObserver::Options options(double search_ms, double change_ms) {
+        LogObserver::Options o;
+        if (!(search_ms >= 0) || !(change_ms >= 0)) throw std::invalid_argument("EventLog: times must not be negative");
+        o.slow_search = std::chrono::nanoseconds(static_cast<std::int64_t>(std::min(search_ms, 1e12) * 1e6));
+        o.slow_change = std::chrono::nanoseconds(static_cast<std::int64_t>(std::min(change_ms, 1e12) * 1e6));
+        return o;
+    }
+    void keep(const std::string& line) {
+        const std::lock_guard<std::mutex> one(mutex_);
+        if (lines_.size() == capacity_) lines_.pop_front(), ++dropped_;
+        lines_.push_back(line);
+    }
+    std::size_t capacity_;
+    mutable std::mutex mutex_;
+    std::deque<std::string> lines_;
+    std::uint64_t dropped_ = 0;
+    LogObserver log_;
+};
+
+/// Deletes without the GIL: what waits for other threads must not hold it.
+template <class X>
+struct WithoutGil {
+    void operator()(X* x) const {
+        py::gil_scoped_release free;
+        delete x;
+    }
+};
+
+Document document(const py::handle& vector, const py::handle& text, const py::handle& sparse, const py::handle& metadata,
+                   const py::handle& expires_at, const py::handle& vectors) {
+    Document d;
+    d.vectors = to_named(vectors);
+    if (!expires_at.is_none()) d.expires_at = to_int(expires_at);
+    if (!vector.is_none()) d.vector = to_vector(vector, "vector");
+    if (!text.is_none()) d.text = text.cast<std::string>();
+    d.sparse = to_sparse(sparse);
+    d.metadata = to_metadata(metadata);
+    return d;
+}
+
+/// Collections are held by shared_ptr (a Server shares them): a function must return one, as
+/// pybind11 would take a returned unique_ptr for a shared_ptr, without a word.
+std::shared_ptr<Collection> shared(std::unique_ptr<Collection> c) { return c; }
+
+/// The methods a Collection and one tenant's part of it share.
+template <class T, class Class>
+void bind_documents(Class& cls) {
+    cls.def("__len__", &T::size)
+        .def("__contains__", [](const T& c, const py::handle& id) {
+            if (py::isinstance<py::str>(id)) return c.contains(std::string_view(id.cast<std::string>()));
+            return c.contains(to_ids(id).at(0));
+        }, py::arg("id"))
+        .def("add", [](T& c, const py::handle& id, const py::handle& vector, const py::handle& text, const py::handle& sparse,
+                                  const py::handle& metadata, const py::handle& expires_at, const py::handle& vectors) {
+            const Document d = document(vector, text, sparse, metadata, expires_at, vectors);
+            if (py::isinstance<py::str>(id)) {
+                const std::string key = id.cast<std::string>();
+                py::gil_scoped_release free;
+                c.add(std::string_view(key), d);
+            } else {
+                const std::uint64_t n = to_ids(id).at(0);
+                py::gil_scoped_release free;
+                c.add(n, d);
+            }
+        }, py::arg("id"), py::arg("vector") = py::none(), py::arg("text") = py::none(), py::arg("sparse") = py::none(), py::arg("metadata") = py::none(),
+           py::arg("expires_at") = py::none(), py::arg("vectors") = py::none())
+        .def("upsert", [](T& c, const py::handle& id, const py::handle& vector, const py::handle& text, const py::handle& sparse,
+                                  const py::handle& metadata, const py::handle& expires_at, const py::handle& vectors) {
+            const Document d = document(vector, text, sparse, metadata, expires_at, vectors);
+            if (py::isinstance<py::str>(id)) {
+                const std::string key = id.cast<std::string>();
+                py::gil_scoped_release free;
+                return c.upsert(std::string_view(key), d);
+            } else {
+                const std::uint64_t n = to_ids(id).at(0);
+                py::gil_scoped_release free;
+                return c.upsert(n, d);
+            }
+        }, py::arg("id"), py::arg("vector") = py::none(), py::arg("text") = py::none(), py::arg("sparse") = py::none(), py::arg("metadata") = py::none(),
+           py::arg("expires_at") = py::none(), py::arg("vectors") = py::none())
+        .def("_upsert_many", [](T& c, const py::handle& ids, const py::handle& vectors, const py::handle& texts, const py::handle& sparse,
+                                const py::handle& metadata, const py::handle& named) {
+            // Converted first (under the GIL), then written without it.
+            const std::vector<std::uint64_t> id = to_ids(ids);
+            std::vector<Document> docs(id.size());
+            if (!vectors.is_none()) {
+                const FloatArray m = to_matrix(vectors, "vectors");
+                if (static_cast<std::size_t>(m.shape(0)) != id.size()) throw py::value_error("upsert_many: one vector per id required");
+                const std::size_t dim = static_cast<std::size_t>(m.shape(1));
+                for (std::size_t i = 0; i < id.size(); ++i) docs[i].vector.assign(m.data() + i * dim, m.data() + (i + 1) * dim);
+            }
+            auto each = [&](const py::handle& seq, const char* what, auto&& set) {
+                if (seq.is_none()) return;
+                std::size_t i = 0;
+                for (auto item : seq) {
+                    if (i >= id.size()) throw py::value_error(std::string("upsert_many: more ") + what + " than ids");
+                    set(docs[i++], item);
+                }
+                if (i != id.size()) throw py::value_error(std::string("upsert_many: one entry of ") + what + " per id required");
+            };
+            each(texts, "texts", [](Document& d, const py::handle& t) { if (!t.is_none()) d.text = py::str(t); });
+            each(sparse, "sparse vectors", [](Document& d, const py::handle& s) { d.sparse = to_sparse(s); });
+            each(metadata, "metadata", [](Document& d, const py::handle& md) { d.metadata = to_metadata(md); });
+            each(named, "named vectors", [](Document& d, const py::handle& v) { d.vectors = to_named(v); });
+            std::size_t added = 0;
+            py::gil_scoped_release free;
+            for (std::size_t i = 0; i < id.size(); ++i) added += c.upsert(id[i], docs[i]);
+            return added;
+        }, py::arg("ids"), py::arg("vectors") = py::none(), py::arg("texts") = py::none(), py::arg("sparse") = py::none(),
+           py::arg("metadata") = py::none(), py::arg("named") = py::none())
+        .def("_upsert_many_keyed", [](T& c, const std::vector<std::string>& keys, const py::handle& vectors, const py::handle& texts,
+                                              const py::handle& sparse, const py::handle& metadata, const py::handle& expires, const py::handle& named) {
+            // String keys and/or expiry times: one document at a time, converted first.
+            std::vector<Document> docs(keys.size());
+            const FloatArray m = vectors.is_none() ? FloatArray() : to_matrix(vectors, "vectors");
+            for (std::size_t i = 0; i < keys.size(); ++i) {
+                if (!vectors.is_none()) {
+                    if (static_cast<std::size_t>(m.shape(0)) != keys.size()) throw py::value_error("upsert_many: one vector per id required");
+                    const std::size_t dim = static_cast<std::size_t>(m.shape(1));
+                    docs[i].vector.assign(m.data() + i * dim, m.data() + (i + 1) * dim);
+                }
+            }
+            auto each = [&](const py::handle& seq, auto&& set) {
+                if (seq.is_none()) return;
+                std::size_t i = 0;
+                for (auto item : seq) {
+                    if (i >= keys.size()) throw py::value_error("upsert_many: more entries than ids");
+                    set(docs[i++], item);
+                }
+                if (i != keys.size()) throw py::value_error("upsert_many: one entry per id required");
+            };
+            each(texts, [](Document& d, const py::handle& t) { if (!t.is_none()) d.text = py::str(t); });
+            each(sparse, [](Document& d, const py::handle& s) { d.sparse = to_sparse(s); });
+            each(metadata, [](Document& d, const py::handle& md) { d.metadata = to_metadata(md); });
+            each(named, [](Document& d, const py::handle& v) { d.vectors = to_named(v); });
+            each(expires, [](Document& d, const py::handle& e) { if (!e.is_none()) d.expires_at = to_int(e); });
+            std::size_t added = 0;
+            py::gil_scoped_release free;
+            for (std::size_t i = 0; i < keys.size(); ++i) added += c.upsert(std::string_view(keys[i]), docs[i]);
+            return added;
+        }, py::arg("keys"), py::arg("vectors") = py::none(), py::arg("texts") = py::none(), py::arg("sparse") = py::none(),
+           py::arg("metadata") = py::none(), py::arg("expires_at") = py::none(), py::arg("named") = py::none())
+        .def("remove", [](T& c, const py::handle& ids) {
+            const std::vector<std::uint64_t> id = to_ids(ids);
+            py::gil_scoped_release free;
+            if constexpr (std::is_same_v<T, Collection>) {
+                return c.remove_batch(id);
+            } else {
+                std::size_t n = 0;
+                for (const std::uint64_t i : id) n += c.remove(i);
+                return n;
+            }
+        }, py::arg("ids"))
+        .def("_remove_key", [](T& c, const std::string& key) { py::gil_scoped_release free; return c.remove(std::string_view(key)); })
+        .def("_contains_key", [](const T& c, const std::string& key) { return c.contains(std::string_view(key)); })
+        .def("remove_where", [](T& c, const Filter& f) { py::gil_scoped_release free; return c.remove_where(f); }, py::arg("filter"))
+        .def("count_where", [](const T& c, const Filter& f) { py::gil_scoped_release free; return c.count_where(f); }, py::arg("filter"))
+        .def("set_metadata", [](T& c, std::uint64_t id, const py::handle& md) { const Metadata m = to_metadata(md); return c.set_metadata(id, m); },
+             py::arg("id"), py::arg("metadata"))
+        .def("get", [](const T& c, const py::handle& id, const std::vector<VectorField>& fields) -> py::object {
+            std::optional<DocumentRecord> r;
+            if (py::isinstance<py::str>(id)) {
+                const std::string key = id.cast<std::string>();
+                py::gil_scoped_release free;
+                r = c.get(std::string_view(key));
+            } else {
+                const std::uint64_t n = to_ids(id).at(0);
+                py::gil_scoped_release free;
+                r = c.get(n);
+            }
+            if (!r) return py::none();
+            return py::object(from_record(*r, fields));
+        }, py::arg("id"), py::arg("fields") = std::vector<VectorField>{})
+        .def("facets", [](const T& c, const py::object& fields, const std::optional<Filter>& filter) {
+            const std::vector<FacetRequest> requests = to_facet_requests(fields);
+            std::vector<FacetResult> out;
+            {
+                py::gil_scoped_release free;
+                out = c.facets(requests, filter);
+            }
+            return from_facets(out);
+        })
+        .def("scan", [](const T& c, const std::optional<Filter>& filter, std::size_t limit, const py::object& after,
+                        bool with_vectors, bool with_text, bool with_metadata, const std::vector<VectorField>& fields) {
+            CollectionScanOptions o;
+            o.filter = filter;
+            o.limit = limit;
+            if (!after.is_none()) o.after = to_ids(after).at(0);
+            o.with_vectors = with_vectors;
+            o.with_text = with_text;
+            o.with_metadata = with_metadata;
+            CollectionPage page;
+            {
+                py::gil_scoped_release free;
+                page = c.scan(o);
+            }
+            py::list docs;
+            for (const DocumentRecord& r : page.documents) docs.append(from_record(r, fields));
+            return py::make_tuple(docs, page.next ? py::object(py::int_(*page.next)) : py::none());
+        }, py::arg("filter") = py::none(), py::arg("limit") = 100, py::arg("after") = py::none(), py::arg("with_vectors") = true,
+           py::arg("with_text") = true, py::arg("with_metadata") = true, py::arg("fields") = std::vector<VectorField>{})
+        .def("_search", [](const T& c, const py::handle& vector, const py::handle& text, const py::handle& sparse, std::size_t k,
+                           std::optional<Filter> filter, Fusion fusion, double rrf_k, double vector_weight, double text_weight, double sparse_weight,
+                           std::size_t candidates, std::size_t ef, bool with_metadata, bool with_text, std::optional<double> timeout_s,
+                           const py::handle& modifiers, std::optional<double> diversity, const py::handle& group,
+                           const py::handle& examples, const py::handle& vectors, const std::map<std::string, double>& vector_weights,
+                           std::optional<double> target_recall, bool all_tenants) {
+            CollectionQuery q;
+            q.vectors = to_named(vectors);
+            if (!vector.is_none()) q.vector = to_vector(vector, "vector");
+            if (!text.is_none()) q.text = text.cast<std::string>();
+            q.sparse = to_sparse(sparse);
+            CollectionSearchOptions o;
+            o.filter = filter;
+            o.fusion = fusion;
+            o.rrf_k = rrf_k;
+            o.vector_weight = vector_weight;
+            o.text_weight = text_weight;
+            o.sparse_weight = sparse_weight;
+            o.candidates = candidates;
+            o.ef = ef;
+            o.with_metadata = with_metadata;
+            o.with_text = with_text;
+            o.modifiers = to_modifiers(modifiers);
+            o.diversity = diversity;
+            if (timeout_s) o.deadline = deadline_in(*timeout_s);
+            for (const auto& [name, w] : vector_weights) o.vector_weights[name] = w;
+            o.target_recall = target_recall;
+            o.all_tenants = all_tenants;
+            bool stopped = false;
+            o.stopped_early = &stopped;
+            // One conversion for search() and search_groups(): their hits stay alike.
+            auto to_dict = [&](const CollectionHit& h) {
+                py::dict d;
+                d["id"] = h.id;
+                d["score"] = h.score;
+                d["vector_rank"] = opt(h.vector_rank);
+                d["text_rank"] = opt(h.text_rank);
+                d["sparse_rank"] = opt(h.sparse_rank);
+                d["vector_distance"] = optf(h.vector_distance);
+                d["text_score"] = optf(h.text_score);
+                d["sparse_score"] = optf(h.sparse_score);
+                if (!q.vectors.empty()) {
+                    py::dict named;
+                    for (const auto& [name, found] : h.vectors) named[py::str(name)] = py::make_tuple(found.first, found.second);
+                    d["vectors"] = named;
+                }
+                if (h.base_score) d["base_score"] = *h.base_score;
+                if (h.key) d["key"] = *h.key;
+                if (with_metadata) d["metadata"] = h.metadata ? py::object(from_metadata(*h.metadata)) : py::none();
+                if (with_text) d["text"] = h.text ? py::object(py::str(*h.text)) : py::none();
+                return d;
+            };
+            py::list out;
+            if (!examples.is_none()) {  // recommend: (positive, negative), each item an ID or a string key
+                auto ids = [&c](const py::handle& list) {
+                    std::vector<std::uint64_t> v;
+                    for (const py::handle x : list) v.push_back(py::isinstance<py::str>(x) ? c.id_of(x.cast<std::string>()) : x.cast<std::uint64_t>());
+                    return v;
+                };
+                const auto pair = examples.cast<py::tuple>();
+                const Recommend r{ids(pair[0]), ids(pair[1])};
+                std::vector<CollectionHit> hits;
+                {
+                    py::gil_scoped_release free;
+                    hits = c.recommend(r, k, o);
+                }
+                for (const CollectionHit& h : hits) out.append(to_dict(h));
+                return py::make_tuple(out, stopped);
+            }
+            if (!group.is_none()) {  // search_groups: (field, groups, per_group, max_candidates)
+                const auto t = group.cast<std::tuple<std::string, std::size_t, std::size_t, std::size_t>>();
+                const GroupBy g{std::get<0>(t), std::get<1>(t), std::get<2>(t), std::get<3>(t)};
+                std::vector<CollectionGroup> groups;
+                {
+                    py::gil_scoped_release free;
+                    groups = c.search_groups(q, g, o);
+                }
+                for (const CollectionGroup& grp : groups) {
+                    py::dict d;
+                    d["value"] = value_to_py(grp.value);
+                    py::list hits;
+                    for (const CollectionHit& h : grp.hits) hits.append(to_dict(h));
+                    d["hits"] = hits;
+                    out.append(d);
+                }
+                return py::make_tuple(out, stopped);
+            }
+            std::vector<CollectionHit> hits;
+            {
+                py::gil_scoped_release free;
+                hits = c.search(q, k, o);
+            }
+            for (const CollectionHit& h : hits) out.append(to_dict(h));
+            return py::make_tuple(out, stopped);
+        }, py::arg("vector"), py::arg("text"), py::arg("sparse"), py::arg("k"), py::arg("filter"), py::arg("fusion"), py::arg("rrf_k"),
+           py::arg("vector_weight"), py::arg("text_weight"), py::arg("sparse_weight"), py::arg("candidates"), py::arg("ef"), py::arg("with_metadata"),
+           py::arg("with_text"), py::arg("timeout"), py::arg("modifiers") = py::none(), py::arg("diversity") = py::none(), py::arg("group") = py::none(),
+           py::arg("examples") = py::none(), py::arg("vectors") = py::none(), py::arg("vector_weights") = std::map<std::string, double>{},
+           py::arg("target_recall") = py::none(), py::arg("all_tenants") = false);
 }
 
 }  // namespace
@@ -574,7 +988,7 @@ PYBIND11_MODULE(_core, m) {
             const py::object a = plain(lo), b = plain(hi);
             auto number = [](const py::object& v) { return !py::isinstance<py::bool_>(v) && (py::isinstance<py::int_>(v) || py::isinstance<py::float_>(v)); };
             if (!number(a) || !number(b)) throw py::type_error("between: expected two numbers");
-            if (py::isinstance<py::int_>(a) && py::isinstance<py::int_>(b)) return Filter::between(f, a.cast<std::int64_t>(), b.cast<std::int64_t>());
+            if (py::isinstance<py::int_>(a) && py::isinstance<py::int_>(b)) return Filter::between(f, to_int(a), to_int(b));
             return Filter::between(f, a.cast<double>(), b.cast<double>());
         }, py::arg("field"), py::arg("low"), py::arg("high"))
         .def_static("in_", &filter_in, py::arg("field"), py::arg("values"))
@@ -613,6 +1027,7 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("ef_construction", &HnswParams::ef_construction)
         .def_readwrite("seed", &HnswParams::seed)
         .def_readwrite("repair_on_remove", &HnswParams::repair_on_remove)
+        .def_readwrite("colocate_links", &HnswParams::colocate_links)
         .def_readwrite("quantization", &HnswParams::quantization);
     py::class_<IvfParams>(m, "IvfParams")
         .def(py::init<>())
@@ -672,9 +1087,10 @@ PYBIND11_MODULE(_core, m) {
          }), py::arg("dim"), py::arg("metric") = Metric::Cosine, py::arg("params") = HnswParams{}, py::arg("schema") = py::none(),
          py::arg("strict") = false)
         .def("_search", [](const HnswIndex& x, const py::handle& query, std::size_t k, std::size_t ef, std::optional<Filter> filter, Strategy strategy,
-                           const py::handle& modifiers, std::optional<double> diversity) {
+                           const py::handle& modifiers, std::optional<double> diversity, std::optional<double> target_recall, Seconds timeout) {
             const std::vector<float> q = to_vector(query, "query");
-            SearchOptions o = search_options(filter, strategy);
+            SearchOptions o = search_options(filter, strategy, target_recall);
+            if (timeout) o.deadline = deadline_in(*timeout);
             o.modifiers = to_modifiers(modifiers);
             o.diversity = diversity;
             std::vector<SearchResult> r;
@@ -684,18 +1100,19 @@ PYBIND11_MODULE(_core, m) {
             }
             return o.modifiers || o.diversity ? scored_1d(r) : results_1d(r);
         }, py::arg("query"), py::arg("k") = 10, py::arg("ef") = 64, py::arg("filter") = py::none(), py::arg("strategy") = Strategy::Auto,
-           py::arg("modifiers") = py::none(), py::arg("diversity") = py::none(),
+           py::arg("modifiers") = py::none(), py::arg("diversity") = py::none(), py::arg("target_recall") = py::none(), py::arg("timeout") = py::none(),
            "Returns (ids, distances): NumPy arrays, closest first.")
         .def("search_batch", [](const HnswIndex& x, const py::handle& queries, std::size_t k, std::size_t ef, std::optional<Filter> filter,
-                                std::size_t threads) {
+                                std::size_t threads, std::optional<double> target_recall) {
             const FloatArray q = to_matrix(queries, "queries");
             std::vector<std::vector<SearchResult>> r;
             {
                 py::gil_scoped_release free;
-                r = x.search_batch(std::span<const float>(q.data(), static_cast<std::size_t>(q.size())), k, ef, threads, search_options(filter, Strategy::Auto));
+                r = x.search_batch(std::span<const float>(q.data(), static_cast<std::size_t>(q.size())), k, ef, threads, search_options(filter, Strategy::Auto, target_recall));
             }
             return results_2d(r, k);
         }, py::arg("queries"), py::arg("k") = 10, py::arg("ef") = 64, py::arg("filter") = py::none(), py::arg("threads") = 0,
+           py::arg("target_recall") = py::none(),
            "Returns (ids, distances) of shape (n, k), padded with MISSING_ID and inf.")
         .def("search_by_id", [](const HnswIndex& x, std::uint64_t id, std::size_t k, std::size_t ef, std::optional<Filter> filter) -> py::object {
             std::optional<std::vector<SearchResult>> r;
@@ -720,6 +1137,28 @@ PYBIND11_MODULE(_core, m) {
         .def("compact", [](HnswIndex& x) { py::gil_scoped_release free; return x.compact().reclaimed; })
         .def("reorder", [](HnswIndex& x) { py::gil_scoped_release free; return x.reorder().kept; },
              "Opt-in: stores neighbors near each other for faster searches (same results). Returns the nodes kept.")
+        .def("colocate_links", [](HnswIndex& x, bool on) { py::gil_scoped_release free; x.colocate_links(on); }, py::arg("on") = true,
+             "Opt-in: keeps each vector's nearest links right after it in memory (same results). Not with a codec.")
+        .def("tune_ef", [](const HnswIndex& x, std::size_t k, const py::handle& queries, std::size_t sample, std::uint64_t seed) {
+            const FloatArray q = queries.is_none() ? FloatArray() : to_matrix(queries, "queries");
+            TuneOptions o;
+            o.sample = sample;
+            o.seed = seed;
+            EfCurve c;
+            {
+                py::gil_scoped_release free;
+                c = x.tune_ef(k, queries_of(q), o);
+            }
+            py::list points;
+            for (const EfCurve::Point& p : c.points) points.append(py::make_tuple(p.ef, p.recall));
+            py::dict d;
+            d["k"] = c.k;
+            d["queries"] = c.queries;
+            d["exact_truth"] = c.exact_truth;
+            d["points"] = points;
+            return d;
+        }, py::arg("k") = 10, py::arg("queries") = py::none(), py::arg("sample") = 100, py::arg("seed") = 1,
+           "Measures what each ef finds, for searches with target_recall: {'k', 'queries', 'exact_truth', 'points': [(ef, recall), ...]}.")
         .def("rebuild", [](HnswIndex& x) { py::gil_scoped_release free; return x.rebuild().kept; });
     bind_records<HnswIndex>(hnsw);
 
@@ -730,9 +1169,11 @@ PYBIND11_MODULE(_core, m) {
          }), py::arg("dim"), py::arg("metric") = Metric::Cosine, py::arg("schema") = py::none(), py::arg("strict") = false,
          py::arg("quantization") = QuantizationParams{}, py::arg("ivf") = IvfParams{})
         .def("_search", [](const FlatIndex& x, const py::handle& query, std::size_t k, std::optional<Filter> filter, const py::handle& modifiers,
-                           std::optional<double> diversity) {
+                           std::optional<double> diversity, std::size_t probes, Seconds timeout) {
             const std::vector<float> q = to_vector(query, "query");
             SearchOptions o = search_options(filter, Strategy::Auto);
+            o.probes = probes;
+            if (timeout) o.deadline = deadline_in(*timeout);
             o.modifiers = to_modifiers(modifiers);
             o.diversity = diversity;
             std::vector<SearchResult> r;
@@ -741,7 +1182,8 @@ PYBIND11_MODULE(_core, m) {
                 r = x.search(q, k, o);
             }
             return o.modifiers || o.diversity ? scored_1d(r) : results_1d(r);
-        }, py::arg("query"), py::arg("k") = 10, py::arg("filter") = py::none(), py::arg("modifiers") = py::none(), py::arg("diversity") = py::none())
+        }, py::arg("query"), py::arg("k") = 10, py::arg("filter") = py::none(), py::arg("modifiers") = py::none(), py::arg("diversity") = py::none(),
+           py::arg("probes") = 0, py::arg("timeout") = py::none())
         .def("search_batch", [](const FlatIndex& x, const py::handle& queries, std::size_t k, std::optional<Filter> filter, std::size_t threads) {
             const FloatArray q = to_matrix(queries, "queries");
             std::vector<std::vector<SearchResult>> r;
@@ -755,6 +1197,14 @@ PYBIND11_MODULE(_core, m) {
     bind_records<FlatIndex>(flat);
 
     // ------------------------------------------------------------ Collection
+    py::class_<VectorField>(m, "VectorField", "A named vector of a collection's documents (multi: any number per document, compared by MaxSim).")
+        .def(py::init([](std::string name, std::size_t dim, Metric metric, bool multi, const HnswParams& hnsw_params) { return VectorField{std::move(name), dim, metric, multi, hnsw_params}; }),
+             py::arg("name"), py::arg("dim"), py::arg("metric") = Metric::Cosine, py::arg("multi") = false, py::arg("hnsw") = HnswParams{})
+        .def_readwrite("name", &VectorField::name)
+        .def_readwrite("dim", &VectorField::dim)
+        .def_readwrite("metric", &VectorField::metric)
+        .def_readwrite("multi", &VectorField::multi)
+        .def_readwrite("hnsw", &VectorField::hnsw);
     py::class_<CollectionOptions>(m, "CollectionOptions")
         .def(py::init<>())
         .def_static("preset", &CollectionOptions::preset, py::arg("dim"), py::arg("preset") = Preset::Balanced, py::arg("expected_size") = 100000)
@@ -771,124 +1221,16 @@ PYBIND11_MODULE(_core, m) {
         .def_property("ttl_enabled", [](const CollectionOptions& o) { return o.ttl.enabled; }, [](CollectionOptions& o, bool v) { o.ttl.enabled = v; })
         .def_property("ttl_default_ms", [](const CollectionOptions& o) { return o.ttl.default_ms; }, [](CollectionOptions& o, std::int64_t v) { o.ttl.default_ms = v; })
         .def_readwrite("string_ids", &CollectionOptions::string_ids)
+        .def_readwrite("vectors", &CollectionOptions::vectors)
+        .def_readwrite("tenant_field", &CollectionOptions::tenant_field)
         .def("set_schema", [](CollectionOptions& o, const py::handle& fields, bool strict) { o.schema = to_schema(fields, strict); },
              py::arg("fields"), py::arg("strict") = false);
 
-    auto document = [](const py::handle& vector, const py::handle& text, const py::handle& sparse, const py::handle& metadata,
-                       const py::handle& expires_at = py::none()) {
-        Document d;
-        if (!expires_at.is_none()) d.expires_at = expires_at.cast<std::int64_t>();
-        if (!vector.is_none()) d.vector = to_vector(vector, "vector");
-        if (!text.is_none()) d.text = text.cast<std::string>();
-        d.sparse = to_sparse(sparse);
-        d.metadata = to_metadata(metadata);
-        return d;
-    };
-    py::class_<Collection>(m, "Collection", "Documents (vector, text, sparse vector, metadata) under one ID space, with hybrid search.")
-        .def(py::init<CollectionOptions>(), py::arg("options"))
-        .def_static("open", [](const std::string& dir, const CollectionOptions& o) { py::gil_scoped_release free; return Collection::open(dir, o); },
+    py::class_<Collection, std::shared_ptr<Collection>> collection(m, "Collection", "Documents (vector, text, sparse vector, metadata) under one ID space, with hybrid search.");
+    collection.def(py::init<CollectionOptions>(), py::arg("options"))
+        .def_static("open", [](const std::string& dir, const CollectionOptions& o) { py::gil_scoped_release free; return shared(Collection::open(dir, o)); },
                     py::arg("dir"), py::arg("options"))
-        .def("__len__", &Collection::size)
-        .def("__contains__", [](const Collection& c, const py::handle& id) {
-            if (py::isinstance<py::str>(id)) return c.contains(std::string_view(id.cast<std::string>()));
-            return c.contains(to_ids(id).at(0));
-        }, py::arg("id"))
-        .def("add", [document](Collection& c, const py::handle& id, const py::handle& vector, const py::handle& text, const py::handle& sparse,
-                                  const py::handle& metadata, const py::handle& expires_at) {
-            const Document d = document(vector, text, sparse, metadata, expires_at);
-            if (py::isinstance<py::str>(id)) {
-                const std::string key = id.cast<std::string>();
-                py::gil_scoped_release free;
-                c.add(std::string_view(key), d);
-            } else {
-                const std::uint64_t n = to_ids(id).at(0);
-                py::gil_scoped_release free;
-                c.add(n, d);
-            }
-        }, py::arg("id"), py::arg("vector") = py::none(), py::arg("text") = py::none(), py::arg("sparse") = py::none(), py::arg("metadata") = py::none(),
-           py::arg("expires_at") = py::none())
-        .def("upsert", [document](Collection& c, const py::handle& id, const py::handle& vector, const py::handle& text, const py::handle& sparse,
-                                  const py::handle& metadata, const py::handle& expires_at) {
-            const Document d = document(vector, text, sparse, metadata, expires_at);
-            if (py::isinstance<py::str>(id)) {
-                const std::string key = id.cast<std::string>();
-                py::gil_scoped_release free;
-                return c.upsert(std::string_view(key), d);
-            } else {
-                const std::uint64_t n = to_ids(id).at(0);
-                py::gil_scoped_release free;
-                return c.upsert(n, d);
-            }
-        }, py::arg("id"), py::arg("vector") = py::none(), py::arg("text") = py::none(), py::arg("sparse") = py::none(), py::arg("metadata") = py::none(),
-           py::arg("expires_at") = py::none())
-        .def("_upsert_many", [](Collection& c, const py::handle& ids, const py::handle& vectors, const py::handle& texts, const py::handle& sparse,
-                                const py::handle& metadata) {
-            // Converted first (under the GIL), then written without it.
-            const std::vector<std::uint64_t> id = to_ids(ids);
-            std::vector<Document> docs(id.size());
-            if (!vectors.is_none()) {
-                const FloatArray m = to_matrix(vectors, "vectors");
-                if (static_cast<std::size_t>(m.shape(0)) != id.size()) throw py::value_error("upsert_many: one vector per id required");
-                const std::size_t dim = static_cast<std::size_t>(m.shape(1));
-                for (std::size_t i = 0; i < id.size(); ++i) docs[i].vector.assign(m.data() + i * dim, m.data() + (i + 1) * dim);
-            }
-            auto each = [&](const py::handle& seq, const char* what, auto&& set) {
-                if (seq.is_none()) return;
-                std::size_t i = 0;
-                for (auto item : seq) {
-                    if (i >= id.size()) throw py::value_error(std::string("upsert_many: more ") + what + " than ids");
-                    set(docs[i++], item);
-                }
-                if (i != id.size()) throw py::value_error(std::string("upsert_many: one entry of ") + what + " per id required");
-            };
-            each(texts, "texts", [](Document& d, const py::handle& t) { if (!t.is_none()) d.text = py::str(t); });
-            each(sparse, "sparse vectors", [](Document& d, const py::handle& s) { d.sparse = to_sparse(s); });
-            each(metadata, "metadata", [](Document& d, const py::handle& md) { d.metadata = to_metadata(md); });
-            std::size_t added = 0;
-            py::gil_scoped_release free;
-            for (std::size_t i = 0; i < id.size(); ++i) added += c.upsert(id[i], docs[i]);
-            return added;
-        }, py::arg("ids"), py::arg("vectors") = py::none(), py::arg("texts") = py::none(), py::arg("sparse") = py::none(),
-           py::arg("metadata") = py::none())
-        .def("_upsert_many_keyed", [document](Collection& c, const std::vector<std::string>& keys, const py::handle& vectors, const py::handle& texts,
-                                              const py::handle& sparse, const py::handle& metadata, const py::handle& expires) {
-            // String keys and/or expiry times: one document at a time, converted first.
-            std::vector<Document> docs(keys.size());
-            const FloatArray m = vectors.is_none() ? FloatArray() : to_matrix(vectors, "vectors");
-            for (std::size_t i = 0; i < keys.size(); ++i) {
-                if (!vectors.is_none()) {
-                    if (static_cast<std::size_t>(m.shape(0)) != keys.size()) throw py::value_error("upsert_many: one vector per id required");
-                    const std::size_t dim = static_cast<std::size_t>(m.shape(1));
-                    docs[i].vector.assign(m.data() + i * dim, m.data() + (i + 1) * dim);
-                }
-            }
-            auto each = [&](const py::handle& seq, auto&& set) {
-                if (seq.is_none()) return;
-                std::size_t i = 0;
-                for (auto item : seq) {
-                    if (i >= keys.size()) throw py::value_error("upsert_many: more entries than ids");
-                    set(docs[i++], item);
-                }
-                if (i != keys.size()) throw py::value_error("upsert_many: one entry per id required");
-            };
-            each(texts, [](Document& d, const py::handle& t) { if (!t.is_none()) d.text = py::str(t); });
-            each(sparse, [](Document& d, const py::handle& s) { d.sparse = to_sparse(s); });
-            each(metadata, [](Document& d, const py::handle& md) { d.metadata = to_metadata(md); });
-            each(expires, [](Document& d, const py::handle& e) { if (!e.is_none()) d.expires_at = e.cast<std::int64_t>(); });
-            std::size_t added = 0;
-            py::gil_scoped_release free;
-            for (std::size_t i = 0; i < keys.size(); ++i) added += c.upsert(std::string_view(keys[i]), docs[i]);
-            return added;
-        }, py::arg("keys"), py::arg("vectors") = py::none(), py::arg("texts") = py::none(), py::arg("sparse") = py::none(),
-           py::arg("metadata") = py::none(), py::arg("expires_at") = py::none())
-        .def("remove", [](Collection& c, const py::handle& ids) {
-            const std::vector<std::uint64_t> id = to_ids(ids);
-            py::gil_scoped_release free;
-            return c.remove_batch(id);
-        }, py::arg("ids"))
         .def("remove_expired", [](Collection& c) { py::gil_scoped_release free; return c.remove_expired(); })
-        .def("_remove_key", [](Collection& c, const std::string& key) { py::gil_scoped_release free; return c.remove(std::string_view(key)); })
-        .def("_contains_key", [](const Collection& c, const std::string& key) { return c.contains(std::string_view(key)); })
         .def_static("id_of", [](const std::string& key) { return Collection::id_of(key); }, py::arg("key"))
         .def("_set_metadata_key", [](Collection& c, const std::string& key, const py::handle& md) {
             const Metadata m = to_metadata(md);
@@ -898,35 +1240,8 @@ PYBIND11_MODULE(_core, m) {
             c.set_ttl(TtlOptions{ttl, default_ms});
             c.set_string_ids(string_ids);
         }, py::arg("ttl"), py::arg("default_ms"), py::arg("string_ids"))
-        .def("remove_where", [](Collection& c, const Filter& f) { py::gil_scoped_release free; return c.remove_where(f); }, py::arg("filter"))
-        .def("count_where", [](const Collection& c, const Filter& f) { py::gil_scoped_release free; return c.count_where(f); }, py::arg("filter"))
-        .def("set_metadata", [](Collection& c, std::uint64_t id, const py::handle& md) { const Metadata m = to_metadata(md); return c.set_metadata(id, m); },
-             py::arg("id"), py::arg("metadata"))
         .def("set_metadata_where", [](Collection& c, const Filter& f, const py::handle& md) { const Metadata m = to_metadata(md); return c.set_metadata_where(f, m); },
              py::arg("filter"), py::arg("changes"))
-        .def("get", [](const Collection& c, const py::handle& id) -> py::object {
-            std::optional<DocumentRecord> r;
-            if (py::isinstance<py::str>(id)) {
-                const std::string key = id.cast<std::string>();
-                py::gil_scoped_release free;
-                r = c.get(std::string_view(key));
-            } else {
-                const std::uint64_t n = to_ids(id).at(0);
-                py::gil_scoped_release free;
-                r = c.get(n);
-            }
-            if (!r) return py::none();
-            return py::object(from_record(*r));
-        }, py::arg("id"))
-        .def("facets", [](const Collection& c, const py::object& fields, const std::optional<Filter>& filter) {
-            const std::vector<FacetRequest> requests = to_facet_requests(fields);
-            std::vector<FacetResult> out;
-            {
-                py::gil_scoped_release free;
-                out = c.facets(requests, filter);
-            }
-            return from_facets(out);
-        })
         .def("facets_for", [](const Collection& c, const py::object& ids, const py::object& fields) {
             const std::vector<std::uint64_t> wanted = to_ids(ids);
             const std::vector<FacetRequest> requests = to_facet_requests(fields);
@@ -943,113 +1258,6 @@ PYBIND11_MODULE(_core, m) {
         }, py::arg("field"))
         .def("schema", [](const Collection& c) { return from_schema(c.schema()); })
         .def("payload_indexes", &Collection::payload_indexes)
-        .def("scan", [](const Collection& c, const std::optional<Filter>& filter, std::size_t limit, const py::object& after,
-                        bool with_vectors, bool with_text, bool with_metadata) {
-            CollectionScanOptions o;
-            o.filter = filter;
-            o.limit = limit;
-            if (!after.is_none()) o.after = to_ids(after).at(0);
-            o.with_vectors = with_vectors;
-            o.with_text = with_text;
-            o.with_metadata = with_metadata;
-            CollectionPage page;
-            {
-                py::gil_scoped_release free;
-                page = c.scan(o);
-            }
-            py::list docs;
-            for (const DocumentRecord& r : page.documents) docs.append(from_record(r));
-            return py::make_tuple(docs, page.next ? py::object(py::int_(*page.next)) : py::none());
-        }, py::arg("filter") = py::none(), py::arg("limit") = 100, py::arg("after") = py::none(), py::arg("with_vectors") = true,
-           py::arg("with_text") = true, py::arg("with_metadata") = true)
-        .def("_search", [](const Collection& c, const py::handle& vector, const py::handle& text, const py::handle& sparse, std::size_t k,
-                           std::optional<Filter> filter, Fusion fusion, double rrf_k, double vector_weight, double text_weight, double sparse_weight,
-                           std::size_t candidates, std::size_t ef, bool with_metadata, bool with_text, std::optional<double> timeout_s,
-                           const py::handle& modifiers, std::optional<double> diversity, const py::handle& group,
-                           const py::handle& examples) {
-            CollectionQuery q;
-            if (!vector.is_none()) q.vector = to_vector(vector, "vector");
-            if (!text.is_none()) q.text = text.cast<std::string>();
-            q.sparse = to_sparse(sparse);
-            CollectionSearchOptions o;
-            o.filter = filter;
-            o.fusion = fusion;
-            o.rrf_k = rrf_k;
-            o.vector_weight = vector_weight;
-            o.text_weight = text_weight;
-            o.sparse_weight = sparse_weight;
-            o.candidates = candidates;
-            o.ef = ef;
-            o.with_metadata = with_metadata;
-            o.with_text = with_text;
-            o.modifiers = to_modifiers(modifiers);
-            o.diversity = diversity;
-            if (timeout_s) o.deadline = std::chrono::steady_clock::now() + std::chrono::duration_cast<std::chrono::steady_clock::duration>(std::chrono::duration<double>(*timeout_s));
-            bool stopped = false;
-            o.stopped_early = &stopped;
-            // One conversion for search() and search_groups(): their hits stay alike.
-            auto to_dict = [&](const CollectionHit& h) {
-                py::dict d;
-                d["id"] = h.id;
-                d["score"] = h.score;
-                d["vector_rank"] = opt(h.vector_rank);
-                d["text_rank"] = opt(h.text_rank);
-                d["sparse_rank"] = opt(h.sparse_rank);
-                d["vector_distance"] = optf(h.vector_distance);
-                d["text_score"] = optf(h.text_score);
-                d["sparse_score"] = optf(h.sparse_score);
-                if (h.base_score) d["base_score"] = *h.base_score;
-                if (h.key) d["key"] = *h.key;
-                if (with_metadata) d["metadata"] = h.metadata ? py::object(from_metadata(*h.metadata)) : py::none();
-                if (with_text) d["text"] = h.text ? py::object(py::str(*h.text)) : py::none();
-                return d;
-            };
-            py::list out;
-            if (!examples.is_none()) {  // recommend: (positive, negative), each item an ID or a string key
-                auto ids = [](const py::handle& list) {
-                    std::vector<std::uint64_t> v;
-                    for (const py::handle x : list) v.push_back(py::isinstance<py::str>(x) ? Collection::id_of(x.cast<std::string>()) : x.cast<std::uint64_t>());
-                    return v;
-                };
-                const auto pair = examples.cast<py::tuple>();
-                const Recommend r{ids(pair[0]), ids(pair[1])};
-                std::vector<CollectionHit> hits;
-                {
-                    py::gil_scoped_release free;
-                    hits = c.recommend(r, k, o);
-                }
-                for (const CollectionHit& h : hits) out.append(to_dict(h));
-                return py::make_tuple(out, stopped);
-            }
-            if (!group.is_none()) {  // search_groups: (field, groups, per_group, max_candidates)
-                const auto t = group.cast<std::tuple<std::string, std::size_t, std::size_t, std::size_t>>();
-                const GroupBy g{std::get<0>(t), std::get<1>(t), std::get<2>(t), std::get<3>(t)};
-                std::vector<CollectionGroup> groups;
-                {
-                    py::gil_scoped_release free;
-                    groups = c.search_groups(q, g, o);
-                }
-                for (const CollectionGroup& grp : groups) {
-                    py::dict d;
-                    d["value"] = value_to_py(grp.value);
-                    py::list hits;
-                    for (const CollectionHit& h : grp.hits) hits.append(to_dict(h));
-                    d["hits"] = hits;
-                    out.append(d);
-                }
-                return py::make_tuple(out, stopped);
-            }
-            std::vector<CollectionHit> hits;
-            {
-                py::gil_scoped_release free;
-                hits = c.search(q, k, o);
-            }
-            for (const CollectionHit& h : hits) out.append(to_dict(h));
-            return py::make_tuple(out, stopped);
-        }, py::arg("vector"), py::arg("text"), py::arg("sparse"), py::arg("k"), py::arg("filter"), py::arg("fusion"), py::arg("rrf_k"),
-           py::arg("vector_weight"), py::arg("text_weight"), py::arg("sparse_weight"), py::arg("candidates"), py::arg("ef"), py::arg("with_metadata"),
-           py::arg("with_text"), py::arg("timeout"), py::arg("modifiers") = py::none(), py::arg("diversity") = py::none(), py::arg("group") = py::none(),
-           py::arg("examples") = py::none())
         .def("checkpoint", [](Collection& c) { py::gil_scoped_release free; return c.checkpoint(); })
         .def_property_readonly("durable", &Collection::durable)
         .def("maintain", [](Collection& c, long long budget_ms) {
@@ -1074,5 +1282,186 @@ PYBIND11_MODULE(_core, m) {
         })
         .def_property_readonly("options", &Collection::options)
         .def("save", [](const Collection& c, const std::string& path) { py::gil_scoped_release free; c.save(path); }, py::arg("path"))
-        .def_static("load", [](const std::string& path) { py::gil_scoped_release free; return Collection::load(path); }, py::arg("path"));
+        .def("rebuild", [](Collection& c, bool retrain) {
+            RebuildOptions o;
+            o.retrain = retrain;
+            RebuildStats r;
+            {
+                py::gil_scoped_release free;
+                r = c.rebuild(o);
+            }
+            return py::make_tuple(r.kept, r.reclaimed);
+        }, py::arg("retrain") = true)
+        .def("unsynced_log_bytes", &Collection::unsynced_log_bytes)
+        .def("_observe", [](Collection& c, std::shared_ptr<Observer> o, const std::string& name, std::size_t recall_every) { c.observe(std::move(o), {name, recall_every}); })
+        .def("_tenant", [](Collection& c, const std::string& name) { return c.tenant(name); }, py::keep_alive<0, 1>(), py::arg("name"))
+        .def("tenants", [](const Collection& c) {
+            std::vector<TenantInfo> all;
+            {
+                py::gil_scoped_release free;
+                all = c.tenants();
+            }
+            py::dict d;
+            for (const TenantInfo& i : all) d[py::str(i.name)] = i.documents;
+            return d;
+        })
+        .def_static("load", [](const std::string& path) { py::gil_scoped_release free; return shared(Collection::load(path)); }, py::arg("path"));
+    bind_documents<Collection>(collection);
+    py::class_<CollectionTenant> tenant(m, "CollectionTenant", "One tenant's documents of a collection.");
+    tenant.def_property_readonly("name", &CollectionTenant::name)
+        .def("clear", [](CollectionTenant& c) { py::gil_scoped_release free; return c.clear(); })
+        .def("id_of", [](const CollectionTenant& c, const std::string& key) { return c.id_of(key); }, py::arg("key"));
+    bind_documents<CollectionTenant>(tenant);
+
+    // ------------------------------------------------------------ MultiVectorIndex
+    py::class_<MultiVectorIndex>(m, "MultiVectorIndex", "Documents of many vectors each (one per token, as ColBERT gives), found by MaxSim.")
+        .def(py::init([](std::size_t dim, Metric metric, const HnswParams& params) { return std::make_unique<MultiVectorIndex>(dim, metric, params); }), py::arg("dim"), py::arg("metric") = Metric::Cosine,
+             py::arg("params") = HnswParams{})
+        .def("__len__", &MultiVectorIndex::size)
+        .def("__contains__", &MultiVectorIndex::contains, py::arg("id"))
+        .def_property_readonly("vectors", &MultiVectorIndex::vectors, "How many vectors all documents have together.")
+        .def_property_readonly("dim", &MultiVectorIndex::dim)
+        .def_property_readonly("metric", &MultiVectorIndex::metric)
+        .def("_add", [](MultiVectorIndex& x, std::uint64_t id, const py::handle& vectors) {
+            const FloatArray a = to_rows(vectors, x.dim());
+            py::gil_scoped_release free;
+            x.add(id, queries_of(a));
+        }, py::arg("id"), py::arg("vectors"))
+        .def("upsert", [](MultiVectorIndex& x, std::uint64_t id, const py::handle& vectors) {
+            const FloatArray a = to_rows(vectors, x.dim());
+            py::gil_scoped_release free;
+            return x.upsert(id, queries_of(a));
+        }, py::arg("id"), py::arg("vectors"), "Adds or replaces a document; True if added.")
+        .def("_add_many", [](MultiVectorIndex& x, const py::handle& ids, const py::handle& documents, std::size_t threads) {
+            const std::vector<std::uint64_t> id = to_ids(ids);
+            std::vector<std::size_t> counts;
+            std::vector<float> all;
+            for (const py::handle d : documents) {
+                const FloatArray a = to_rows(d, x.dim());
+                counts.push_back(static_cast<std::size_t>(a.shape(0)));
+                all.insert(all.end(), a.data(), a.data() + a.size());
+            }
+            if (counts.size() != id.size()) throw py::value_error("add: " + std::to_string(id.size()) + " ids for " + std::to_string(counts.size()) + " documents");
+            py::gil_scoped_release free;
+            x.add_batch(id, counts, all, threads);
+        }, py::arg("ids"), py::arg("documents"), py::arg("threads") = 0)
+        .def("remove", [](MultiVectorIndex& x, const py::handle& ids) {
+            const std::vector<std::uint64_t> id = to_ids(ids);
+            std::size_t n = 0;
+            py::gil_scoped_release free;
+            for (const std::uint64_t i : id) n += x.remove(i);
+            return n;
+        }, py::arg("ids"), "Removes one ID or many; returns how many were stored.")
+        .def("get", [](const MultiVectorIndex& x, std::uint64_t id) -> py::object {
+            const auto v = x.get(id);
+            return v ? rows_to_py(*v, x.dim()) : py::none();
+        }, py::arg("id"), "Its vectors, as an array (n, dim); None if there is no such document.")
+        .def("ids", &MultiVectorIndex::ids)
+        .def("search", [](const MultiVectorIndex& x, const py::handle& query, std::size_t k, std::size_t per_vector, std::size_t ef, std::size_t rescore, Seconds timeout) {
+            const FloatArray q = to_rows(query, x.dim());
+            SearchOptions o;
+            if (timeout) o.deadline = deadline_in(*timeout);
+            std::vector<SearchResult> r;
+            {
+                py::gil_scoped_release free;
+                r = x.search(queries_of(q), k, o, MaxSimOptions{per_vector, ef, rescore});
+            }
+            return results_1d(r);
+        }, py::arg("query"), py::arg("k") = 10, py::arg("per_vector") = 0, py::arg("ef") = 0, py::arg("rescore") = 0, py::arg("timeout") = py::none(),
+           "The documents with the highest MaxSim: (ids, distances), closest first; see maxsim_distance().")
+        .def("upkeep", [](MultiVectorIndex& x) { py::gil_scoped_release free; return x.upkeep().nodes_repaired; })
+        .def("rebuild", [](MultiVectorIndex& x) { py::gil_scoped_release free; return x.rebuild().kept; })
+        .def("health", [](const MultiVectorIndex& x, std::size_t recall_sample) {
+            HealthOptions o;
+            o.recall_sample = recall_sample;
+            HealthReport h;
+            {
+                py::gil_scoped_release free;
+                h = x.index().health(o);
+            }
+            return health_dict(h);
+        }, py::arg("recall_sample") = 100)
+        .def("save", [](const MultiVectorIndex& x, const std::string& path) { py::gil_scoped_release free; x.save(path); }, py::arg("path"))
+        .def_static("load", [](const std::string& path) { py::gil_scoped_release free; return MultiVectorIndex::load(path); }, py::arg("path"))
+        .def("_observe", [](MultiVectorIndex& x, std::shared_ptr<Observer> o, const std::string& name, std::size_t recall_every) { x.observe(std::move(o), {name, recall_every}); });
+    m.def("maxsim", [](const py::handle& query, const py::handle& document) {
+        const FloatArray q = to_matrix(query, "query"), d = to_rows(document, static_cast<std::size_t>(q.shape(1)));
+        return maxsim(queries_of(q), queries_of(d), static_cast<std::size_t>(q.shape(1)));
+    }, py::arg("query"), py::arg("document"), "ColBERT's score: for each query vector its highest cosine similarity to a vector of the document, summed.");
+    m.def("maxsim_distance", [](const py::handle& query, const py::handle& document, Metric metric) {
+        const FloatArray q = to_matrix(query, "query"), d = to_rows(document, static_cast<std::size_t>(q.shape(1)));
+        return maxsim_distance(queries_of(q), queries_of(d), static_cast<std::size_t>(q.shape(1)), metric);
+    }, py::arg("query"), py::arg("document"), py::arg("metric") = Metric::Cosine, "The distance MultiVectorIndex.search() returns: lower is better, for every metric.");
+
+    // ------------------------------------------------------------ observability
+    // No Python function is called from the library's threads: an index may be locked then,
+    // and another thread may hold the GIL while it waits for that lock.
+    py::class_<Observer, std::shared_ptr<Observer>>(m, "_Observer");
+    py::class_<ObserverList, Observer, std::shared_ptr<ObserverList>>(m, "_ObserverList").def(py::init<std::vector<std::shared_ptr<Observer>>>());
+    py::class_<Metrics, std::shared_ptr<Metrics>>(m, "_Metrics")
+        .def(py::init<>())
+        .def("prometheus", &Metrics::prometheus)
+        .def("otlp_json", &Metrics::otlp_json, py::arg("resource"))
+        .def("value", &Metrics::value, py::arg("name"), py::arg("labels"))
+        .def("quantile", &Metrics::quantile, py::arg("name"), py::arg("labels"), py::arg("q"))
+        .def("add", &Metrics::add, py::arg("name"), py::arg("labels"), py::arg("amount") = 1.0)
+        .def("set", &Metrics::set, py::arg("name"), py::arg("labels"), py::arg("value"))
+        .def("observe", &Metrics::observe, py::arg("name"), py::arg("labels"), py::arg("value"))
+        .def("clear", &Metrics::clear);
+    py::class_<MetricsObserver, Observer, std::shared_ptr<MetricsObserver>>(m, "_MetricsObserver").def(py::init<std::shared_ptr<Metrics>>());
+    py::class_<EventLog, Observer, std::shared_ptr<EventLog>>(m, "_EventLog")
+        .def(py::init<double, double, std::size_t>(), py::arg("slow_search_ms"), py::arg("slow_change_ms"), py::arg("capacity"))
+        .def("drain", &EventLog::drain)
+        .def_property_readonly("dropped", &EventLog::dropped);
+
+    // ------------------------------------------------------------ files of vectors
+    m.def("_read_vectors", [](const std::string& path, std::size_t limit, std::size_t first) {
+        VectorRows<float> r;
+        {
+            py::gil_scoped_release free;
+            r = read_vector_file(path, limit, first);
+        }
+        return rows_to_py(r.values, r.dim);  // (an empty file: shape (0, 0))
+    });
+    m.def("_read_ivecs", [](const std::string& path, std::size_t limit, std::size_t first) {
+        VectorRows<std::int32_t> r;
+        {
+            py::gil_scoped_release free;
+            r = read_ivecs(path, limit, first);
+        }
+        py::array_t<std::int32_t> a({static_cast<py::ssize_t>(r.size()), static_cast<py::ssize_t>(r.dim)});
+        std::copy(r.values.begin(), r.values.end(), a.mutable_data());
+        return a;
+    });
+    m.def("_write_fvecs", [](const std::string& path, const FloatArray& a) { write_fvecs(path, queries_of(a), static_cast<std::size_t>(a.shape(1))); });
+    m.def("_write_fbin", [](const std::string& path, const FloatArray& a) { write_vectors_file(path, queries_of(a), static_cast<std::size_t>(a.shape(1))); });
+    m.def("_write_ivecs", [](const std::string& path, const py::array_t<std::int32_t, py::array::c_style | py::array::forcecast>& a) {
+        write_ivecs(path, {a.data(), static_cast<std::size_t>(a.size())}, static_cast<std::size_t>(a.shape(1)));
+    });
+
+#if defined(HNSW_LITE_SERVER)
+    // ------------------------------------------------------------ the server
+    py::class_<ServerOptions>(m, "_ServerOptions")
+        .def(py::init<>())
+        .def_readwrite("data_dir", &ServerOptions::data_dir)
+        .def_readwrite("host", &ServerOptions::host)
+        .def_readwrite("port", &ServerOptions::port)
+        .def_readwrite("api_key", &ServerOptions::api_key)
+        .def_readwrite("read_only_api_key", &ServerOptions::read_only_api_key)
+        .def_readwrite("read_only", &ServerOptions::read_only)
+        .def_readwrite("allow_open_access", &ServerOptions::allow_open_access)
+        .def_readwrite("cors_origin", &ServerOptions::cors_origin)
+        .def_readwrite("threads", &ServerOptions::threads)
+        .def_readwrite("max_connections", &ServerOptions::max_connections)
+        .def_readwrite("max_body_bytes", &ServerOptions::max_body_bytes);
+    py::class_<Server, std::unique_ptr<Server, WithoutGil<Server>>>(m, "_Server")
+        .def(py::init([](const ServerOptions& o) { py::gil_scoped_release free; return new Server(o); }), py::arg("options"))
+        .def("start", &Server::start)
+        .def("stop", &Server::stop, py::call_guard<py::gil_scoped_release>())
+        .def("add", &Server::add, py::arg("name"), py::arg("collection"), py::call_guard<py::gil_scoped_release>())
+        .def("collections", &Server::collections)
+        .def("metrics", &Server::metrics)
+        .def_property_readonly("url", &Server::url)
+        .def_property_readonly("port", &Server::port);
+#endif
 }

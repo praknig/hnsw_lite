@@ -9,12 +9,16 @@ hnsw-lite's Python package: `pip install hnsw-lite-lib`, then `import hnsw_lite_
 - [Installing](#installing)
 - [Quick start](#quick-start)
 - [Collection](#collection)
+- [Named vectors and tenants](#named-vectors-and-tenants)
+- [LangChain and LlamaIndex](#langchain-and-llamaindex)
 - [pandas](#pandas)
 - [HnswIndex and FlatIndex](#hnswindex-and-flatindex)
+- [MultiVectorIndex](#multivectorindex)
 - [Coming from hnswlib](#coming-from-hnswlib)
 - [Arrow, Parquet and importers](#arrow-parquet-and-importers)
 - [Filters](#filters)
 - [How Python values are converted](#how-python-values-are-converted)
+- [Metrics and the server](#metrics-and-the-server)
 - [Threads, errors and limits](#threads-errors-and-limits)
 - [Releasing](#releasing)
 
@@ -54,7 +58,7 @@ The recommended object: documents with any of a dense vector, text (scored with 
 hl.Collection(dim=0, *, path=None, metric="cosine", preset="balanced", expected_size=100_000, text=True, sparse=False,
               store_text=True, schema=None, strict=False, durability="grouped", maintenance=None, ef=None,
               bm25_avg_doc_length=None, ttl=False, default_ttl=None, string_ids=False, stem=False,
-              stop_words=False, unicode=False, options=None)
+              stop_words=False, unicode=False, vectors=None, tenant_field=None, options=None)
 ```
 
 Text analysis for the text side (off by default, fixed at creation, saved with the collection): `hl.Collection(text=True, stem=True, stop_words=True, unicode=True)`. `stem` makes `runs` find `running` (Snowball English), `stop_words` ignores `the`, `and` and the like, and `unicode` lowercases beyond ASCII so `école` finds `École`. Reopening a durable collection needs the same settings.
@@ -63,7 +67,7 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 |---|---|---|
 | `dim` | `int` | Vector length; 0 for a collection without vectors (text and/or sparse only). |
 | `path` | `str` or `None` | A directory: the collection is **durable** (created, or recovered after a crash). `None`: in memory. |
-| `metric` | `"cosine"`, `"l2"` (or `"euclidean"`), `"ip"` (or `"inner_product"`, `"dot"`), or `hl.Metric` | Distance of the vectors. |
+| `metric` | `"cosine"`, `"l2"` (or `"euclidean"`), `"ip"` (or `"inner_product"`, `"dot"`), `"l1"`, `"hamming"`, or `hl.Metric` | Distance of the vectors. |
 | `preset` | `"balanced"`, `"high_recall"`, `"low_memory"`, or `hl.Preset` | Graph, compression and search settings (see [presets](developer-reference.md#22-presets)). Presets turn on background maintenance. |
 | `expected_size` | `int` | About how many documents; from a million the presets use more links. |
 | `text`, `sparse` | `bool` | Whether the collection has a BM25 text side and a learned sparse side. |
@@ -76,6 +80,8 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 | `bm25_avg_doc_length` | `float` or `None` | Average document length in words, for BM25; set it near your corpus' mean. |
 | `ttl`, `default_ttl` | `bool`; seconds or a `timedelta` | Opt-in expiry: documents expire at their `expires_at` (or after `default_ttl`); expired ones disappear from results at once. |
 | `string_ids` | `bool` | Opt-in string keys (names, UUIDs) wherever an id is accepted. |
+| `vectors` | `dict` or `None` | More vectors per document, by name (see [named vectors](#named-vectors-and-tenants)). |
+| `tenant_field` | `str` or `None` | The metadata field that says whose a document is (see [tenants](#named-vectors-and-tenants)). |
 | `options` | `hl.CollectionOptions` or `None` | Every setting at once, instead of the arguments above (`hl.CollectionOptions.preset(dim, hl.Preset.BALANCED)` is a starting point). |
 
 `hl.Collection.load(path, ttl=False, default_ttl=None, string_ids=False)` reads a file written by `save(path)`. Maintenance starts manual; expiry and string keys come back as saved (the arguments switch them on, never off).
@@ -84,9 +90,9 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 
 | Method | What it does |
 |---|---|
-| `add(id, vector=None, text=None, sparse=None, metadata=None, expires_at=None)` | Adds a document; `ValueError` if the ID exists or a part is invalid. |
-| `upsert(id, vector=None, text=None, sparse=None, metadata=None, expires_at=None)` → `bool` | Adds, or replaces the **whole** document (parts left out are removed); `True` if added. |
-| `upsert_many(ids, vectors=None, texts=None, sparse=None, metadata=None, expires_at=None)` → `int` | Many documents: `ids` (sequence or array), `vectors` (2-D array, one row per ID), and lists of texts, sparse vectors and metadata dicts, each optional, one entry per ID. Returns how many were added. |
+| `add(id, vector=None, text=None, sparse=None, metadata=None, expires_at=None, vectors=None)` | Adds a document; `ValueError` if the ID exists or a part is invalid. |
+| `upsert(id, vector=None, text=None, sparse=None, metadata=None, expires_at=None, vectors=None)` → `bool` | Adds, or replaces the **whole** document (parts left out are removed); `True` if added. |
+| `upsert_many(ids, vectors=None, texts=None, sparse=None, metadata=None, expires_at=None, named=None)` → `int` | Many documents: `ids` (sequence or array), `vectors` (2-D array, one row per ID), and lists of texts, sparse vectors and metadata dicts, each optional, one entry per ID. Returns how many were added. |
 | `upsert_dataframe(df, ...)` → `int` | See [pandas](#pandas). |
 | `remove(ids)` → `int` | Removes one ID or many; how many were stored. |
 | `remove_where(filter)`, `count_where(filter)` → `int` | By metadata. |
@@ -101,6 +107,9 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 | `search(vector=None, text=None, sparse=None, *, k=10, filter=None, ...)` | Below. |
 | `search_groups(vector=None, text=None, sparse=None, *, group_by, groups=10, per_group=3, max_candidates=0, ...)` → `list` | Group-by: the best values of the metadata field `group_by`, each with its best documents, ranked as `search()` ranks them (the same query and options). Returns `[{"value": ..., "hits": [hit, ...]}, ...]`, hits shaped as `search()` returns them. A group short of `per_group` is filled by a search among its own documents: call `create_payload_index(group_by)` once so that reads only them. |
 | `recommend(positive, negative=(), *, k=10, filter=None, ef=0, with_metadata=False, with_text=False, timeout=None)` → `list` | Documents like the positive examples and unlike the negative ones (IDs, or keys with `string_ids`), by their vectors; the examples are never returned. Hits shaped as `search()` returns them. |
+| `rebuild(*, retrain=True)` → `dict` | Builds every graph again without what was removed, while searches and changes go on. |
+| `tenant(name)`, `tenants()` | See [tenants](#named-vectors-and-tenants). |
+| `observe(*observers, name="", recall_every=0)` | See [metrics](#metrics-and-the-server). |
 | `checkpoint()` → `int` | Durable collections: a snapshot. |
 | `maintain(budget_ms=0)` → `dict` | Runs the maintenance that is due; returns what it did (`upkept`, `rebuilt`, `checkpointed`, `notes`, ...). |
 | `maintenance_status()` → `dict` | `log_bytes`, `log_records`, `since_checkpoint_s`, `churn_since_upkeep`, `churn_since_rebuild`, `rounds`. |
@@ -115,8 +124,11 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 docs.search(vector=None, text=None, sparse=None, *, k=10, filter=None, fusion="rrf", rrf_k=60.0,
             vector_weight=1.0, text_weight=1.0, sparse_weight=1.0, candidates=0, ef=0,
             with_metadata=False, with_text=False, timeout=None, as_dataframe=False, modifiers=None,
-            diversity=None, rerank=None, rerank_candidates=0, rerank_query=None)
+            diversity=None, rerank=None, rerank_candidates=0, rerank_query=None, vectors=None,
+            vector_weights=None, target_recall=None, tenant=None, all_tenants=False)
 ```
+
+`target_recall` (0.95, say) chooses `ef`: enough to find that share of the true nearest documents, as measured on the collection itself (see [HnswIndex](#hnswindex-and-flatindex)).
 
 Give at least one of `vector`, `text` and `sparse`. With several, each side's ranking is fused: Reciprocal Rank Fusion (`fusion="rrf"`) or scores scaled to [0, 1] (`"weighted"`), with a weight per side (see [fusion](developer-reference.md#27-searching)). `filter` is a [`Filter`](#filters) or a dict. `timeout` (seconds) stops the search early: the hits found so far are returned and `docs.last_search_stopped_early` is set to `True`.
 
@@ -180,6 +192,72 @@ ids, distances, scores = index.search(q, k=10, diversity=0.5)         # indexes 
 
 `upsert_many` and `upsert_dataframe` take string keys (an `object` id column) and expiry times (`expires_at=` a list, `expires_column=`). Hits carry `key`; `hl.Collection.id_of(key)` gives a key's numeric id. The metadata names `_expires_at` and `_key` are reserved. `ttl` and `string_ids` are saved with the collection: a reopened or loaded collection keeps them (arguments switch a feature on, never off by omission).
 
+## Named vectors and tenants
+
+**Named vectors.** Besides its main vector, a document can have others, each with a dimension, a metric and a graph of its own:
+
+```python
+shop = hl.Collection(dim=384, vectors={
+    "title": 384,                                      # cosine
+    "image": {"dim": 512, "metric": "l2"},
+    "tokens": {"dim": 128, "multi": True},             # any number per document (ColBERT), compared by MaxSim
+})
+shop.upsert(1, vector=body, text="...", vectors={"title": t, "image": i, "tokens": array_of_shape_n_128})
+shop.upsert_many(ids, bodies, texts, named={"title": titles, "image": [i0, None, i2]})
+hits = shop.search(vector=q, vectors={"title": q, "tokens": query_tokens}, vector_weights={"title": 2.0})
+hits[0]["vectors"]                                     # {"title": (rank, distance), ...}
+```
+
+All of a query's rankings are fused, as text and vectors are. `get()` and `scan()` return them under `"vectors"`; Arrow, Parquet and pandas carry them in one column of that name.
+
+**Tenants.** With `tenant_field="customer"`, each customer's documents have indexes of their own inside one collection: a search costs what that customer has, and cannot meet another's documents.
+
+```python
+docs = hl.Collection(dim=384, path="docs.db", string_ids=True, tenant_field="customer")
+acme = docs.tenant("acme")                             # the collection's methods, on Acme's documents only
+acme.upsert("readme", vector=v, text="...")            # its keys are its own: others can have a "readme" too
+acme.search(vector=q, text="invoice")
+docs.search(vector=q, tenant="acme")                   # the same; all_tenants=True: everyone's
+docs.tenants()                                         # {"acme": 1}
+acme.clear()                                           # removes them all, at once
+```
+
+A search that says neither is refused, so a forgotten filter cannot leak documents.
+
+## LangChain and LlamaIndex
+
+```python
+# pip install "hnsw-lite-lib[langchain]"
+from hnsw_lite_lib.langchain import HnswLiteVectorStore
+
+store = HnswLiteVectorStore(embeddings, path="docs.db")       # without path: in memory
+store.add_documents(documents)
+store.similarity_search("query", k=5, filter={"year": {"$gte": 2020}})
+retriever = store.as_retriever(search_kwargs={"k": 5, "hybrid": True})   # vectors and BM25 together
+
+# pip install "hnsw-lite-lib[llama-index]"
+from hnsw_lite_lib.llama_index import HnswLiteVectorStore
+
+store = HnswLiteVectorStore(dim=1536, path="nodes.db")
+index = VectorStoreIndex(nodes, storage_context=StorageContext.from_defaults(vector_store=store))
+retriever = index.as_retriever(vector_store_query_mode="hybrid", alpha=0.7)
+```
+
+| | LangChain | LlamaIndex |
+|---|---|---|
+| Existing data | `collection=` a `Collection` with `string_ids=True`, or a `Tenant` of one | the same, as first argument |
+| New collection | `path`, `dim` (found out if left out), and `Collection`'s arguments | the same; `dim` is needed with `path` |
+| Hybrid search | `hybrid=True`, in the constructor or a search | query modes `hybrid` (`alpha`), `text_search`, `sparse` |
+| Variety | `max_marginal_relevance_search`, `search_type="mmr"` | query mode `mmr` |
+| Filters | a dict or `Filter`, as [below](#filters) | `MetadataFilters`, nested too; not `text_match` |
+| More | any argument of `Collection.search()` | the same, through `store.query(query, **options)` |
+| One file | `save(path)`, `load(path, embeddings)` | `storage_context.persist()`, `from_persist_path(path)` |
+| Async | every method (searches run in threads, without the GIL) | the same |
+
+Metadata may hold anything JSON can. Strings, numbers, booleans and lists of distinct strings can be filtered by; nested values, `None` and lists of numbers just come back with the document. LangChain metadata may also hold dates: filters compare them, and they come back as ISO strings. A field has one type, the first it was given: a value of another type is kept with the document but filters do not see it, and a warning says so.
+
+LangChain's own standard tests for vector stores run in this library's CI, on collections in memory and on disk and on a tenant's.
+
 ## pandas
 
 ```python
@@ -227,16 +305,34 @@ I, D = index.search_batch(queries, k=10, ef=64)                # shape (len(quer
 | `HnswIndex(dim, metric=Metric.COSINE, params=HnswParams(), schema=None, strict=False)` | `params` has `M`, `ef_construction`, `seed`, `repair_on_remove` and `quantization` (`QuantizationParams`: `codec`, `train_after`, `rerank`, `rerank_factor`, `truncate_to`, `keep_full_vectors`, `pq_subspaces`). |
 | `FlatIndex(dim, metric=Metric.COSINE, schema=None, strict=False, quantization=QuantizationParams(), ivf=IvfParams())` | `ivf` has `lists`, `probes`, `train_after`. |
 | `add(ids, vectors, metadata=None, threads=0)` | One vector (an int ID and a 1-D vector) or many (IDs and a 2-D array). Everything is checked first: on any error nothing is added. Built on `threads` threads (0: all cores). |
-| `search(query, k=10, ef=64, filter=None, strategy=Strategy.AUTO)` | `(ids, distances)`: `uint64` and `float32` arrays, closest first. `FlatIndex` has no `ef` or `strategy`. |
+| `search(query, k=10, ef=64, filter=None, strategy=Strategy.AUTO, target_recall=None, timeout=None)` | `(ids, distances)`: `uint64` and `float32` arrays, closest first. `target_recall` chooses `ef`; `timeout` is in seconds. `FlatIndex` has no `ef`, `strategy` or `target_recall`, but `probes` (inverted lists searched). |
+| `tune_ef(k=10, queries=None, sample=100)` (HnswIndex) | Measures what each `ef` finds, for `target_recall`: `{"points": [(ef, recall), ...], ...}`. The first search that asks does this with made-up queries; call it with some of your own if they are unlike the stored vectors. |
+| `colocate_links(on=True)` (HnswIndex) | Opt-in: each vector's links right after it in memory; the same results. Also `HnswParams.colocate_links`. |
 | `search_batch(queries, k=10, ef=64, filter=None, threads=0)` | `(ids, distances)` of shape `(n, k)`. Where fewer than `k` results exist, rows are **padded** with `hl.MISSING_ID` (2⁶⁴−1) and `inf`. |
 | `search_by_id(id, k=10, ef=64, filter=None)` | Like `search`, with the stored vector; the record itself is left out; `None` if not stored. |
 | `upsert`, `update`, `remove`, `remove_where`, `count_where`, `set_metadata`, `set_metadata_where`, `get_vector`, `get_metadata` | As for collections. |
 | `reorder()` (HnswIndex) | Opt-in: renumbers the graph so neighbors are stored together; same results, about 24% faster searches on clustered data. Call it after building or bulk loading (it blocks while it runs). |
 | `create_payload_index(field)`, `facets(...)`, `schema()`, `payload_indexes()`, `train_codec()`, `health(recall_sample=100)`, `upkeep()`, `compact()` and `rebuild()` (HnswIndex), `train_lists()` (FlatIndex) | See the [developer reference](developer-reference.md#4-hnswindex-the-graph-index). `health()` returns a dict. |
-| `save(path)`, `HnswIndex.load(path)`, `HnswIndex.open_durable(dir, dim, metric, options=DurableOptions())`, `checkpoint()` | Files and durability. |
+| `save_mapped(path)`, `open_mmap(path, verify_checksum=True)`, `is_mapped` | A file used in place, read-only, without reading it into memory; several processes share it. `verify_checksum=False` opens it at once, whatever its size, trusting it. |
+| `save(path)`, `HnswIndex.load(path, verify_checksum=True)`, `HnswIndex.open_durable(dir, dim, metric, options=DurableOptions())`, `checkpoint()` | Files and durability. |
 | `len(index)`, `id in index`, `index.dim`, `index.metric` | |
 
-**Distances** follow the library's convention: smaller is closer. For L2 they are **squared** distances, for inner product minus the dot product, for cosine 1 − cosine similarity.
+**Distances** follow the library's convention: smaller is closer. For L2 they are **squared** distances, for inner product minus the dot product, for cosine 1 − cosine similarity, for L1 the sum of differences and for Hamming the number of different bits.
+
+**Binary embeddings** (vectors of 0s and 1s, `hl.Metric.HAMMING`) are stored in one bit each. `hl.bits_from_bytes(a)` turns the packed `uint8` arrays models give, shape `(n, bytes)`, into what `add()` and `search()` take.
+
+## MultiVectorIndex
+
+Documents of many vectors each, one per token as ColBERT gives, found by MaxSim (late interaction):
+
+```python
+index = hl.MultiVectorIndex(dim=128)
+index.add([1, 2], [tokens_1, tokens_2])          # arrays (n, 128), of any n each
+ids, distances = index.search(query_tokens, k=10)
+hl.maxsim(query_tokens, index.get(ids[0]))       # ColBERT's score
+```
+
+Distances are `maxsim_distance()`'s: for cosine, the number of query vectors minus the MaxSim. It also has `upsert`, `remove`, `ids`, `upkeep`, `rebuild`, `health`, `save`, `load` and `observe`. To combine this with text, metadata or filters, use a collection's [named vectors](#named-vectors-and-tenants) with `"multi": True`.
 
 ## Coming from hnswlib
 
@@ -284,6 +380,7 @@ copy.upsert_arrow(table)                     # or from any Arrow table
 | `from_hnswlib(path, space)` → `HnswIndex` | An hnswlib index file, directly: labels, vectors, `M` and `ef_construction`; elements marked deleted are left out. `space` is the one the file was built with (hnswlib does not store it). `read_hnswlib(path)` returns the raw labels, vectors and settings. | Nothing |
 | `from_faiss(index_or_path, metric=None)` → `HnswIndex` | A FAISS index or file: its vectors, and its IDs through `IndexIDMap`; IVF indexes are reconstructed through a direct map. Indexes storing compressed codes give their reconstructions. Pass `metric=Metric.COSINE` for vectors normalized for cosine. | `faiss-cpu` |
 | `from_chroma(collection, batch=1000)` → `Collection` | A Chroma collection, page by page: IDs as string keys, embeddings, documents as text, metadata; the metric from its `hnsw:space`. | A Chroma client |
+| `read_vectors(path, limit=0, first=0)`, `read_ivecs(path, ...)` → arrays | `.fvecs`, `.bvecs`, `.ivecs` and `.fbin` files, the formats of public test data; `write_vectors(path, array)` and `write_ivecs(path, array)` write them. | Nothing |
 
 Checked against the libraries themselves: vectors read from hnswlib's own files equal its `get_items`, and hnswlib loads files written in the layout the reader expects; four FAISS index types give exactly FAISS's exact neighbors after import. A damaged or hostile hnswlib file (truncated, a flipped header byte, a header claiming terabytes) is refused with `ValueError` before anything is allocated.
 
@@ -305,7 +402,17 @@ f = F.eq("lang", "en") & (F.ge("year", 2020) | F.has_tag("tags", "featured")) & 
 | `Filter.geo_box(lat_field, lon_field, south, west, north, east)` | inside a box, edges included; west > east crosses the antimeridian |
 | `a & b`, `a \| b`, `~a` | and, or, not (Python's `and`, `or` and `not` cannot be overloaded: use the operators) |
 
-Anywhere a filter is accepted, a **dict** works too: `{"lang": "en", "year": [2023, 2024]}` means `lang == "en"` and `year` in (2023, 2024). `hl.as_filter(f)` does that conversion explicitly (a `Filter` or `None` is returned as it is), for building on a dict filter with `&`, `|` and `~`. The [filter rules](developer-reference.md#34-filter) apply: for example, a comparison never matches a record that lacks the field.
+Anywhere a filter is accepted, a **dict** works too; all of its entries must hold:
+
+| Dict | Matches |
+|---|---|
+| `{"lang": "en", "year": [2023, 2024]}` | equal; one of these |
+| `{"year": {"$gte": 2020, "$lt": 2025}}` | `$eq`, `$ne`, `$gt`, `$gte`, `$lt`, `$lte`, `$in`, `$nin` |
+| `{"lang": {"$exists": False}}` | has no value |
+| `{"tags": {"$has": "new"}}` | tags; also `$has_any`, `$has_all` with lists |
+| `{"$or": [{...}, {...}]}`, `{"$and": [...]}`, `{"$not": {...}}` | combinations |
+
+Dates in a dict are compared as `to_ms()` stores them. `hl.as_filter(f)` does that conversion explicitly (a `Filter` or `None` is returned as it is), for building on a dict filter with `&`, `|` and `~`. The [filter rules](developer-reference.md#34-filter) apply: for example, a comparison never matches a record that lacks the field.
 
 ## How Python values are converted
 
@@ -324,7 +431,7 @@ Anywhere a filter is accepted, a **dict** works too: `{"lang": "en", "year": [20
 
 ## Enumerations and option classes
 
-`hl.Metric` (`L2`, `INNER_PRODUCT`, `COSINE`), `hl.Codec` (`NONE`, `SQ8`, `BINARY`, `PQ`, `F16`, `BF16`, `RABITQ`, for `QuantizationParams.codec`; `F16` and `BF16` with `keep_full_vectors = False` halve vector memory), `hl.Strategy` (`AUTO`, `EXACT`, `GRAPH`, `ACORN`), `hl.Preset`, `hl.Fusion`, `hl.Durability`, `hl.Maintenance` (`MANUAL`, `BACKGROUND`) and `hl.FieldType` mirror the C++ enumerations. The option classes `hl.HnswParams`, `hl.QuantizationParams`, `hl.IvfParams`, `hl.DurableOptions`, `hl.MaintenancePolicy` and `hl.CollectionOptions` have the C++ fields as attributes (durations in milliseconds: `interval_ms`, `budget_ms`, `group_interval_ms`; `checkpoint_age_s` in seconds):
+`hl.Metric` (`L2`, `INNER_PRODUCT`, `COSINE`, `L1`, `HAMMING`), `hl.Codec` (`NONE`, `SQ8`, `BINARY`, `PQ`, `PQ4`, `F16`, `BF16`, `RABITQ`, `RABITQ2`, `RABITQ4`, for `QuantizationParams.codec`; `F16` and `BF16` with `keep_full_vectors = False` halve vector memory), `hl.OriginalsKind` (what a cosine index keeps besides unit vectors), `hl.Strategy` (`AUTO`, `EXACT`, `GRAPH`, `ACORN`), `hl.Preset`, `hl.Fusion`, `hl.Durability`, `hl.Maintenance` (`MANUAL`, `BACKGROUND`) and `hl.FieldType` mirror the C++ enumerations. The option classes `hl.HnswParams`, `hl.QuantizationParams`, `hl.IvfParams`, `hl.DurableOptions`, `hl.MaintenancePolicy` and `hl.CollectionOptions` have the C++ fields as attributes (durations in milliseconds: `interval_ms`, `budget_ms`, `group_interval_ms`; `checkpoint_age_s` in seconds):
 
 ```python
 p = hl.HnswParams()
@@ -334,6 +441,26 @@ index = hl.HnswIndex(dim=384, metric=hl.Metric.COSINE, params=p)
 ```
 
 `hl.CollectionOptions` (for `hl.Collection(options=...)`) also has `bm25` (its BM25 settings, reached as `options.bm25`; the class is not exported as `hl.Bm25Params`), with `stem`, `stop_words` and `unicode` (as the arguments of the same names) and `k1` (1.2: how quickly repeated words stop adding to a score), `b` (0.75: how much long texts are discounted) and `avg_doc_length` (100 tokens); and `set_schema(fields, strict=False)`, which takes the same `{"name": type}` dict as the constructor's `schema` (with `strict=True`, fields outside it are refused).
+
+## Metrics and the server
+
+```python
+metrics, log = hl.Metrics(), hl.EventLog(slow_search_ms=50)
+docs.observe(metrics, log, name="docs", recall_every=1000)   # also on every index class
+metrics.prometheus()                                         # text for a /metrics page
+metrics.otlp_json({"service.name": "shop"})                  # an OpenTelemetry export request
+log.drain()                                                  # slow or failed searches, rebuilds, checkpoints: dicts
+```
+
+`recall_every` measures the recall of every so many searches against an exact scan. `metrics.add()`, `set()`, `value()` and `quantile()` are for figures of your own. See [observability](observability.md) for what is measured. Python functions are not called from the library's threads: `EventLog` keeps its newest `capacity` lines until you take them.
+
+```python
+with hl.Server("data", port=8080, api_key=key) as server:    # collections made over HTTP live in data/
+    server.add("docs", docs)                                 # this program's, too
+    ...
+```
+
+[The server](server.md) runs on threads of its own, without the GIL, and is the one `hnsw-lite serve` runs.
 
 ## Threads, errors and limits
 

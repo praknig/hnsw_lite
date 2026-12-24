@@ -532,6 +532,13 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
+      # The adapters, with LangChain's own tests of vector stores, and the importers.
+      - name: Test with LangChain, LlamaIndex, Arrow, hnswlib and FAISS
+        if: runner.os == 'Linux' && matrix.python == '3.13'
+        run: |
+          python -m pip install ".[test-adapters]" pyarrow hnswlib faiss-cpu
+          python -m pytest -q
+
   # The Rust, Go and Node.js bindings (bindings/), each built and tested as its users do.
   bindings:
     name: Bindings (Rust, Go, Node.js) / ${{ matrix.os }}

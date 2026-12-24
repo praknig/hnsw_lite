@@ -276,7 +276,7 @@ TEST(server, sv03_collections_and_documents) {
     // HEAD: as GET, without the body.
     CHECK(c.ask("HEAD", "/collections") == 200 && has(c.headers, "Content-Length: 77\r\n") && c.ask("GET", "/health") == 200);
     CHECK(c.ask("DELETE", "/collections/docs") == 200 && c.ask("GET", "/collections/docs") == 404 && c.ask("PUT", "/collections/docs", R"({"dim":5})") == 201);
-    for (const std::string bad : {"A", "-a", "_a", "a.b", "a%2Fb", "..", "%2E%2E", "con", "nul", "com1", "lpt9", "a%20", std::string(65, 'a').c_str(), "%C3%A9"}) CHECK(c.ask("PUT", "/collections/" + bad, "{}") == 400);
+    for (const std::string& bad : std::vector<std::string>{"A", "-a", "_a", "a.b", "a%2Fb", "..", "%2E%2E", "con", "nul", "com1", "lpt9", "a%20", "%C3%A9", std::string(65, 'a')}) CHECK(c.ask("PUT", "/collections/" + bad, "{}") == 400);
     CHECK(c.ask("PUT", "/collections/" + std::string(64, 'a'), "{}") == 201 && c.ask("PUT", "/collections/com", "{}") == 201 && c.ask("PUT", "/collections/bad", R"({"dim":-1})") == 400 && c.ask("PUT", "/collections/bad", R"({"dims":1})") == 400);
     CHECK(s.collections().size() == 4 && s.collection("com") && !s.collection("bad"));
     s.stop();

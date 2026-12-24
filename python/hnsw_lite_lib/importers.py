@@ -3,8 +3,11 @@
 * ``from_hnswlib(path, space)``: an hnswlib index file, read directly (no hnswlib needed).
 * ``from_faiss(index_or_path)``: a FAISS index (needs the faiss package).
 * ``from_chroma(collection)``: a Chroma collection, with its ids, documents and metadata.
+* ``read_vectors(path)``: the vectors of an .fvecs, .bvecs, .ivecs or .fbin file, the formats
+  of public test data (SIFT, GIST, DEEP, ...); ``read_ivecs`` for their answers, and
+  ``write_vectors`` and ``write_ivecs``.
 
-Each copies the stored vectors into a new hnsw_lite index or collection, which builds its
+The first three copy the stored vectors into a new hnsw_lite index or collection, which builds its
 own graph: results match the source closely (exactly, for exact indexes), not bit for bit.
 """
 
@@ -16,9 +19,9 @@ from typing import Optional
 
 import numpy as np
 
-from . import Collection, HnswIndex, HnswParams, Metric
+from . import Collection, HnswIndex, HnswParams, Metric, _core
 
-__all__ = ["from_hnswlib", "from_faiss", "from_chroma"]
+__all__ = ["from_hnswlib", "from_faiss", "from_chroma", "read_vectors", "read_ivecs", "write_vectors", "write_ivecs"]
 
 _SPACES = {"l2": Metric.L2, "ip": Metric.INNER_PRODUCT, "cosine": Metric.COSINE}
 
@@ -159,3 +162,38 @@ def from_chroma(collection, *, batch: int = 1000, **options) -> Collection:
     if out is None:
         raise ValueError("from_chroma: the collection is empty (its dimension is unknown)")
     return out
+
+
+# ---------------------------------------------------------------- files of vectors
+
+def read_vectors(path, limit: int = 0, first: int = 0) -> np.ndarray:
+    """The vectors of a file (by its extension: .fvecs, .bvecs, .ivecs or .fbin) as float32 of
+    shape (n, dim): at most `limit` of them (0: all), from number `first` on."""
+    return _core._read_vectors(os.fspath(path), limit, first)
+
+
+def read_ivecs(path, limit: int = 0, first: int = 0) -> np.ndarray:
+    """Rows of an .ivecs file as int32: the true nearest neighbors that come with test data."""
+    return _core._read_ivecs(os.fspath(path), limit, first)
+
+
+def write_vectors(path, vectors) -> None:
+    """Writes an array (n, dim) to an .fvecs or .fbin file, replacing it once complete."""
+    path = os.fspath(path)
+    a = np.asarray(vectors, dtype=np.float32)
+    if a.ndim != 2:
+        raise ValueError(f"write_vectors: expected an array of shape (n, dim), got {a.shape}")
+    writer = {".fvecs": _core._write_fvecs, ".fbin": _core._write_fbin}.get(os.path.splitext(path)[1].lower())
+    if writer is None:
+        raise ValueError("write_vectors: the file name must end in .fvecs or .fbin")
+    writer(path, a)
+
+
+def write_ivecs(path, rows) -> None:
+    """Writes an array of whole numbers (n, dim), each within 32 bits, to an .ivecs file."""
+    a = np.asarray(rows)
+    if a.ndim != 2 or a.dtype.kind not in "iu":
+        raise ValueError("write_ivecs: expected whole numbers of shape (n, dim)")
+    if a.size and (a.min() < -(1 << 31) or a.max() >= 1 << 31):
+        raise ValueError("write_ivecs: a value does not fit in 32 bits")
+    _core._write_ivecs(os.fspath(path), a.astype(np.int32))

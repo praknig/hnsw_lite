@@ -42,11 +42,22 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   that can only read), Prometheus metrics, a request log and a description of itself in
   OpenAPI 3.1. It listens on this machine only unless a key is set, refuses pages of other
   sites, and one slow client does not hold up another. See `docs/server.md`.
+- Python: vector stores for LangChain (`hnsw_lite_lib.langchain`) and LlamaIndex
+  (`hnsw_lite_lib.llama_index`), durable, with hybrid search, filters, tenants and variety.
+- Python: everything above, too: `MultiVectorIndex`, `maxsim`, named vectors, tenants,
+  `save_mapped`/`open_mmap`, `target_recall` and `tune_ef`, `colocate_links`, `Collection.rebuild`,
+  `Metrics` and `EventLog`, `Server`, `bits_from_bytes`, files of vectors, and dict filters with
+  operators (`{"year": {"$gte": 2020}}`, `$or`, `$not`, `$exists`, ...). Index searches take
+  `timeout` and `probes`.
 
 ### Fixed
 
 - **A collection's changes could wait forever behind searches.** Under searches overlapping without a pause, `add()`, `upsert()` and the like never got their turn. The collection's lock is now fair both ways: a waiting change goes before the searches that come after it, and the searches waiting for a change go before the next one.
 - **A reloaded collection no longer forgets its codec's maintenance.** After `load()`, or `open()` of an existing directory, `options().hnsw` held default values, so `maintain()` never checked the codec for drift. The graph's settings now come back with it.
+- **Python: lists of IDs on both sides of 2^63 were refused** as "not integers" (NumPy makes floats
+  of them). The IDs of string keys are such numbers, so `facets(ids=...)` often failed with them.
+- **Python: an integer beyond 64 bits in metadata or a filter** raised `RuntimeError` with a message
+  about C++ types; it is now a `ValueError` that says so.
 - **Collections whose vectors take more than 4 GB can be saved.** `save()` and checkpoints threw `std::length_error`. Smaller collections are written exactly as before.
 
 - **A damaged log could silently lose acknowledged changes.** If a log record's length was damaged so that it pointed past the end of the file, recovery took it for a write cut short by a crash and deleted it with every record after it. It is now refused with `FormatError`, and nothing is cut off. The file format is unchanged.
