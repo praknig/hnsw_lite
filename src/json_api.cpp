@@ -1134,6 +1134,12 @@ std::string call(Collection& c, std::string_view operation, const Value& argumen
     throw std::invalid_argument("unknown operation " + quote(operation));
 }
 
+std::vector<std::string_view> operations() {
+    std::vector<std::string_view> out;
+    for (const Entry& e : kOperations) out.push_back(e.name);
+    return out;
+}
+
 bool reads_only(std::string_view operation) {
     for (const Entry& e : kOperations)
         if (operation == e.name) return e.reads;

@@ -65,3 +65,5 @@ class HnswLiteConan(ConanFile):
         self.cpp_info.includedirs = ["include/hnsw_lite", "include"]
         if self.settings.os in ("Linux", "FreeBSD"):
             self.cpp_info.system_libs = ["pthread"]
+        elif self.settings.os == "Windows":
+            self.cpp_info.system_libs = ["ws2_32"]

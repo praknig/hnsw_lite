@@ -35,6 +35,7 @@ else()
   set(HNSW_LITE_C_DEFAULT OFF)
 endif()
 option(HNSW_LITE_BUILD_C "Build the C interface as a shared library (hnsw_lite_c)" ${HNSW_LITE_C_DEFAULT})
+option(HNSW_LITE_BUILD_SERVER "Build the HTTP server (server.h, hnsw-lite serve) into the library" ON)
 option(HNSW_LITE_SANITIZE "Build with AddressSanitizer + UBSan (GCC/Clang, Linux/macOS)" OFF)
 option(HNSW_LITE_BUILD_PYTHON "Build the Python extension module (hnsw_lite_lib._core)" OFF)
 # Installing the library and its CMake package (for find_package, vcpkg and Conan). Off for
@@ -65,6 +66,12 @@ target_include_directories(hnsw_lite PUBLIC
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/hnsw_lite>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(hnsw_lite PUBLIC Threads::Threads)
+if(HNSW_LITE_BUILD_SERVER)
+  target_sources(hnsw_lite PRIVATE src/server.cpp src/http.cpp src/openapi.cpp)
+  if(WIN32)
+    target_link_libraries(hnsw_lite PUBLIC ws2_32)
+  endif()
+endif()
 add_library(hnsw_lite::hnsw_lite ALIAS hnsw_lite)
 
 # Each SIMD file gets only its own CPU flags; dispatch.cpp checks the CPU at runtime.
@@ -163,7 +170,7 @@ function(hnsw_lite_setup target)
   endif()
 endfunction()
 hnsw_lite_setup(hnsw_lite)
-set_source_files_properties(src/c_api.cpp PROPERTIES COMPILE_DEFINITIONS HNSW_LITE_VERSION="${PROJECT_VERSION}")
+set_source_files_properties(src/c_api.cpp src/server.cpp PROPERTIES COMPILE_DEFINITIONS HNSW_LITE_VERSION="${PROJECT_VERSION}")
 
 # The C interface as a shared library: only its functions are visible from outside.
 if(HNSW_LITE_BUILD_C)
@@ -201,6 +208,9 @@ if(HNSW_LITE_BUILD_TESTS)
           binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
           collection maintenance presets acorn reorder scoring features half facets
           stress e2e metrics mapped layout small_codes tuning multivector named tenants observe json c_api vector_files)
+  if(HNSW_LITE_BUILD_SERVER)
+    list(APPEND HNSW_LITE_TEST_GROUPS server)
+  endif()
   list(TRANSFORM HNSW_LITE_TEST_GROUPS REPLACE "(.+)" "tests/comprehensive/test_\\1.cpp" OUTPUT_VARIABLE HNSW_LITE_TEST_FILES)
   add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
   target_include_directories(test_comprehensive PRIVATE src)  # json.h and json_api.h are internal
@@ -275,6 +285,10 @@ endif()
 # hnsw-lite: inspect, verify, health and export, for any file or durable directory.
 if(HNSW_LITE_BUILD_TOOLS)
   add_executable(hnsw-lite tools/hnsw_lite_cli.cpp tools/convert.cpp)
+  if(HNSW_LITE_BUILD_SERVER)
+    target_sources(hnsw-lite PRIVATE tools/serve.cpp)
+    target_compile_definitions(hnsw-lite PRIVATE HNSW_LITE_SERVER)
+  endif()
   target_include_directories(hnsw-lite PRIVATE src)  # json.h and json_api.h are internal
   target_link_libraries(hnsw-lite PRIVATE hnsw_lite)
   hnsw_lite_setup(hnsw-lite)

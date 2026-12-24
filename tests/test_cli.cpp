@@ -402,6 +402,25 @@ int main() {
 
     test_convert();
 
+    // The server: what it refuses, and that it starts, and stops when told to. (Its answers
+    // are tested in tests/comprehensive/test_server.cpp.)
+    check(run("serve", out) == 2, "serve without a directory");
+    if (!has(out, "built without the server")) {
+        for (const auto& [args, why] : std::vector<std::pair<std::string, std::string>>{
+                 {"serve x --memory", "DATA_DIR"}, {"serve x y", "one DATA_DIR"}, {"serve --memory --port 70000", "65535"}, {"serve --memory --port x", "whole number"}, {"serve --memory --port", "needs a value"},
+                 {"serve --memory --host 0.0.0.0", "without an API key"}, {"serve --memory --host nowhere", "nowhere"}, {"serve --memory --fly", "unknown option"}}) {
+            const int status = run(args, out);
+            check(status == 2 && has(out, why), args + ": " + out);
+        }
+#if !defined(_WIN32)
+        const std::string script = "\"" HNSW_LITE_CLI "\" serve " + at("served") + " --port 0 --threads 2 --read-only --max-body-mb 1 --log > " + at("serve.txt") + " 2>&1 & p=$!; i=0; while [ $i -lt 100 ] && ! grep -q 'listening on http://127' " + at("serve.txt") + "; do sleep 0.1; i=$((i+1)); done; kill -TERM $p; wait $p";
+        check(std::system(script.c_str()) == 0, "serve ends well when told to stop");
+        std::ifstream in(work / "serve.txt");
+        const std::string said((std::istreambuf_iterator<char>(in)), {});
+        check(has(said, "0 collections, listening on http://127.0.0.1:") && has(said, "stopping") && fs::is_directory(work / "served"), "says where: " + said);
+#endif
+    }
+
     // Usage errors.
     for (const std::string& args : std::vector<std::string>{"", "frobnicate " + at("flat.idx"), "export " + at("flat.idx") + " --format xml",
                                                             "export " + at("flat.idx") + " --limit -3", "inspect"})

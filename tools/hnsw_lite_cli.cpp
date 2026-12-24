@@ -9,6 +9,7 @@
 //   hnsw-lite export PATH [--format jsonl|csv] [--output FILE] [--no-vectors] [--limit N]
 //   hnsw-lite compact PATH OUTPUT | --in-place            (convert.cpp)
 //   hnsw-lite convert INPUT OUTPUT [options]              (convert.cpp)
+//   hnsw-lite serve DATA_DIR [options]                    (serve.cpp)
 //
 // Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error.
 
@@ -155,6 +156,10 @@ constexpr const char* kUsage =
     "                                export writes) or PATH, to an index or collection: KIND is hnsw (default),\n"
     "                                flat, disk, sparse, multivector or collection, M cosine, l2, ip, l1 or\n"
     "                                hamming, JSON its settings (docs/c-api.md); or to .fvecs, .fbin, .jsonl, .csv\n"
+    "  hnsw-lite serve DATA_DIR | --memory [--host ADDRESS] [--port N] [--read-only] [--threads N]\n"
+    "                    [--max-body-mb N] [--cors-origin ORIGIN] [--open-access] [--log]\n"
+    "                                an HTTP server for collections (docs/server.md), on 127.0.0.1:8080; keys in\n"
+    "                                the environment: HNSW_LITE_API_KEY, HNSW_LITE_READ_API_KEY\n"
     "\n"
     "PATH is a file written by save(), a disk index file, or a durable directory; only --in-place changes it.\n"
     "Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error.\n";
@@ -535,6 +540,12 @@ int main(int argc, char** argv) {
         const std::vector<std::string> rest(args.begin() + 1, args.end());
         if (cmd == "compact") return cmd_compact(rest);
         if (cmd == "convert") return cmd_convert(rest);
+        if (cmd == "serve")
+#if defined(HNSW_LITE_SERVER)
+            return cmd_serve(rest);
+#else
+            throw std::runtime_error("this hnsw-lite was built without the server (HNSW_LITE_BUILD_SERVER)");
+#endif
         if (args.size() < 2) throw Usage(cmd + " needs a PATH");
         const std::string& path = args[1];
         std::string format = "jsonl", output;

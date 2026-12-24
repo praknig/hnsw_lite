@@ -11,6 +11,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "collection.h"
 #include "flat_index.h"
@@ -63,6 +64,8 @@ Given document(const Value& v, const std::string& what, const Schema& schema);
 std::string call(Collection& c, std::string_view operation, const Value& arguments);
 std::string call(HnswIndex& x, std::string_view operation, const Value& arguments);
 std::string call(FlatIndex& x, std::string_view operation, const Value& arguments);
+/// Every operation of a collection.
+std::vector<std::string_view> operations();
 /// Whether `operation` of a collection changes nothing.
 bool reads_only(std::string_view operation);
 

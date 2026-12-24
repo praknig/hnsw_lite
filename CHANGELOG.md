@@ -37,6 +37,11 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 - `vector_files.h`: reading and writing `.fvecs`, `.bvecs`, `.ivecs` and `.fbin` files.
 - `Collection::rebuild()`: builds every graph of a collection again, and compacts its text and
   sparse sides, while searches and changes continue.
+- An HTTP server for collections, in the library (`server.h`) and as `hnsw-lite serve`: a single
+  program without dependencies. Every collection operation as JSON, durable, with keys (and one
+  that can only read), Prometheus metrics, a request log and a description of itself in
+  OpenAPI 3.1. It listens on this machine only unless a key is set, refuses pages of other
+  sites, and one slow client does not hold up another. See `docs/server.md`.
 
 ### Fixed
 
