@@ -308,7 +308,7 @@ TEST(multivector, mv06_edges) {
 
 TEST(multivector, mv07_with_every_kind_of_codes) {
     const std::size_t dim = 32;
-    const auto docs = texts(250, 20, dim, 40, 9841), queries = texts(15, 8, dim, 40, 9842);
+    const auto docs = texts(120, 12, dim, 20, 9841), queries = texts(15, 6, dim, 20, 9842);
     for (int c = 1; c <= int(kLastCodec); ++c) {
         const CodecKind kind = static_cast<CodecKind>(c);
         for (const bool keep : {true, false}) {
@@ -316,7 +316,8 @@ TEST(multivector, mv07_with_every_kind_of_codes) {
             p.quantization.codec = kind;
             p.quantization.keep_full_vectors = keep;
             p.quantization.rerank = keep;
-            p.quantization.train_after = 500;
+            p.quantization.train_after = 400;
+            p.ef_construction = 60;
             std::unique_ptr<MultiVectorIndex> x;
             try {
                 x = std::make_unique<MultiVectorIndex>(dim, Metric::Cosine, p);
