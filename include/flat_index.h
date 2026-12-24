@@ -323,10 +323,20 @@ public:
     /// truncated, from an unsupported version or of the other index kind (a
     /// failed load never produces a partly built index), and std::runtime_error
     /// if the file cannot be opened.
-    static std::unique_ptr<FlatIndex> load(const std::string& path);
+    /// Also loads a mapped file (save_mapped()), into memory: the index can then change.
+    static std::unique_ptr<FlatIndex> load(const std::string& path, const LoadOptions& options = {});
 
     /// Loads from a stream, which must be seekable (files and string streams are).
-    static std::unique_ptr<FlatIndex> load(std::istream& in);
+    static std::unique_ptr<FlatIndex> load(std::istream& in, const LoadOptions& options = {});
+
+    /// Saves a file that open_mmap() can use in place: see HnswIndex::save_mapped().
+    void save_mapped(const std::string& path, const OperationOptions& options = {}) const;
+    void save_mapped(std::ostream& out, const OperationOptions& options = {}) const;
+    /// Opens such a file without reading it into memory, read-only: see HnswIndex::open_mmap().
+    /// The members of an inverted file's lists are read into memory, like metadata.
+    static std::unique_ptr<FlatIndex> open_mmap(const std::string& path, const LoadOptions& options = {});
+    /// Whether this index was opened with open_mmap().
+    bool is_mapped() const { return mapped_ != nullptr; }
 
     std::size_t size() const {
         const auto guard = lock_.read();
@@ -396,7 +406,7 @@ private:
     std::optional<OriginalStore> originals_;  // cosine: the vectors as given, slot by slot
     QuantizationParams quant_;
     std::unique_ptr<VectorCodec> codec_;  // null without quantization
-    std::vector<std::uint8_t> codes_;     // trained: code_size() bytes per row (at least as many rows as stored)
+    Buffer<std::uint8_t> codes_;          // trained: code_size() bytes per row (at least as many rows as stored)
     IvfParams ivf_;
     std::vector<float> centroids_;               // trained: lists x stride, padded with zeros
     std::vector<std::vector<NodeId>> lists_;     // trained: the rows of each list
@@ -410,6 +420,14 @@ private:
     std::optional<std::unordered_set<std::uint64_t>> changed_;  // while rebuild() runs: IDs changed since its snapshot
     ChangeLog log_;  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
+    std::shared_ptr<const detail::MappedFile> mapped_;  // opened with open_mmap: what the parts above refer to
+    void save_mapped_unlocked(std::ostream& out, const OperationOptions& options) const;
+    static std::unique_ptr<FlatIndex> attach_mapped(std::shared_ptr<const detail::MappedFile> file, detail::MappedCheck check);
+    static std::unique_ptr<FlatIndex> load_mapped_layout(std::istream& in, bool verify);  // into memory
+    void write_conf(persist::Writer& w) const;  // the CONF section: settings; read_conf: an empty index with them, and whether vector values follow
+    static std::pair<std::unique_ptr<FlatIndex>, bool> read_conf(persist::Reader& r);
+    void write_ivf(persist::Writer& w) const;   // the IVFL section
+    void read_ivf(persist::Reader& r);
     void save_unlocked(std::ostream& out, const OperationOptions& options) const;  // caller holds a lock
     void note_change(std::uint64_t id) {  // caller holds the write lock; call before changing anything
         if (changed_) changed_->insert(id);

@@ -439,6 +439,16 @@ public:
     using std::runtime_error::runtime_error;
 };
 
+/// How a saved index is loaded (load()) or opened (open_mmap()).
+struct LoadOptions {
+    /// Compare checksums, so that a damaged file is refused. Off, load() saves the time this
+    /// takes and still checks every size and value it reads; open_mmap() then reads almost
+    /// nothing of the file (it opens in well under a millisecond, whatever its size) and
+    /// trusts the rest: only for files known to be intact, as a damaged one could give wrong
+    /// results or crash the program.
+    bool verify_checksum = true;
+};
+
 /// Control of a long operation: add_batch, compact, save.
 struct OperationOptions {
     /// Give up when this moment passes: the operation is undone and throws Cancelled.
@@ -457,6 +467,9 @@ struct OperationOptions {
 };
 
 namespace detail {
+
+class MappedFile;        // mapped.cpp
+enum class MappedCheck;  // mapped.cpp
 
 /// The deadline and cancel flag of the search running on this thread. Inner
 /// search loops call search_should_stop() every few dozen steps.

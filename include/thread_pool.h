@@ -288,7 +288,8 @@ public:
     /// inside an operation on any index.
     class WriteGuard {
     public:
-        WriteGuard(const IndexLock& lock, const char* operation) : lock_(lock) {
+        WriteGuard(const IndexLock& lock, const char* operation, bool setting = false) : lock_(lock) {
+            if (!setting) lock_.check_writable(operation);
             if (inside_any())
                 throw std::logic_error(std::string("vecdb: ") + operation +
                                        " called from inside an index operation (for example a filter predicate); "
@@ -323,6 +324,7 @@ public:
     class ChangeGuard {
     public:
         ChangeGuard(const IndexLock& lock, const char* operation) : lock_(lock) {
+            lock_.check_writable(operation);
             if (inside_any())
                 throw std::logic_error(std::string("vecdb: ") + operation +
                                        " called from inside an index operation (for example a filter predicate); "
@@ -354,7 +356,14 @@ public:
     /// readers needing the index as no such change left it midway (saving, health reports).
     ReadGuard settled_read() const { return ReadGuard(*this, true); }
     ChangeGuard change(const char* operation) const { return ChangeGuard(*this, operation); }
-    WriteGuard write(const char* operation) const { return WriteGuard(*this, operation); }
+    /// `setting`: the change touches only how the index searches, not what it holds, and is
+    /// allowed on a read-only index.
+    WriteGuard write(const char* operation, bool setting = false) const { return WriteGuard(*this, operation, setting); }
+
+    /// For an index opened with open_mmap(), before anyone else can use it: every change
+    /// throws std::logic_error from then on.
+    void set_read_only(bool on) { read_only_ = on; }
+    bool read_only() const { return read_only_; }
 
     /// Whether this thread is inside an operation on this index.
     bool held() const {
@@ -373,6 +382,11 @@ public:
     static constexpr std::size_t kMaxNesting = 64;
 
 private:
+    void check_writable(const char* operation) const {
+        if (read_only_)
+            throw std::logic_error(std::string("vecdb: ") + operation + ": this index was opened with open_mmap() and is read-only (load() gives one that can change)");
+    }
+    bool read_only_ = false;
     mutable std::atomic<std::uint64_t> writes_{0};
     struct Held {
         const IndexLock* items[kMaxNesting];

@@ -60,6 +60,12 @@ public:
     }
     std::span<const float> view(NodeId slot) const { return rows_.get(slot); }
 
+    /// The rows as stored (packed for float16), for saving them as they are; and referring to
+    /// such rows in a mapped file instead (see VectorStore::refer).
+    const VectorStore& rows() const { return rows_; }
+    void refer(const std::byte* rows, std::size_t count) { rows_.refer(rows, count); }
+    void own() { rows_.own(); }
+
     /// For files: a row is row_values() values of 4 bytes, view()'s bits. `out` (dim()
     /// floats) receives them as floats, ready for add(). False: a value that is not finite,
     /// or something beside the last one, which this class never writes.

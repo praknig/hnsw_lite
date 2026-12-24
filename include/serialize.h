@@ -62,6 +62,8 @@ inline constexpr char kMagic[8] = {'H', 'N', 'S', 'W', 'L', 'I', 'T', 'E'};
 /// vector as given (before normalization) right after the stored vector;
 /// version 3 added the CODC section (quantization settings, codec, codes).
 inline constexpr std::uint32_t kVersion = 3;
+/// Files used in place, with a layout of their own (save_mapped(), mapped.cpp).
+inline constexpr std::uint32_t kMappedVersion = 4;
 /// The oldest version this library still reads.
 inline constexpr std::uint32_t kOldestVersion = 1;
 inline constexpr std::uint32_t kByteOrderMark = 0x01020304u;
@@ -250,10 +252,10 @@ private:
 };
 
 /// Writes the file header.
-inline void write_header(std::ostream& out, IndexKind kind) {
+inline void write_header(std::ostream& out, IndexKind kind, std::uint32_t version = kVersion) {
     unsigned char buf[24];
     std::memcpy(buf, kMagic, 8);
-    to_little_endian(kVersion, buf + 8);
+    to_little_endian(version, buf + 8);
     to_little_endian(kByteOrderMark, buf + 12);
     to_little_endian(static_cast<std::uint32_t>(kind), buf + 16);
     to_little_endian(std::uint32_t(0), buf + 20);
@@ -314,7 +316,8 @@ void write_section(std::ostream& out, std::uint32_t section_tag, Body&& body) {
  */
 class Reader {
 public:
-    explicit Reader(std::istream& in) : in_(in), errors_(in) {
+    /// Without `checksums` they are not compared (the reader still checks every size and value).
+    explicit Reader(std::istream& in, bool checksums = true) : checksums_(checksums && kVerifyChecksums), in_(in), errors_(in) {
         const auto start = in_.tellg();
         in_.seekg(0, std::ios::end);
         const auto end = in_.tellg();
@@ -324,12 +327,15 @@ public:
     }
 
     /// Reads and checks the header; throws FormatError for anything unexpected.
-    void read_header(IndexKind expected) {
+    /// `mapped`: kMappedVersion is expected, and no other.
+    void read_header(IndexKind expected, std::uint32_t mapped = 0) {
         unsigned char buf[24];
         raw(buf, sizeof buf, "header");
         if (std::memcmp(buf, kMagic, 8) != 0) throw FormatError("not an hnsw-lite index file");
         const auto version = from_little_endian<std::uint32_t>(buf + 8);
-        if (version < kOldestVersion || version > kVersion)
+        if (mapped != 0 && version != mapped)
+            throw FormatError("not a mapped index file (format version " + std::to_string(version) + "): open_mmap() needs one written by save_mapped()");
+        if (mapped == 0 && (version < kOldestVersion || version > kVersion))
             throw FormatError("unsupported format version " + std::to_string(version) + " (this library reads versions " +
                               std::to_string(kOldestVersion) + " to " + std::to_string(kVersion) + ")");
         version_ = version;
@@ -343,6 +349,9 @@ public:
                                           : std::string("unknown index kind"));
         if (from_little_endian<std::uint32_t>(buf + 20) != 0) throw FormatError("reserved header field is not zero");
     }
+
+    /// For sections without a header of their own (inside a mapped file): written as in `version`.
+    void assume_version(std::uint32_t version) { version_ = version; }
 
     /// Starts the next section, which must have tag `expected`.
     void begin_section(std::uint32_t expected, const char* name) {
@@ -364,7 +373,7 @@ public:
         if (section_left_ != 0) throw FormatError(std::string("unexpected data at the end of section ") + name_);
         unsigned char buf[4];
         raw(buf, sizeof buf, name_);
-        if (kVerifyChecksums && from_little_endian<std::uint32_t>(buf) != crc_)
+        if (checksums_ && from_little_endian<std::uint32_t>(buf) != crc_)
             throw FormatError(std::string("checksum mismatch in section ") + name_ + " (the file is damaged)");
     }
 
@@ -392,13 +401,13 @@ public:
         if (n >= kBufSize) {
             raw(dst, n, name_);
             stream_section_left_ -= n;
-            crc_ = crc32(crc_, dst, n);
+            if (checksums_) crc_ = crc32(crc_, dst, n);
             return;
         }
         const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(kBufSize, stream_section_left_));
         raw(buf_, chunk, name_);
         stream_section_left_ -= chunk;
-        crc_ = crc32(crc_, buf_, chunk);
+        if (checksums_) crc_ = crc32(crc_, buf_, chunk);
         std::memcpy(dst, buf_, n);
         buf_pos_ = n;
         buf_len_ = chunk;
@@ -468,6 +477,7 @@ private:
         file_left_ -= n;
     }
 
+    bool checksums_;
     std::istream& in_;
     StreamErrorsThrow errors_;  // running out of memory while reading is reported as such
     std::uint64_t file_left_ = 0;

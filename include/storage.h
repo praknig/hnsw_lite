@@ -132,6 +132,21 @@ public:
     const IdMap& ids() const { return ids_; }
     std::size_t size() const { return vectors_.size(); }
 
+    /// Refers to `count` rows in a mapped file (mapped.cpp): stored vectors (null: codes only,
+    /// slots are only counted) and originals (null: none kept). own() copies everything the
+    /// three parts refer to into memory.
+    void refer(std::size_t count, const std::byte* vectors, const std::byte* originals) {
+        if (!vectors) vectors_.drop_values();
+        vectors_.refer(vectors, count);
+        if (originals_) originals_->refer(originals, count);
+    }
+    void own() {
+        vectors_.own();
+        if (originals_) originals_->own();
+        graph_.own();
+        ids_.own();
+    }
+
 private:
     void check_insert(std::span<const float> v, int level, std::span<const float> original) const {
         if (v.size() != vectors_.dim()) throw std::invalid_argument("vector has wrong dimension");

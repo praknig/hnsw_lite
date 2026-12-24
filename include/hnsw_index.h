@@ -429,7 +429,7 @@ public:
 
     /// The index's planner settings (per-query settings in SearchOptions override them).
     void set_planner_params(const PlannerParams& p) {
-        const auto guard = lock_.write("set_planner_params");
+        const auto guard = lock_.write("set_planner_params", true);
         validate(p);
         const ChangeLog::Scope logged(log_, log_.begin(walop::kSetPlanner, [&] { return walop::encode_planner(p); }));
         planner_ = p;
@@ -485,10 +485,31 @@ public:
     /// truncated, from an unsupported version or of the other index kind (a
     /// failed load never produces a partly built index), and std::runtime_error
     /// if the file cannot be opened.
-    static std::unique_ptr<HnswIndex> load(const std::string& path);
+    /// Also loads a mapped file (save_mapped()), into memory: the index can then change.
+    static std::unique_ptr<HnswIndex> load(const std::string& path, const LoadOptions& options = {});
 
     /// Loads from a stream, which must be seekable (files and string streams are).
-    static std::unique_ptr<HnswIndex> load(std::istream& in);
+    static std::unique_ptr<HnswIndex> load(std::istream& in, const LoadOptions& options = {});
+
+    /// Saves a file that open_mmap() can use in place. About as large as save()'s (vectors are
+    /// padded to 64 bytes); little-endian machines only. Like save(), replaces an existing
+    /// file only once complete; an index that has the old one open keeps reading the old one
+    /// (on Windows, a file cannot be replaced while it is open this way).
+    void save_mapped(const std::string& path, const OperationOptions& options = {}) const;
+    /// The same to a stream that can seek.
+    void save_mapped(std::ostream& out, const OperationOptions& options = {}) const;
+
+    /// Opens a file written by save_mapped() without reading it into memory: searches read
+    /// pages as they touch them, the operating system can drop them again, so the index may
+    /// be larger than memory, and processes that open the same file share one copy. Metadata
+    /// is read into memory. By default the whole file is read once to check it; see
+    /// LoadOptions::verify_checksum for opening at once.
+    /// The index is read-only: every change throws std::logic_error, except
+    /// settings of searches (planner parameters); load() the file for one that can change.
+    /// Do not modify or truncate the file while it is open.
+    static std::unique_ptr<HnswIndex> open_mmap(const std::string& path, const LoadOptions& options = {});
+    /// Whether this index was opened with open_mmap().
+    bool is_mapped() const { return mapped_ != nullptr; }
 
     std::size_t size() const {
         const auto guard = lock_.read();
@@ -800,7 +821,7 @@ private:
     PreparedVector scratch_;  // reused by add(); search() uses its own copy
     SplitMix64 rng_;  // random levels
     std::unique_ptr<VectorCodec> codec_;  // null without quantization
-    std::vector<std::uint8_t> codes_;     // trained: code_size() bytes per slot (at least as many slots as stored)
+    Buffer<std::uint8_t> codes_;          // trained: code_size() bytes per slot (at least as many slots as stored)
     NodeId entry_ = kEmpty;
     int max_level_ = -1;
     std::size_t live_ = 0;
@@ -811,6 +832,12 @@ private:
     std::optional<std::unordered_set<std::uint64_t>> changed_;  // while rebuild() runs: IDs changed since its snapshot
     ChangeLog log_;  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
+    std::shared_ptr<const detail::MappedFile> mapped_;  // opened with open_mmap: what the parts above refer to
+    void save_mapped_unlocked(std::ostream& out, const OperationOptions& options) const;
+    static std::unique_ptr<HnswIndex> attach_mapped(std::shared_ptr<const detail::MappedFile> file, detail::MappedCheck check);
+    static std::unique_ptr<HnswIndex> load_mapped_layout(std::istream& in, bool verify);  // into memory
+    void write_conf(persist::Writer& w) const;  // the CONF section: settings; read_conf: an empty index with them, and whether vector values follow
+    static std::pair<std::unique_ptr<HnswIndex>, bool> read_conf(persist::Reader& r);
     void save_unlocked(std::ostream& out, const OperationOptions& options) const;  // caller holds a lock
     /// Restores the level generator if an operation leaves by an exception: a
     /// failed change must leave the index exactly as it was, generator included,

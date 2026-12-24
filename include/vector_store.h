@@ -1,5 +1,6 @@
 #pragma once
 #include <algorithm>
+#include <cstring>
 #include <span>
 #include <stdexcept>
 #include <vector>
@@ -84,6 +85,34 @@ public:
         values_ = false;
     }
     bool has_values() const { return values_; }
+
+    /// Refers to `count` rows stored one after another at `rows` (64-byte aligned, padding
+    /// included), instead of holding any: a mapped file (index_format.h). The store must be
+    /// empty, and is read only until own() copies the rows into memory of its own (which may
+    /// throw, changing nothing).
+    /// After drop_values() the rows are only counted.
+    void refer(const std::byte* rows, std::size_t count) {
+        if (!values_) {
+            count_ = count;
+            return;
+        }
+        const std::size_t shelf = (mask_ + 1) * row_bytes();
+        std::vector<AlignedBlock> shelves;
+        for (std::size_t at = 0; at < count * row_bytes(); at += shelf) shelves.emplace_back(rows + at, shelf, AlignedBlock::Borrowed{});
+        shelves_.swap(shelves);
+        count_ = count;
+    }
+    void own() {
+        std::vector<AlignedBlock> shelves;
+        shelves.reserve(shelves_.size());
+        for (std::size_t s = 0; s < shelves_.size(); ++s) {
+            shelves.emplace_back((mask_ + 1) * row_bytes(), AlignedBlock::Uninitialized{});
+            std::memcpy(shelves.back().data(), shelves_[s].data(), std::min(mask_ + 1, count_ - (s << shelf_bits_)) * row_bytes());
+        }
+        shelves_.swap(shelves);
+    }
+    /// Bytes of one row, padding included.
+    std::size_t row_bytes() const { return stride_ * sizeof(float); }
 
     std::size_t size() const { return count_; }
 

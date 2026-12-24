@@ -38,6 +38,11 @@ public:
     AlignedBlock(std::size_t bytes, Uninitialized) : size_(round_up(bytes, kAlign)) {
         data_ = static_cast<std::byte*>(::operator new(size_, std::align_val_t{kAlign}));
     }
+    /// Memory that belongs to someone else (a file mapped into memory), aligned to 64 bytes:
+    /// read only, and not freed here.
+    struct Borrowed {};
+    AlignedBlock(const std::byte* data, std::size_t bytes, Borrowed) noexcept
+        : data_(const_cast<std::byte*>(data)), size_(bytes), owned_(false) {}
     ~AlignedBlock() { release(); }
 
     // Copying is forbidden: two owners would both free the same memory.
@@ -46,12 +51,13 @@ public:
 
     // Moving is allowed: ownership is handed over, the old object becomes empty.
     AlignedBlock(AlignedBlock&& o) noexcept
-        : data_(std::exchange(o.data_, nullptr)), size_(std::exchange(o.size_, 0)) {}
+        : data_(std::exchange(o.data_, nullptr)), size_(std::exchange(o.size_, 0)), owned_(o.owned_) {}
     AlignedBlock& operator=(AlignedBlock&& o) noexcept {
         if (this != &o) {
             release();
             data_ = std::exchange(o.data_, nullptr);
             size_ = std::exchange(o.size_, 0);
+            owned_ = o.owned_;
         }
         return *this;
     }
@@ -61,10 +67,11 @@ public:
 
 private:
     void release() {
-        if (data_) ::operator delete(data_, std::align_val_t{kAlign});
+        if (data_ && owned_) ::operator delete(data_, std::align_val_t{kAlign});
     }
     std::byte* data_ = nullptr;
     std::size_t size_ = 0;
+    bool owned_ = true;
 };
 
 }  // namespace vecdb
