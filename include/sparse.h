@@ -123,6 +123,12 @@ public:
     /// Durable indexes: writes a snapshot and drops the log it covers. Returns the
     /// snapshot's LSN. Throws std::logic_error if the index is not durable.
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     /// Re-applies logged changes (durable.h recovery). Returns true if the last one,
     /// unfinished when the process stopped, was dropped. Throws FormatError when the log
     /// does not match the index.
@@ -175,8 +181,11 @@ private:
     std::size_t posting_entries_ = 0;
     std::size_t dead_entries_ = 0;
     mutable IndexLock lock_;
-    ChangeLog log_;  // write-ahead log hook (change_log.h)
+    detail::Observed observed_{"sparse"};
+    ChangeLog log_{&observed_};  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(const SparseVector& query, std::size_t k, const SearchOptions& options) const;
     void save_unlocked(std::ostream& out) const;
 };
 

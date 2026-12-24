@@ -497,21 +497,27 @@ bool Collection::write(std::uint64_t id, Prepared& p, bool may_replace, const st
 }
 
 void Collection::add(std::uint64_t id, const Document& document) {
+    detail::Timed timed(observed_, "add");
     Prepared p = prepare(document);
     (void)write(id, p, false, nullptr, nullptr);
 }
 
 bool Collection::upsert(std::uint64_t id, const Document& document) {
+    detail::Timed timed(observed_, "upsert");
     Prepared p = prepare(document);
     return write(id, p, true, nullptr, nullptr);
 }
 
 bool Collection::remove(std::uint64_t id) {
+    detail::Timed timed(observed_, "remove");
     const std::uint64_t one[1] = {id};
-    return remove_some(one, nullptr) == 1;
+    return (timed.items = remove_some(one, nullptr)) == 1;
 }
 
-std::size_t Collection::remove_batch(std::span<const std::uint64_t> ids) { return remove_some(ids, nullptr); }
+std::size_t Collection::remove_batch(std::span<const std::uint64_t> ids) {
+    detail::Timed timed(observed_, "remove_batch");
+    return timed.items = remove_some(ids, nullptr);
+}
 
 /// Tenants whose every document is in `known` are forgotten whole: their indexes dropped,
 /// not emptied one document at a time. Takes those documents out of `known`; returns how many.
@@ -583,6 +589,7 @@ std::vector<NodeId> Collection::matching(const Filter& filter) const {
 }
 
 std::size_t Collection::remove_where(const Filter& filter) {
+    detail::Timed timed(observed_, "remove_where");
     std::vector<std::uint64_t> ids;
     {
         const auto lock = read_lock(mutex_, this);
@@ -590,7 +597,7 @@ std::size_t Collection::remove_where(const Filter& filter) {
     }
     // Resolved and removed under one exclusive lock: a document added meanwhile
     // that matches stays (as if it came after), one removed meanwhile is skipped.
-    return remove_batch(ids);
+    return timed.items = remove_some(ids, nullptr);
 }
 
 /// A document stays its tenant's: changing the field would leave it in the wrong indexes.
@@ -607,12 +614,13 @@ void Collection::check_tenant_unchanged(const Metadata& changes, std::span<const
 bool Collection::set_metadata(std::uint64_t id, const Metadata& metadata) { return change_metadata(id, metadata, nullptr); }
 
 bool Collection::change_metadata(std::uint64_t id, const Metadata& metadata, const std::string* only) {
+    detail::Timed timed(observed_, "set_metadata");
     if (!replaying_) check_unreserved(metadata);
     const auto lock = write_lock(mutex_, this);
     check_changeable();
     const auto it = slot_of_.find(id);
-    if (it == slot_of_.end()) return false;
-    if (only && tenant_of(metadata_.read(it->second)) != *only) return false;
+    if (it == slot_of_.end()) return timed.none();
+    if (only && tenant_of(metadata_.read(it->second)) != *only) return timed.none();
     metadata_.validate(metadata);
     check_tenant_unchanged(metadata, std::span<const NodeId>(&it->second, 1));
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentMetadata, [&] {
@@ -623,12 +631,13 @@ bool Collection::change_metadata(std::uint64_t id, const Metadata& metadata, con
 }
 
 std::size_t Collection::set_metadata_where(const Filter& filter, const Metadata& changes) {
+    detail::Timed timed(observed_, "set_metadata_where");
     if (!replaying_) check_unreserved(changes);
     const auto lock = write_lock(mutex_, this);
     check_changeable();
     metadata_.validate(changes);
     const std::vector<NodeId> slots = matching(filter);
-    if (slots.empty()) return 0;
+    if (slots.empty()) return timed.items = 0;
     check_tenant_unchanged(changes, slots);
     std::vector<std::uint64_t> ids;
     for (const NodeId n : slots) ids.push_back(id_of_[n]);
@@ -636,7 +645,7 @@ std::size_t Collection::set_metadata_where(const Filter& filter, const Metadata&
     MetadataStore staged = metadata_;  // all or nothing
     for (const NodeId n : slots) staged.update(n, changes);
     metadata_ = std::move(staged);
-    return slots.size();
+    return timed.items = slots.size();
 }
 
 // ---------------------------------------------------------------- reading
@@ -790,14 +799,18 @@ void Collection::check_query(const CollectionQuery& q, const CollectionSearchOpt
 }
 
 std::vector<CollectionHit> Collection::search(const CollectionQuery& q, std::size_t k, const CollectionSearchOptions& o) const {
+    detail::Timed timed(observed_, "search");
+    timed.event.k = k;
     check_query(q, o);
     const auto lock = read_lock(mutex_, this);
     const Searching guard(this);
-    return search_unlocked(q, k, o);
+    auto hits = search_unlocked(q, k, o, nullptr, timed ? &timed.event.stats.emplace() : nullptr);
+    timed.event.results = hits.size();
+    return hits;
 }
 
 std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q, std::size_t k, const CollectionSearchOptions& o,
-                                                       const std::vector<std::uint64_t>* among) const {
+                                                       const std::vector<std::uint64_t>* among, SearchStats* work) const {
     const bool use_vector = !q.vector.empty(), use_text = !q.text.empty(), use_sparse = !q.sparse.empty() || !q.sparse.values.empty();
     if (o.stopped_early) *o.stopped_early = false;
     if (k == 0 || slot_of_.empty()) return {};
@@ -835,7 +848,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
     };
     std::vector<List> lists;
     const std::size_t ef = o.ef ? o.ef : options_.ef ? std::max(options_.ef, depth) : std::max<std::size_t>(depth, 64);
-    bool stopped = false;
+    bool stopped = false, graphs = false;
     // One list per side the query uses: each tenant's best, merged, where several are searched.
     const auto run = [&](std::size_t which, double weight, auto&& search_side) {
         List l{{}, weight, which};
@@ -845,6 +858,13 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
             with_stats.stats = &st;
             auto results = search_side(*sides, with_stats);
             stopped = stopped || st.stopped_early;
+            if (work) {  // observed: what all sides did together; how, as the first graph did it
+                const std::size_t visited = work->nodes_visited + st.nodes_visited, distances = work->distance_computations + st.distance_computations;
+                if (!std::exchange(graphs, graphs || st.ef != 0) && (st.ef != 0 || work->strategy == Strategy::Auto)) *work = st;
+                work->nodes_visited = visited;
+                work->distance_computations = distances;
+                work->stopped_early = stopped;
+            }
             if (scope.size() == 1) l.results = std::move(results);
             else l.results.insert(l.results.end(), results.begin(), results.end());
         }
@@ -967,6 +987,8 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
 }
 
 std::vector<CollectionHit> Collection::recommend(const Recommend& r, std::size_t k, const CollectionSearchOptions& o) const {
+    detail::Timed timed(observed_, "recommend");
+    timed.event.k = k;
     if (r.positive.empty()) throw std::invalid_argument("recommend: give at least one positive example");
     if (options_.dim == 0) throw std::invalid_argument("recommend: the collection has no vectors");
     check_scope(o);
@@ -1009,13 +1031,16 @@ std::vector<CollectionHit> Collection::recommend(const Recommend& r, std::size_t
     check_query(q, o);
     // The examples take places in the ranking: ask for that many more, then drop them.
     const std::size_t wanted = k > std::numeric_limits<std::size_t>::max() - examples.size() ? std::numeric_limits<std::size_t>::max() : k + examples.size();
-    std::vector<CollectionHit> hits = search_unlocked(q, wanted, o);
+    std::vector<CollectionHit> hits = search_unlocked(q, wanted, o, nullptr, timed ? &timed.event.stats.emplace() : nullptr);
     std::erase_if(hits, [&](const CollectionHit& h) { return examples.count(h.id) != 0; });
     if (hits.size() > k) hits.resize(k);
+    timed.event.results = hits.size();
     return hits;
 }
 
 std::vector<CollectionGroup> Collection::search_groups(const CollectionQuery& q, const GroupBy& g, const CollectionSearchOptions& o) const {
+    detail::Timed timed(observed_, "search_groups");
+    timed.event.k = g.groups;
     if (g.field.empty()) throw std::invalid_argument("search_groups: the field name is empty");
     check_query(q, o);
     const auto lock = read_lock(mutex_, this);
@@ -1090,6 +1115,7 @@ std::vector<CollectionGroup> Collection::search_groups(const CollectionQuery& q,
             std::vector<CollectionHit> hits = search_unlocked(q, g.per_group, within, members.size() <= 4096 ? &ids : nullptr);
             if (hits.size() > group.hits.size()) group.hits = std::move(hits);  // the group's best, by a search of it alone
         }
+    for (const CollectionGroup& group : out) timed.event.results += group.hits.size();
     return out;
 }
 
@@ -1480,6 +1506,7 @@ std::uint64_t Collection::keyed_id(std::string_view key, const Runtime& rt) cons
 }
 
 void Collection::add(std::string_view key, const Document& document) {
+    detail::Timed timed(observed_, "add");
     const Runtime rt = runtime();
     const std::uint64_t id = keyed_id(key, rt);
     Prepared p = prepare_keyed(document, key, rt);
@@ -1487,6 +1514,7 @@ void Collection::add(std::string_view key, const Document& document) {
 }
 
 bool Collection::upsert(std::string_view key, const Document& document) {
+    detail::Timed timed(observed_, "upsert");
     const Runtime rt = runtime();
     const std::uint64_t id = keyed_id(key, rt);
     Prepared p = prepare_keyed(document, key, rt);
@@ -1542,8 +1570,9 @@ bool Collection::set_metadata(std::string_view key, const Metadata& metadata) {
 }
 
 bool Collection::remove(std::string_view key) {
+    detail::Timed timed(observed_, "remove");
     const std::uint64_t id[1] = {keyed_id(key, runtime())};
-    return remove_some(id, nullptr, &key) == 1;
+    return (timed.items = remove_some(id, nullptr, &key)) == 1;
 }
 
 bool Collection::contains(std::string_view key) const { return get(key).has_value(); }
@@ -1650,6 +1679,8 @@ MaintenanceStatus Collection::maintenance_status() const {
 
 MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     if (searching_here()) throw std::logic_error("maintain: refused from inside a search of this collection");
+    detail::Timed timed(observed_, "maintain");
+    timed.items = 0;
     const std::lock_guard<std::mutex> one(maintenance_mutex_);
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
@@ -1702,7 +1733,12 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
                 uo.max_nodes = p.upkeep_nodes;
                 OperationOptions oo;
                 oo.deadline = deadline;
-                const UpkeepStats done = index.upkeep(uo, oo);
+                const UpkeepStats done = [&] {
+                    detail::Timed repairing(observed_, "upkeep");
+                    const UpkeepStats u = index.upkeep(uo, oo);
+                    repairing.items = u.nodes_repaired;
+                    return u;
+                }();
                 r.upkeep.complete = done.complete && (!r.upkept || r.upkeep.complete);  // all of them
                 r.upkeep.nodes_repaired += done.nodes_repaired;
                 r.upkeep.links_replaced += done.links_replaced;
@@ -1739,7 +1775,12 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
                     if (drifted) {
                         note(fmt("rebuild due: codec error %.3g is over the drift limit (retrained: %.3g)", *h.codec_error,
                                               *h.codec_error_retrained));
-                        const RebuildStats done = index.rebuild();
+                        const RebuildStats done = [&] {
+                            detail::Timed rebuilding(observed_, "rebuild");
+                            const RebuildStats b = index.rebuild();
+                            rebuilding.items = b.kept;
+                            return b;
+                        }();
                         r.rebuild.kept += done.kept;
                         r.rebuild.reclaimed += done.reclaimed;
                         r.rebuild.caught_up += done.caught_up;
@@ -1791,6 +1832,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     const std::lock_guard<std::mutex> l(report_mutex_);
     last_report_ = r;
     ++rounds_;
+    timed.items = r.notes.size();
     return r;
 }
 
@@ -1830,18 +1872,21 @@ CollectionSearchOptions CollectionTenant::within(const CollectionSearchOptions& 
 }
 
 void CollectionTenant::add(std::uint64_t id, const Document& document) {
+    detail::Timed timed(c_->observed_, "add");
     Collection::Prepared p = c_->prepare(owned(document));
     (void)c_->write(id, p, false, nullptr, &name_);
 }
 
 bool CollectionTenant::upsert(std::uint64_t id, const Document& document) {
+    detail::Timed timed(c_->observed_, "upsert");
     Collection::Prepared p = c_->prepare(owned(document));
     return c_->write(id, p, true, nullptr, &name_);
 }
 
 bool CollectionTenant::remove(std::uint64_t id) {
+    detail::Timed timed(c_->observed_, "remove");
     const std::uint64_t one[1] = {id};
-    return c_->remove_some(one, &name_) == 1;
+    return (timed.items = c_->remove_some(one, &name_)) == 1;
 }
 
 std::size_t CollectionTenant::remove_where(const Filter& filter) { return c_->remove_where(filter && mine()); }
@@ -1898,6 +1943,7 @@ std::uint64_t CollectionTenant::id_of(std::string_view key) const {
 }
 
 void CollectionTenant::add(std::string_view key, const Document& document) {
+    detail::Timed timed(c_->observed_, "add");
     const Collection::Runtime rt = c_->runtime();
     (void)c_->keyed_id(key, rt);  // refused without string ids
     Collection::Prepared p = c_->prepare_keyed(owned(document), key, rt);
@@ -1905,6 +1951,7 @@ void CollectionTenant::add(std::string_view key, const Document& document) {
 }
 
 bool CollectionTenant::upsert(std::string_view key, const Document& document) {
+    detail::Timed timed(c_->observed_, "upsert");
     const Collection::Runtime rt = c_->runtime();
     (void)c_->keyed_id(key, rt);
     Collection::Prepared p = c_->prepare_keyed(owned(document), key, rt);
@@ -1912,9 +1959,10 @@ bool CollectionTenant::upsert(std::string_view key, const Document& document) {
 }
 
 bool CollectionTenant::remove(std::string_view key) {
+    detail::Timed timed(c_->observed_, "remove");
     (void)c_->keyed_id(key, c_->runtime());
     const std::uint64_t id[1] = {id_of(key)};
-    return c_->remove_some(id, &name_, &key) == 1;
+    return (timed.items = c_->remove_some(id, &name_, &key)) == 1;
 }
 
 bool CollectionTenant::contains(std::string_view key) const { return get(key).has_value(); }

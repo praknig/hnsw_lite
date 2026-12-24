@@ -126,6 +126,7 @@ void SparseIndex::insert_unlocked(std::uint64_t id, SparseVector v, const Metada
 }
 
 void SparseIndex::add(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "add");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("add");
     if (slot_of_.count(id)) throw std::invalid_argument("duplicate id " + std::to_string(id));
@@ -149,8 +150,9 @@ bool SparseIndex::remove_unlocked(std::uint64_t id) {
 }
 
 bool SparseIndex::remove(std::uint64_t id) {
+    detail::Timed timed(observed_, "remove");
     const auto guard = lock_.write("remove");
-    if (!slot_of_.count(id)) return false;
+    if (!slot_of_.count(id)) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemove, [&] { return walop::encode_ids(std::span<const std::uint64_t>(&id, 1)); }));
     const bool removed = remove_unlocked(id);
     maybe_compact();
@@ -158,6 +160,7 @@ bool SparseIndex::remove(std::uint64_t id) {
 }
 
 std::size_t SparseIndex::remove_batch(std::span<const std::uint64_t> ids) {
+    detail::Timed timed(observed_, "remove_batch");
     const auto guard = lock_.write("remove_batch");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] { return walop::encode_ids(ids); }));
     std::size_t n = 0;
@@ -166,16 +169,17 @@ std::size_t SparseIndex::remove_batch(std::span<const std::uint64_t> ids) {
         for (const std::uint64_t id : ids) n += remove_unlocked(id);
     }
     maybe_compact();
-    return n;
+    return timed.items = n;
 }
 
 std::size_t SparseIndex::remove_where(const Filter& filter) {
+    detail::Timed timed(observed_, "remove_where");
     const auto guard = lock_.write("remove_where");
     const CompiledFilter compiled(filter, metadata_);
     std::vector<std::uint64_t> ids;
     for (NodeId n = 0; n < id_of_.size(); ++n)
         if (live_[n] && compiled.matches(n)) ids.push_back(id_of_[n]);
-    if (ids.empty()) return 0;
+    if (ids.empty()) return timed.items = 0;
     // Logged resolved, as IDs: replay never depends on evaluating the filter again.
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] { return walop::encode_ids(ids); }));
     {
@@ -183,13 +187,14 @@ std::size_t SparseIndex::remove_where(const Filter& filter) {
         for (const std::uint64_t id : ids) (void)remove_unlocked(id);
     }
     maybe_compact();
-    return ids.size();
+    return timed.items = ids.size();
 }
 
 bool SparseIndex::update(std::uint64_t id, const SparseVector& vector) {
+    detail::Timed timed(observed_, "update");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("update");
-    if (!slot_of_.count(id)) return false;
+    if (!slot_of_.count(id)) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpdate, id, v, nullptr); }));
     insert_unlocked(id, std::move(v), nullptr, true);
     maybe_compact();
@@ -197,9 +202,10 @@ bool SparseIndex::update(std::uint64_t id, const SparseVector& vector) {
 }
 
 bool SparseIndex::update(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "update");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("update");
-    if (!slot_of_.count(id)) return false;
+    if (!slot_of_.count(id)) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpdate, id, v, &metadata); }));
     insert_unlocked(id, std::move(v), &metadata, false);
     maybe_compact();
@@ -207,6 +213,7 @@ bool SparseIndex::update(std::uint64_t id, const SparseVector& vector, const Met
 }
 
 bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector) {
+    detail::Timed timed(observed_, "upsert");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("upsert");
     const bool added = !slot_of_.count(id);
@@ -217,6 +224,7 @@ bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector) {
 }
 
 bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "upsert");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("upsert");
     const bool added = !slot_of_.count(id);
@@ -227,9 +235,10 @@ bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector, const Met
 }
 
 bool SparseIndex::set_metadata(std::uint64_t id, const Metadata& metadata) {
+    detail::Timed timed(observed_, "set_metadata");
     const auto guard = lock_.write("set_metadata");
     const auto it = slot_of_.find(id);
-    if (it == slot_of_.end()) return false;
+    if (it == slot_of_.end()) return timed.none();
     const auto payload = [&] { return walop::encode_set_metadata(std::span<const std::uint64_t>(&id, 1), metadata); };
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadata, payload));
     metadata_.update(it->second, metadata);
@@ -472,6 +481,10 @@ std::optional<std::vector<SearchResult>> SparseIndex::skip_search(const SparseVe
 }
 
 std::vector<SearchResult> SparseIndex::search(const SparseVector& query, std::size_t k, const SearchOptions& options) const {
+    return detail::observed_search(observed_, k, options, [&](const SearchOptions& o) { return search_now(query, k, o); }, false);
+}
+
+std::vector<SearchResult> SparseIndex::search_now(const SparseVector& query, std::size_t k, const SearchOptions& options) const {
     if (options.diversity) throw std::invalid_argument("SearchOptions::diversity: dense indexes only (it compares the documents' vectors)");
     if (options.modifiers && !options.modifiers->empty()) {  // opt-in: base score is the dot product
         const ScoreModifiers& m = *options.modifiers;
@@ -626,6 +639,8 @@ void SparseIndex::maybe_compact() {
     const std::size_t dead_slots = id_of_.size() - live_count_;
     if ((dead_entries_ > 1024 && dead_entries_ > posting_entries_ - dead_entries_) || (dead_slots > 1024 && dead_slots > live_count_)) {
         try {
+            detail::Timed timed(observed_, "compact");
+            timed.items = live_count_;
             compact_unlocked();  // all or nothing
         } catch (const std::bad_alloc&) {
             // Optional: the change before it is done, and the next one retries.
@@ -634,7 +649,9 @@ void SparseIndex::maybe_compact() {
 }
 
 void SparseIndex::compact() {
+    detail::Timed timed(observed_, "compact");
     const auto guard = lock_.write("compact");
+    timed.items = live_count_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kCompact, [] { return std::vector<unsigned char>{}; }));
     compact_unlocked();
 }

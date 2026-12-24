@@ -252,6 +252,12 @@ public:
     /// failed log (the snapshot holds the true state). Only for durable indexes
     /// (std::logic_error).
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, std::size_t ef = 64,
@@ -777,6 +783,8 @@ public:
     };
 
 private:
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(std::span<const float> query, std::size_t k, std::size_t ef, const SearchOptions& options) const;
     std::optional<InsertPlan> plan_insert(std::uint64_t id, std::span<const float> vector) const;
     bool plan_holds(const InsertPlan* plan, NodeId ignore, NodeId slot) const;
     void simulate_repair(NodeId node, std::vector<InsertPlan::Relink>& relinks) const;  // repair_neighbors, reading only
@@ -864,7 +872,8 @@ private:
     std::size_t updates_since_upkeep_ = 0;
     double auto_compact_ = 0;  // see set_auto_compact
     std::optional<std::unordered_set<std::uint64_t>> changed_;  // while rebuild() runs: IDs changed since its snapshot
-    ChangeLog log_;  // write-ahead log hook (change_log.h)
+    detail::Observed observed_{"hnsw"};
+    ChangeLog log_{&observed_};  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
     std::shared_ptr<const detail::MappedFile> mapped_;  // opened with open_mmap: what the parts above refer to
     void save_mapped_unlocked(std::ostream& out, const OperationOptions& options) const;

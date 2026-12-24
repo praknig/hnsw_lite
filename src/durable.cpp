@@ -213,7 +213,7 @@ std::uint64_t checkpoint_dir(detail::DurableState& d, ChangeLog& log, Save&& sav
     //    earlier attempt rotated already and then failed to write its snapshot, the
     //    log is still that segment, with nothing in it: retry the snapshot alone.
     if (log.writer().path() != segment) {
-        if (!log.writer().broken()) log.writer().sync();
+        if (!log.writer().broken()) log.sync();
         log.rotate(WalWriter::create(segment, d.identity, lsn));  // heals a failed log: the snapshot holds the true state
         wal::sync_directory(d.dir);
     }
@@ -254,6 +254,7 @@ std::unique_ptr<HnswIndex> HnswIndex::open_durable(const std::string& dir, std::
 
 std::uint64_t HnswIndex::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.settled_read();  // no change (nor a batch midway) until the snapshot is written
     return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });
@@ -279,6 +280,7 @@ std::unique_ptr<FlatIndex> FlatIndex::open_durable(const std::string& dir, std::
 
 std::uint64_t FlatIndex::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.read();
     return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });
@@ -304,6 +306,7 @@ std::unique_ptr<SparseIndex> SparseIndex::open_durable(const std::string& dir, S
 
 std::uint64_t SparseIndex::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.read();
     return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out); });
@@ -368,6 +371,7 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
 std::uint64_t Collection::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable collection (open it with Collection::open)");
     if (searching_here()) throw std::logic_error("checkpoint: refused from inside a search of this collection");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const std::shared_lock<SharedMutex> lock(mutex_);  // no change can run until the snapshot is written
     const std::uint64_t lsn = checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out); });

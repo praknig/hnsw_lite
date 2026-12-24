@@ -45,6 +45,7 @@
 #include "durable.h"
 #include "hnsw_index.h"
 #include "multivector.h"
+#include "observe.h"
 #include "sparse.h"
 
 namespace vecdb {
@@ -358,6 +359,12 @@ public:
     static std::unique_ptr<Collection> open(const std::string& dir, CollectionOptions options, RecoveryStats* stats = nullptr);
     /// A snapshot and a new log segment (durable collections only: std::logic_error).
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
     /// Adds a document (std::invalid_argument for a duplicate ID or invalid parts).
@@ -539,7 +546,7 @@ private:
     void count_churn(Sides& s, const Parts& old) const;  // the vectors of a document replaced or removed
     void release_slot(NodeId slot);  // of a removed document; free_ has room
     std::vector<CollectionHit> search_unlocked(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options,
-                                               const std::vector<std::uint64_t>* among = nullptr) const;  // among: only these documents, exactly
+                                               const std::vector<std::uint64_t>* among = nullptr, SearchStats* work = nullptr) const;  // among: only these documents, exactly
     /// The runtime settings (expiry, string keys), read once under the lock: an operation
     /// uses one consistent snapshot, as if it ran entirely before or after a change.
     struct Runtime {
@@ -584,7 +591,8 @@ private:
     std::vector<NodeId> free_;
     bool failed_ = false;  // a rollback failed: changes refused
     mutable SharedMutex mutex_;  // not std::shared_mutex: see SharedMutex
-    ChangeLog log_;
+    detail::Observed observed_{"collection"};
+    ChangeLog log_{&observed_};
     std::shared_ptr<detail::DurableState> durable_;
     // Maintenance.
     void stop_maintenance();

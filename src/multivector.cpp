@@ -102,6 +102,7 @@ void MultiVectorIndex::drop(std::size_t row) {
 }
 
 void MultiVectorIndex::add(std::uint64_t id, std::span<const float> vectors) {
+    detail::Timed timed(observed_, "add");
     const auto lock = detail::write_lock(mutex_, this, "MultiVectorIndex");
     const std::size_t n = check(vectors);
     if (row_of_.count(id)) throw std::invalid_argument("MultiVectorIndex: duplicate id " + std::to_string(id));
@@ -115,6 +116,7 @@ void MultiVectorIndex::add(std::uint64_t id, std::span<const float> vectors) {
 }
 
 bool MultiVectorIndex::upsert(std::uint64_t id, std::span<const float> vectors) {
+    detail::Timed timed(observed_, "upsert");
     const auto lock = detail::write_lock(mutex_, this, "MultiVectorIndex");
     const std::size_t n = check(vectors);
     const auto [it, fresh] = row_of_.try_emplace(id, 0);
@@ -139,6 +141,8 @@ bool MultiVectorIndex::upsert(std::uint64_t id, std::span<const float> vectors) 
 
 void MultiVectorIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const std::size_t> counts, std::span<const float> vectors,
                                  std::size_t threads) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     const auto lock = detail::write_lock(mutex_, this, "MultiVectorIndex");
     if (counts.size() != ids.size()) throw std::invalid_argument("MultiVectorIndex::add_batch: one count per document is required");
     std::size_t total = 0;
@@ -176,9 +180,10 @@ void MultiVectorIndex::add_batch(std::span<const std::uint64_t> ids, std::span<c
 }
 
 bool MultiVectorIndex::remove(std::uint64_t id) {
+    detail::Timed timed(observed_, "remove");
     const auto lock = detail::write_lock(mutex_, this, "MultiVectorIndex");
     const auto it = row_of_.find(id);
-    if (it == row_of_.end()) return false;
+    if (it == row_of_.end()) return timed.none();
     drop(it->second);
     row_of_.erase(it);
     return true;
@@ -223,11 +228,17 @@ std::vector<std::uint64_t> MultiVectorIndex::ids() const {
 }
 
 UpkeepStats MultiVectorIndex::upkeep(const UpkeepOptions& upkeep_options, const OperationOptions& options) {
-    return tokens_->upkeep(upkeep_options, options);  // under the inner index's own lock: searches go on
+    detail::Timed timed(observed_, "upkeep");
+    const UpkeepStats st = tokens_->upkeep(upkeep_options, options);  // under the inner index's own lock: searches go on
+    timed.items = st.nodes_repaired;
+    return st;
 }
 
 RebuildStats MultiVectorIndex::rebuild(const RebuildOptions& rebuild_options, const OperationOptions& options) {
-    return tokens_->rebuild(rebuild_options, options);
+    detail::Timed timed(observed_, "rebuild");
+    const RebuildStats st = tokens_->rebuild(rebuild_options, options);
+    timed.items = st.kept;
+    return st;
 }
 
 // ---------------------------------------------------------------- search
@@ -283,6 +294,11 @@ std::vector<SearchResult> MultiVectorIndex::compare(std::span<const float> query
 
 std::vector<SearchResult> MultiVectorIndex::search(std::span<const float> query, std::size_t k, const SearchOptions& options,
                                                    const MaxSimOptions& maxsim) const {
+    return detail::observed_search(observed_, k, options, [&](const SearchOptions& o) { return search_now(query, k, o, maxsim); });
+}
+
+std::vector<SearchResult> MultiVectorIndex::search_now(std::span<const float> query, std::size_t k, const SearchOptions& options,
+                                                       const MaxSimOptions& maxsim) const {
     if (options.filter || options.planner || options.probes || options.target_recall || options.modifiers || options.diversity)
         throw std::invalid_argument("MultiVectorIndex::search: of the options, only predicate, among, strategy, deadline, cancel and stats apply");
     const auto lock = detail::read_lock(mutex_, this);

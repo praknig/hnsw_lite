@@ -104,6 +104,9 @@ public:
     static std::unique_ptr<MultiVectorIndex> load(const std::string& path);
     static std::unique_ptr<MultiVectorIndex> load(std::istream& in);
 
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
+
 private:
     friend class Collection;  // looks after the inner index (maintain())
     struct Row {
@@ -117,6 +120,8 @@ private:
     std::size_t put(std::uint64_t id, std::span<const float> vectors, std::size_t count);
     void drop(std::size_t row);
     void append_tokens(std::size_t row, std::vector<std::uint64_t>& out) const;
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(std::span<const float> query, std::size_t k, const SearchOptions& options, const MaxSimOptions& maxsim) const;
     std::vector<SearchResult> compare(std::span<const float> query, std::span<const std::size_t> rows, std::size_t k, SearchStats& stats,
                                       const SearchOptions& options) const;
 
@@ -124,6 +129,7 @@ private:
     std::vector<Row> rows_;
     std::vector<std::size_t> free_;
     std::unordered_map<std::uint64_t, std::size_t> row_of_;
+    detail::Observed observed_{"multivector"};
     mutable SharedMutex mutex_;
 };
 

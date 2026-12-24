@@ -10,9 +10,12 @@
 namespace vecdb {
 
 UpkeepStats HnswIndex::upkeep(const UpkeepOptions& upkeep_options, const OperationOptions& options) {
+    detail::Timed timed(observed_, "upkeep");
     const auto guard = lock_.write("upkeep");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpkeep, [&] { return walop::encode_upkeep(upkeep_options); }));
-    return upkeep_unlocked(upkeep_options, options);
+    const UpkeepStats st = upkeep_unlocked(upkeep_options, options);
+    timed.items = st.nodes_repaired;
+    return st;
 }
 
 UpkeepStats HnswIndex::upkeep_unlocked(const UpkeepOptions& upkeep_options, const OperationOptions& options) {

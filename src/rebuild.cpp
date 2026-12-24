@@ -14,6 +14,7 @@
 namespace vecdb {
 
 RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const OperationOptions& options) {
+    detail::Timed timed(observed_, "rebuild");
     // 1. Under the lock: a snapshot of every record, and from now on every
     //    changed ID is recorded (note_change).
     struct Snapshot {
@@ -145,10 +146,12 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
     visited_pool_.clear();
     changed_.reset();
     st.kept = live_;
+    timed.items = st.kept;
     return st;
 }
 
 RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const OperationOptions& options) {
+    detail::Timed timed(observed_, "rebuild");
     // 1. Under the lock: the stored (prepared) vectors by ID; tracking starts.
     RebuildStats st;
     std::vector<std::uint64_t> snapshot_ids;
@@ -288,6 +291,7 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
     updates_since_upkeep_ = 0;
     changed_.reset();
     st.kept = live_;
+    timed.items = st.kept;
     return st;
 }
 

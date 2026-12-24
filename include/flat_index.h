@@ -136,6 +136,12 @@ public:
     /// failed log (the snapshot holds the true state). Only for durable indexes
     /// (std::logic_error).
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, const SearchOptions& options = {},
@@ -355,6 +361,8 @@ public:
     const MetadataStore& metadata() const { return metadata_; }
 
 private:
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(std::span<const float> query, std::size_t k, const SearchOptions& options) const;
     /// Prepares `vector` into scratch_ (validated, normalized for cosine) and checks the
     /// codec can encode it (float16's range): every write path calls it before changing anything.
     void prepare_checked(std::span<const float> vector);
@@ -428,7 +436,8 @@ private:
     std::size_t removals_since_upkeep_ = 0;  // for health(): counted where each change is final
     std::size_t updates_since_upkeep_ = 0;
     std::optional<std::unordered_set<std::uint64_t>> changed_;  // while rebuild() runs: IDs changed since its snapshot
-    ChangeLog log_;  // write-ahead log hook (change_log.h)
+    detail::Observed observed_{"flat"};
+    ChangeLog log_{&observed_};  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
     std::shared_ptr<const detail::MappedFile> mapped_;  // opened with open_mmap: what the parts above refer to
     void save_mapped_unlocked(std::ostream& out, const OperationOptions& options) const;

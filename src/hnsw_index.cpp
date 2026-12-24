@@ -912,6 +912,7 @@ void HnswIndex::link_back(NodeId node, std::span<const NodeId> neighbors, int le
 }
 
 void HnswIndex::add(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "add");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("add");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kAdd, [&] { return walop::encode_add(id, vector, metadata); }));
@@ -978,6 +979,8 @@ void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, co
 
 void HnswIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors, std::size_t threads,
                           const OperationOptions& options) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     if (!testing::insert_planning()) {  // tests: all of it under the write lock, as before
         const auto guard = lock_.write("add_batch");
         const ChangeLog::Scope logged(log_, log_.begin(walop::kAddBatch, [&] { return walop::encode_add_batch(ids, vectors, {}); }));
@@ -991,6 +994,8 @@ void HnswIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const fl
 
 void HnswIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors,
                           std::span<const Metadata> metadata, std::size_t threads, const OperationOptions& options) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     if (metadata.size() != ids.size()) throw std::invalid_argument("add_batch: one metadata entry per vector is required");
     if (!testing::insert_planning()) {  // tests: all of it under the write lock, as before
         const auto guard = lock_.write("add_batch");
@@ -1658,10 +1663,11 @@ void HnswIndex::choose_new_entry() {
 }
 
 bool HnswIndex::remove(std::uint64_t id) {
+    detail::Timed timed(observed_, "remove");
     const auto guard = lock_.write("remove");
     IdMap& ids = storage_.ids();
     const auto node = ids.find(id);
-    if (!node) return false;
+    if (!node) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemove, [&] { return walop::encode_ids(std::span<const std::uint64_t>(&id, 1)); }));
     note_change(id);
     reserve_one_more(free_slots_);  // may throw; nothing changed yet
@@ -1682,21 +1688,23 @@ bool HnswIndex::remove(std::uint64_t id) {
 }
 
 bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) {
+    detail::Timed timed(observed_, "update");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr, plan ? &*plan : nullptr);
+    return replace(id, vector, nullptr, plan ? &*plan : nullptr) || timed.none();
 }
 
 bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "update");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata, plan ? &*plan : nullptr);
+    return replace(id, vector, &metadata, plan ? &*plan : nullptr) || timed.none();
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector) { return upsert(id, vector, plan_upsert(id, vector)); }
@@ -1710,6 +1718,7 @@ HnswIndex::UpsertPlan HnswIndex::plan_upsert(std::uint64_t id, std::span<const f
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const UpsertPlan& prepared) {
+    detail::Timed timed(observed_, "upsert");
     // Another index's plan, or another ID's, is not this insertion's: done directly then.
     const InsertPlan* const plan = prepared.owner_ == this && prepared.id_ == id && prepared.plan_ ? &*prepared.plan_ : nullptr;
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
@@ -1723,6 +1732,7 @@ bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Up
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "upsert");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = storage_.ids().find(id).has_value();
@@ -1884,7 +1894,9 @@ void HnswIndex::train_codec_unlocked() {
 }
 
 void HnswIndex::train_codec() {
+    detail::Timed timed(observed_, "train_codec");
     const auto guard = lock_.write("train_codec");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kTrainCodec, [] { return std::vector<unsigned char>{}; }));
     train_codec_unlocked();
 }
@@ -1997,18 +2009,20 @@ std::size_t HnswIndex::count_where(const Filter& filter) const {
 }
 
 std::size_t HnswIndex::remove_where(const Filter& filter) {
+    detail::Timed timed(observed_, "remove_where");
     const auto guard = lock_.write("remove_where");
     const std::vector<NodeId> slots = matching_slots(filter);
-    if (slots.empty()) return 0;
+    if (slots.empty()) return timed.items = 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] {  // logged as the IDs it matched
         std::vector<std::uint64_t> ids;
         for (NodeId n : slots) ids.push_back(storage_.ids().external(n));
         return walop::encode_ids(ids);
     }));
-    return remove_slots(slots);
+    return timed.items = remove_slots(slots);
 }
 
 std::size_t HnswIndex::remove_batch(std::span<const std::uint64_t> ids) {
+    detail::Timed timed(observed_, "remove_batch");
     const auto guard = lock_.write("remove_batch");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] { return walop::encode_ids(ids); }));
     std::vector<NodeId> slots;
@@ -2017,7 +2031,7 @@ std::size_t HnswIndex::remove_batch(std::span<const std::uint64_t> ids) {
         if (const auto node = storage_.ids().find(id)) slots.push_back(*node);  // unknown IDs are skipped
     std::sort(slots.begin(), slots.end());
     slots.erase(std::unique(slots.begin(), slots.end()), slots.end());  // repeated IDs count once
-    return remove_slots(slots);
+    return timed.items = remove_slots(slots);
 }
 
 std::size_t HnswIndex::remove_slots(const std::vector<NodeId>& slots) {
@@ -2051,10 +2065,11 @@ std::size_t HnswIndex::remove_slots(const std::vector<NodeId>& slots) {
 }
 
 std::size_t HnswIndex::set_metadata_where(const Filter& filter, const Metadata& changes) {
+    detail::Timed timed(observed_, "set_metadata_where");
     const auto guard = lock_.write("set_metadata_where");
     metadata_.validate(changes);  // rejected even when nothing matches
     const std::vector<NodeId> slots = matching_slots(filter);
-    if (slots.empty()) return 0;
+    if (slots.empty()) return timed.items = 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadataIds, [&] {  // logged as the IDs it matched
         std::vector<std::uint64_t> ids;
         for (NodeId n : slots) ids.push_back(storage_.ids().external(n));
@@ -2064,13 +2079,14 @@ std::size_t HnswIndex::set_metadata_where(const Filter& filter, const Metadata& 
     MetadataStore staged = metadata_;  // all or nothing: change a copy, swap it in when complete
     for (NodeId n : slots) staged.update(n, changes);
     metadata_ = std::move(staged);
-    return slots.size();
+    return timed.items = slots.size();
 }
 
 bool HnswIndex::set_metadata(std::uint64_t id, const Metadata& metadata) {
+    detail::Timed timed(observed_, "set_metadata");
     const auto guard = lock_.write("set_metadata");
     const auto node = storage_.ids().find(id);
-    if (!node) return false;
+    if (!node) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadata, [&] { return walop::encode_set_metadata(std::span<const std::uint64_t>(&id, 1), metadata); }));
     note_change(id);
     metadata_.update(*node, metadata);
@@ -2097,6 +2113,11 @@ Eligibility HnswIndex::eligibility(const SearchOptions& options, std::optional<C
 }
 
 std::vector<SearchResult> HnswIndex::search(std::span<const float> query, std::size_t k, std::size_t ef,
+                                            const SearchOptions& options) const {
+    return detail::observed_search(observed_, k, options, [&](const SearchOptions& o) { return search_now(query, k, ef, o); });
+}
+
+std::vector<SearchResult> HnswIndex::search_now(std::span<const float> query, std::size_t k, std::size_t ef,
                                             const SearchOptions& options) const {
     const bool modify = options.modifiers && !options.modifiers->empty();
     if (modify || options.diversity) {  // opt-in: a larger pool, re-scored by metadata and/or diversified
@@ -2525,8 +2546,11 @@ EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, con
 std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                std::size_t ef, std::size_t threads,
                                                                const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_batch");
+    timed.event.k = k;
     const auto guard = lock_.read();
     const std::size_t nq = validate_batch(queries, dim(), metric_);  // every query checked before any work
+    timed.event.queries = nq;
     std::optional<CompiledFilter> compiled;
     Eligibility eligible = eligibility(options, compiled);
     std::vector<NodeId> rows;
@@ -2566,11 +2590,15 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
         pool_.get(workers)->parallel_for(workers, worker_loop);
     }
     if (options.stats) options.stats->stopped_early = any_stopped.load();
+    if (timed)
+        for (const auto& r : results) timed.event.results += r.size();
     return results;
 }
 
 std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, float radius,
                                                   std::size_t max_results, const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_range");
+    timed.event.k = max_results;
     const auto guard = lock_.read();
     // Full precision: shadows the code marker of a search this one may be nested in
     // (from its predicate), which would otherwise compare codes with that search's query.
@@ -2648,17 +2676,22 @@ std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, 
     std::vector<SearchResult> results;
     results.reserve(hits.size());
     for (const Candidate& c : hits) results.push_back({storage_.ids().external(c.id), c.distance});
+    timed.event.results = results.size();
     return results;
 }
 
 CompactStats HnswIndex::compact(const OperationOptions& options) {
+    detail::Timed timed(observed_, "compact");
     const auto guard = lock_.write("compact");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kCompact, [] { return std::vector<unsigned char>{}; }));
     return compact_unlocked(options);
 }
 
 CompactStats HnswIndex::reorder(const OperationOptions& options) {
+    detail::Timed timed(observed_, "reorder");
     const auto guard = lock_.write("reorder");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kReorder, [] { return std::vector<unsigned char>{}; }));
     return reorder_unlocked(options);
 }
@@ -2780,6 +2813,8 @@ void HnswIndex::maybe_auto_compact() noexcept {
     const std::size_t free = free_slots_.size();
     if (auto_compact_ <= 0 || live_ == 0 || double(free) <= auto_compact_ * double(live_ + free)) return;
     try {
+        detail::Timed timed(observed_, "compact");
+        timed.items = live_;
         (void)compact_unlocked({});
     } catch (...) {  // GCOVR_EXCL_LINE: only out of memory; the index is intact (compact's guarantee), so the next change tries again
     }
