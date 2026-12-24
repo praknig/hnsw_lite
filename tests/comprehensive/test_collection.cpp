@@ -1412,3 +1412,78 @@ TEST(collection, co17_scan_with_changes_between_pages) {
         if (id != 100 && id != 10) stayed_once = stayed_once && unique.count(id) == 1;
     CHECK(stayed_once && unique.count(100) == 0 && unique.count(199) == 1 && unique.count(5) == 0);
 }
+
+TEST(collection, co27_maintenance_and_settings_at_their_edges) {
+    auto data = random_vectors(300, 4, 4031);
+    CollectionOptions o = co_options(4);
+    o.hnsw.repair_on_remove = false;
+    Collection c(o);
+    for (std::uint64_t i = 0; i < 300; ++i) c.add(i, co_doc(data, i));
+    // From inside a search, nothing that would wait for it to end.
+    CollectionQuery q;
+    q.vector = data[0];
+    int refused = 0;
+    CollectionSearchOptions inside;
+    inside.predicate = [&](std::uint64_t) {
+        if (refused) return true;
+        for (const std::function<void()>& call : std::initializer_list<std::function<void()>>{[&] { (void)c.rebuild(); }, [&] { (void)c.maintain(); }, [&] { (void)c.set_metadata(1, Metadata()); }})
+            try {
+                call();
+            } catch (const std::logic_error&) {
+                ++refused;
+            }
+        return true;
+    };
+    CHECK(!c.search(q, 5, inside).empty() && refused == 3 && c.size() == 300);
+    // Two graphs: a budget that the first one spends leaves the second for the next round.
+    CollectionOptions both = co_options(4);
+    both.hnsw.repair_on_remove = false;
+    both.text = false;
+    both.vectors = {{"other", 4, Metric::L2, false, both.hnsw}};
+    Collection two(both);
+    const auto many = random_vectors(3000, 4, 4032);
+    for (std::uint64_t i = 0; i < 3000; ++i) {
+        Document d;
+        d.vector = many[i];
+        d.vectors["other"] = many[i];
+        two.add(i, d);
+    }
+    for (std::uint64_t i = 0; i < 2000; ++i) (void)two.remove(i);
+    MaintenanceReport r = two.maintain(std::chrono::milliseconds(1));
+    CHECK(r.budget_exhausted && std::any_of(r.notes.begin(), r.notes.end(), [](const std::string& n) { return n.find("other: upkeep due, but the budget is spent") != std::string::npos; }));
+    for (int rounds = 0; rounds < 100000 && r.budget_exhausted; ++rounds) r = two.maintain(std::chrono::milliseconds(1));
+    CHECK(!r.budget_exhausted && two.maintenance_status().churn_since_upkeep == 0);
+    // Reserved and mismatched fields; a duplicate, by number and by key.
+    CHECK_THROWS_AS(std::invalid_argument, c.add(200, co_doc(data, 200)));
+    CollectionOptions keyed = co_options(4);
+    keyed.string_ids = true;
+    Collection k(keyed);
+    k.add("a", co_doc(data, 1));
+    try {
+        k.add("a", co_doc(data, 2));
+        CHECK(false);
+    } catch (const std::invalid_argument& e) {
+        CHECK(std::string(e.what()).find("duplicate key \"a\"") != std::string::npos);
+    }
+    CHECK(k.contains("a") && !k.contains("b") && k.remove("a") && !k.remove("a"));
+    TtlOptions never;
+    never.default_ms = -1;
+    CHECK_THROWS_AS(std::invalid_argument, k.set_ttl(never));
+    CollectionOptions strict = co_options(4);
+    strict.schema = Schema::strict({{"n", FieldType::Int}});
+    Collection s(strict);
+    CHECK_THROWS_AS(std::invalid_argument, s.set_ttl({true, 5}));
+    CHECK_THROWS_AS(std::invalid_argument, s.set_string_ids(true));
+    CHECK(!s.options().ttl.enabled && !s.options().string_ids);
+    // A search without a part, and with one the collection does not have.
+    CHECK_THROWS_AS(std::invalid_argument, c.search(CollectionQuery{}, 5));
+    CollectionSearchOptions weights;
+    for (double w : {-1.0, double(kInf), double(kNaN)}) {
+        weights.text_weight = w;
+        CHECK_THROWS_AS(std::invalid_argument, c.search(q, 5, weights));
+        weights.text_weight = 1;
+        weights.sparse_weight = w;
+        CHECK_THROWS_AS(std::invalid_argument, c.search(q, 5, weights));
+        weights.sparse_weight = 1;
+    }
+}
