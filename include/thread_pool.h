@@ -193,31 +193,37 @@ private:
  * once (found by the race tests on Windows with MinGW: the collection's bookkeeping
  * corrupted, then the heap; reproduced under Wine, and gone with this lock).
  *
- * **Readers are preferred**, as std::shared_mutex is with glibc, where every test has
- * run: a reader waits only for a writer holding the lock, never for one waiting, so a
- * thread may take the shared lock again while holding it (a checkpoint saving, for
- * example). Meets the SharedMutex requirements used: std::shared_lock, std::unique_lock.
+ * **Fair to both sides.** While a change waits, new reads queue behind it, so a steady
+ * stream of overlapping searches cannot hold it back forever; when a change ends, the
+ * reads that were waiting all run before the next change, so a stream of changes cannot
+ * hold them back either.
+ *
+ * **Nested reads skip the queue.** A thread already reading (this object or another, or
+ * inside an index: a predicate that searches, a checkpoint saving) waits only for a change
+ * that is running, never for one waiting, which might be waiting for this very thread.
+ * Meets the SharedMutex requirements used: std::shared_lock, std::unique_lock, with a
+ * shared lock released by the thread that took it.
  */
 class SharedMutex {
 public:
     void lock() {
         std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [&] { return !writer_ && readers_ == 0; });
+        ++writers_waiting_;
+        cv_.wait(l, [&] { return !writer_ && readers_ == 0 && turns_ == 0; });
+        --writers_waiting_;
         writer_ = true;
     }
     void unlock() {
         {
             std::lock_guard<std::mutex> l(m_);
             writer_ = false;
+            turns_ = readers_waiting_;  // whoever waited for this change reads before the next
         }
         cv_.notify_all();
     }
-    void lock_shared() {
-        std::unique_lock<std::mutex> l(m_);
-        cv_.wait(l, [&] { return !writer_; });
-        ++readers_;
-    }
+    inline void lock_shared();
     void unlock_shared() {
+        --depth();
         bool last = false;
         {
             std::lock_guard<std::mutex> l(m_);
@@ -227,9 +233,18 @@ public:
     }
 
 private:
+    /// The shared locks this thread holds, of any object.
+    static std::size_t& depth() {
+        thread_local std::size_t held = 0;
+        return held;
+    }
+
     std::mutex m_;
     std::condition_variable cv_;
-    std::size_t readers_ = 0;
+    std::size_t readers_ = 0;          // reading now
+    std::size_t readers_waiting_ = 0;  // queued behind a change
+    std::size_t writers_waiting_ = 0;
+    std::size_t turns_ = 0;            // queued reads that go before the next change
     bool writer_ = false;
 };
 
@@ -258,6 +273,9 @@ private:
  */
 class IndexLock {
 public:
+    /// True while this thread is inside an operation on any index.
+    static bool inside_any() { return held_by_this_thread().count > 0; }
+
     /// Reads the index: shared with other reads; free if this thread is already inside it.
     class ReadGuard {
     public:
@@ -371,9 +389,6 @@ public:
         return std::find(h.items, h.items + h.count, this) != h.items + h.count;
     }
 
-    /// Whether this thread is inside an operation on any index.
-    static bool inside_any() { return held_by_this_thread().count > 0; }
-
     /// Changes completed so far (one per write guard released). Equal before and after a
     /// span means nothing changed in it: work decided under the shared lock is still valid.
     std::uint64_t writes() const { return writes_.load(std::memory_order_acquire); }
@@ -458,5 +473,20 @@ private:
     mutable bool writer_ = false;
     mutable std::thread::id change_owner_{};  // the thread holding a ChangeGuard, if any
 };
+
+inline void SharedMutex::lock_shared() {
+    const bool nested = depth() > 0 || IndexLock::inside_any();
+    std::unique_lock<std::mutex> l(m_);
+    if (nested) {
+        cv_.wait(l, [&] { return !writer_; });
+    } else if (writer_ || writers_waiting_ > 0) {
+        ++readers_waiting_;
+        cv_.wait(l, [&] { return !writer_ && (turns_ > 0 || writers_waiting_ == 0); });
+        --readers_waiting_;
+        if (turns_ > 0) --turns_;
+    }
+    ++readers_;
+    ++depth();
+}
 
 }  // namespace vecdb

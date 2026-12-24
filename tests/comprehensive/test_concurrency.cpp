@@ -962,3 +962,53 @@ TEST(concurrency, c21_add_batch_never_seen_in_part) {
         CHECK(h.contains(base) && h.contains(base + batch - 1));
     }
 }
+
+TEST(concurrency, c22_collections_starve_nobody) {
+    // Searches overlapping without a pause used to hold a change back forever, and the other
+    // way around must not happen either.
+    CollectionOptions co;
+    co.dim = 8;
+    co.text = false;
+    Collection c(co);
+    const auto data = random_vectors(300, 8, 3030);
+    for (std::size_t i = 0; i < 300; ++i) {
+        Document d;
+        d.vector = data[i];
+        c.add(i, d);
+    }
+    std::atomic<bool> stop{false};
+    std::atomic<std::size_t> searches{0};
+    CollectionQuery q;
+    q.vector = data[0];
+    std::vector<std::thread> threads;
+    for (int t = 0; t < 4; ++t)
+        threads.emplace_back([&] {
+            CollectionSearchOptions slow;  // long enough that some search is always running
+            slow.predicate = [&](std::uint64_t id) {
+                if (id % 100 == 0) std::this_thread::sleep_for(std::chrono::microseconds(100));
+                if (id == 7) (void)c.count_where(Filter::all());  // nested, while changes wait: no deadlock
+                return true;
+            };
+            while (!stop) (void)c.search(q, 5, slow), ++searches;
+        });
+    const auto start = std::chrono::steady_clock::now();
+    for (std::size_t i = 0; i < 200; ++i) {
+        Document d;
+        d.vector = data[i];
+        (void)c.upsert(i, d);
+    }
+    CHECK(std::chrono::steady_clock::now() - start < std::chrono::seconds(60));
+    stop = true;
+    for (auto& t : threads) t.join();
+    threads.clear();
+    // Changes without a pause, from several threads: searches still get their turn.
+    stop = false;
+    for (int t = 0; t < 3; ++t)
+        threads.emplace_back([&, t] {
+            for (std::size_t i = 0; !stop; ++i) (void)c.set_metadata((i * 3 + std::size_t(t)) % 300, Metadata().set("n", std::int64_t(i)));
+        });
+    for (int i = 0; i < 200; ++i) CHECK(c.search(q, 5).size() == 5);
+    stop = true;
+    for (auto& t : threads) t.join();
+    CHECK(searches > 0 && c.size() == 300);
+}

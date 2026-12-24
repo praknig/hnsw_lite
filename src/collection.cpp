@@ -15,6 +15,7 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "outer_lock.h"
 #include "serialize.h"
 #include "wal_ops.h"
 
@@ -29,33 +30,11 @@ constexpr std::uint32_t kSide = persist::tag("CSID");
 
 constexpr std::uint8_t kPartVector = 1, kPartText = 2, kPartSparse = 4;
 
-/// Collections searching on this thread. From inside one of their searches (a
-/// predicate) a change is refused rather than deadlocking on the lock this thread
-/// holds for reading, and reads use that lock instead of taking it again (a
-/// recursive shared lock can deadlock once a writer waits).
-thread_local std::vector<const void*> searching;
+using detail::inside;
+using detail::read_lock;
+using detail::Searching;
 
-bool inside(const void* c) { return std::find(searching.begin(), searching.end(), c) != searching.end(); }
-
-struct Searching {
-    explicit Searching(const void* c) { searching.push_back(c); }
-    ~Searching() { searching.pop_back(); }
-    Searching(const Searching&) = delete;
-    Searching& operator=(const Searching&) = delete;
-};
-
-/// A read lock, unless this thread already holds it in a search of this collection.
-std::shared_lock<SharedMutex> read_lock(SharedMutex& m, const void* c) {
-    std::shared_lock<SharedMutex> l(m, std::defer_lock);
-    if (!inside(c)) l.lock();
-    return l;
-}
-
-/// A write lock; refused from inside a search of this collection.
-std::unique_lock<SharedMutex> write_lock(SharedMutex& m, const void* c) {
-    if (inside(c)) throw std::logic_error("Collection: changes from inside its own search (a predicate) are refused");
-    return std::unique_lock<SharedMutex>(m);
-}
+std::unique_lock<SharedMutex> write_lock(SharedMutex& m, const void* c) { return detail::write_lock(m, c, "Collection"); }
 
 template <class Index, class Old>
 void restore(Index& index, std::uint64_t id, const std::optional<Old>& old) {
@@ -930,9 +909,9 @@ void Collection::save_unlocked(std::ostream& out) const {
     const std::string dense = dense_ ? to_bytes(*dense_) : std::string(), text = text_ ? to_bytes(*text_) : std::string(),
                       sparse = sparse_ ? to_bytes(*sparse_) : std::string();
     persist::write_section(out, kSide, [&](persist::Writer& w) {
-        w.put_string(dense);
-        w.put_string(text);
-        w.put_string(sparse);
+        w.put_blob(dense);
+        w.put_blob(text);
+        w.put_blob(sparse);
     });
 }
 
@@ -1038,7 +1017,7 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
     }
     r.end_section();
     r.begin_section(kSide, "sides");
-    const std::string dense = r.get_string(), text_bytes = r.get_string(), sparse_bytes = r.get_string();
+    const std::string dense = r.get_blob(), text_bytes = r.get_blob(), sparse_bytes = r.get_blob();
     r.end_section();
     r.expect_end_of_file();
     auto side = [](const std::string& bytes, bool present, auto load) {

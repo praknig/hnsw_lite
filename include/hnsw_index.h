@@ -258,6 +258,11 @@ public:
                                                          const SearchOptions& options = {}, bool include_self = false) const;
 
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
+    /// The distance of each of one or more queries (one after another) to each of the
+    /// vectors stored under `ids`, computed in full (from the codes if the index keeps
+    /// nothing else): out[q * ids.size() + i]. Throws std::invalid_argument for an invalid
+    /// query, an unknown ID, or an `out` of another size.
+    void distances(std::span<const float> queries, std::span<const std::uint64_t> ids, std::span<float> out) const;
 
     /// Trains the codec (HnswParams::quantization) on the stored vectors now, and
     /// encodes every vector; vectors added later are encoded as they arrive.

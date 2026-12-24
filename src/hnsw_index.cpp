@@ -157,6 +157,27 @@ HnswIndex::NodeDistance HnswIndex::node_distance(const float* query) const {
     return d;
 }
 
+void HnswIndex::distances(std::span<const float> queries, std::span<const std::uint64_t> ids, std::span<float> out) const {
+    const auto guard = lock_.read();
+    const CodeQueryScope full_precision(nullptr);  // even inside a search of this index that compares codes
+    if (queries.size() % dim() != 0) throw std::invalid_argument("distances: the queries are not whole vectors");
+    const std::size_t nq = queries.size() / dim();
+    if (out.size() != nq * ids.size()) throw std::invalid_argument("distances: out must have room for queries x ids values");
+    std::vector<NodeId> rows(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto slot = storage_.ids().find(ids[i]);
+        if (!slot) throw std::invalid_argument("distances: unknown id " + std::to_string(ids[i]));
+        rows[i] = *slot;
+    }
+    PreparedVector q(indexed_dim());
+    for (std::size_t i = 0; i < nq; ++i) {
+        prepare_truncated(q, queries.subspan(i * dim(), dim()), dim(), metric_);
+        const NodeDistance dist = node_distance(q.data());
+        float* row = out.data() + i * ids.size();
+        for (std::size_t j = 0; j < rows.size(); ++j) row[j] = dist(rows[j]);
+    }
+}
+
 double HnswIndex::norm_of(NodeId a) const { return std::sqrt(std::max(0.0, -double(distance_between(a, a)))); }  // inner product: -dot
 
 namespace testing {

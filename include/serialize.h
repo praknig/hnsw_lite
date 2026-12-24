@@ -68,7 +68,10 @@ inline constexpr std::uint32_t kMappedVersion = 4;
 inline constexpr std::uint32_t kOldestVersion = 1;
 inline constexpr std::uint32_t kByteOrderMark = 0x01020304u;
 
-enum class IndexKind : std::uint32_t { Flat = 1, Hnsw = 2, Sparse = 3, Collection = 4 };
+enum class IndexKind : std::uint32_t { Flat = 1, Hnsw = 2, Sparse = 3, Collection = 4, MultiVector = 5 };
+
+/// In place of a 32-bit length: a 64-bit one follows (Writer::put_blob).
+constexpr std::uint32_t kLongBlob = 0xFFFFFFFFu;
 
 /// Section tag from 4 ASCII characters.
 constexpr std::uint32_t tag(const char (&s)[5]) {
@@ -179,6 +182,19 @@ public:
         if (s.size() > std::numeric_limits<std::uint32_t>::max())  // GCOVR_EXCL_BR_LINE: needs a string over 4 GB
             throw std::length_error("string too long to save");  // GCOVR_EXCL_LINE: needs a string over 4 GB
         put<std::uint32_t>(static_cast<std::uint32_t>(s.size()));
+        bytes(s.data(), s.size());
+    }
+
+    /// A string of any length, such as a whole index. Written as put_string() writes it while
+    /// its length fits below `limit` (32 bits); otherwise the largest 32-bit value, then the
+    /// length in 64 bits. (`limit` is lowered by tests only.)
+    void put_blob(std::string_view s, std::uint64_t limit = kLongBlob) {
+        if (s.size() < limit) {
+            put<std::uint32_t>(static_cast<std::uint32_t>(s.size()));
+        } else {
+            put<std::uint32_t>(kLongBlob);
+            put<std::uint64_t>(s.size());
+        }
         bytes(s.data(), s.size());
     }
 
@@ -346,6 +362,7 @@ public:
                               : kind == 2 ? "the file holds an HNSW index, not " + std::string(expected == IndexKind::Flat ? "a Flat" : "a sparse") + " index"
                               : kind == 3 ? std::string("the file holds a sparse index")
                               : kind == 4 ? std::string("the file holds a collection")
+                              : kind == 5 ? std::string("the file holds a multivector index")
                                           : std::string("unknown index kind"));
         if (from_little_endian<std::uint32_t>(buf + 20) != 0) throw FormatError("reserved header field is not zero");
     }
@@ -434,6 +451,16 @@ public:
         if (n > section_left_) throw FormatError(std::string("string in section ") + name_ + " is longer than the section");
         std::string s(n, '\0');
         bytes(s.data(), n);
+        return s;
+    }  // GCOVR_EXCL_LINE: gcov counts this brace separately (return value optimization)
+
+    /// A string written by put_blob().
+    std::string get_blob() {
+        std::uint64_t n = get<std::uint32_t>();
+        if (n == kLongBlob) n = get<std::uint64_t>();
+        if (n > section_left_) throw FormatError(std::string("string in section ") + name_ + " is longer than the section");
+        std::string s(static_cast<std::size_t>(n), '\0');
+        bytes(s.data(), s.size());
         return s;
     }  // GCOVR_EXCL_LINE: gcov counts this brace separately (return value optimization)
 
