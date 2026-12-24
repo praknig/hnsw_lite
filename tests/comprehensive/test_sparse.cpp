@@ -996,3 +996,31 @@ TEST(sparse, sp43_out_of_memory_with_block_bounds) {
     o.strategy = Strategy::ForceGraph;
     CHECK(sweep_allocation_failures([&] { (void)x.search(SparseVector{{1, 2}, {1.0f, 1.0f}}, 5, o); }, [] {}) > 0);
 }
+
+TEST(sparse, sp44_changed_files_with_right_checksums) {
+    SparseIndex x;
+    for (std::uint64_t i = 0; i < 12; ++i) x.add(i, SparseVector{{std::uint32_t(i % 4), 9}, {1.0f, float(i + 1)}}, Metadata().set("n", std::int64_t(i)).set("name", "v" + std::to_string(i % 3)));
+    x.remove(5);
+    std::ostringstream out;
+    x.save(out);
+    const ParsedFile good = ParsedFile::parse(out.str());
+    std::mt19937 rng(9340);
+    int accepted = 0;
+    for (int round = 0; round < 4000; ++round) {
+        ParsedFile f = good;
+        std::string& s = f.sections[rng() % f.sections.size()].second;
+        s[rng() % s.size()] = char(rng() % 3 == 0 ? 0xFF : rng() % 3 == 0 ? 0 : rng());
+        std::istringstream in(f.assemble());
+        try {
+            const auto y = SparseIndex::load(in);
+            ++accepted;
+            CHECK(y->size() == 11 && y->search(SparseVector{{9}, {1.0f}}, 3).size() <= 3);
+        } catch (const FormatError&) {  // and nothing else (a field without a name was std::invalid_argument)
+        }
+    }
+    std::printf("    %d of 4000 changed files were sound\n", accepted);
+    ParsedFile nameless = good;
+    poke(nameless.payload("SMET"), 5, 0u);
+    std::istringstream in(nameless.assemble());
+    CHECK_THROWS_AS(FormatError, SparseIndex::load(in));
+}

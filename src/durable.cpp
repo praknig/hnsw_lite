@@ -257,7 +257,7 @@ std::uint64_t HnswIndex::checkpoint() {
     detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.settled_read();  // no change (nor a batch midway) until the snapshot is written
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });
+    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 // ---------------------------------------------------------------- FlatIndex
@@ -283,7 +283,7 @@ std::uint64_t FlatIndex::checkpoint() {
     detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.read();
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });
+    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 // ---------------------------------------------------------------- SparseIndex
@@ -330,7 +330,7 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
     if (!std::equal(got.vectors.begin(), got.vectors.end(), options.vectors.begin(), options.vectors.end(), same_field))
         throw std::invalid_argument("Collection::open: the directory holds a collection with other named vectors");
     if (got.tenant_field != options.tenant_field)
-        throw std::invalid_argument("Collection::open: the directory holds a collection with " + (got.tenant_field.empty() ? std::string("no tenants") : "tenants by another field: " + got.tenant_field));
+        throw std::invalid_argument("Collection::open: the directory holds a collection with other tenants (tenant_field \"" + got.tenant_field + "\")");
     if (got.bm25.unicode != options.bm25.unicode || got.bm25.stop_words != options.bm25.stop_words || got.bm25.stem != options.bm25.stem)
         throw std::invalid_argument("Collection::open: the directory holds a collection with other text analysis (queries would not match its documents)");
     o.index->options_.durability = durability;

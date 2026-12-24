@@ -26,7 +26,7 @@ std::string number(double v) {
 }
 
 const std::vector<double>& seconds_bounds() {
-    static const std::vector<double> b = {0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10};
+    static const std::vector<double> b = {0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10};  // GCOVR_EXCL_BR_LINE: initialization guard
     return b;
 }
 
@@ -92,7 +92,7 @@ Metrics::Series& Metrics::series(std::string_view name, const Labels& labels, Ki
     auto it = families_.find(name);
     if (it == families_.end()) {
         if (!valid_name(name, true)) throw std::invalid_argument("Metrics: invalid name: " + std::string(name));
-        it = families_.emplace(std::string(name), Family{}).first;
+        it = families_.emplace(std::string(name), Family{}).first;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     }
     Family& f = it->second;
     if (f.kind != Kind::None && f.kind != kind) throw std::invalid_argument("Metrics: " + std::string(name) + " is another kind of metric");
@@ -139,7 +139,7 @@ void Metrics::describe(std::string_view name, std::string help, std::string unit
     const std::lock_guard<std::mutex> l(mutex_);
     const auto it = families_.find(name);
     if (it != families_.end() && it->second.kind != Kind::None) throw std::invalid_argument("Metrics::describe: " + std::string(name) + " has values already");
-    Family& f = it != families_.end() ? it->second : families_[std::string(name)];
+    Family& f = families_[std::string(name)];
     f.help = std::move(help);
     f.unit = std::move(unit);
     f.bounds = std::move(bounds);
@@ -182,7 +182,11 @@ std::string Metrics::prometheus() const {
         if (f.kind == Kind::None) continue;
         if (!f.help.empty()) {
             out += "# HELP " + name + " ";
-            for (const char c : f.help) out += c == '\\' ? std::string("\\\\") : c == '\n' ? std::string("\\n") : std::string(1, c);
+            for (const char c : f.help) {
+                if (c == '\\') out += "\\\\";
+                else if (c == '\n') out += "\\n";
+                else out += c;
+            }
             out += '\n';
         }
         out += "# TYPE " + name + (f.kind == Kind::Counter ? " counter\n" : f.kind == Kind::Gauge ? " gauge\n" : " histogram\n");
@@ -194,7 +198,8 @@ std::string Metrics::prometheus() const {
             std::uint64_t below = 0;
             for (std::size_t i = 0; i < s.buckets.size(); ++i) {
                 below += s.buckets[i];
-                const std::string le = "le=\"" + (i < f.bounds.size() ? number(f.bounds[i]) : std::string("+Inf")) + "\"";
+                std::string le = "le=\"+Inf\"";
+                if (i < f.bounds.size()) le = "le=\"" + number(f.bounds[i]) + "\"";
                 out += name + "_bucket" + label_text(labels, le) + " " + std::to_string(below) + "\n";
             }
             out += name + "_sum" + label_text(labels) + " " + number(s.value) + "\n";
@@ -210,7 +215,10 @@ std::string Metrics::otlp_json(const Labels& resource) const {
         return "\"" + std::to_string(std::chrono::duration_cast<std::chrono::nanoseconds>(t.time_since_epoch()).count()) + "\"";
     };
     const std::string start = nanos(since_), now = nanos(std::chrono::system_clock::now());
-    const auto finite = [](double v) { return std::isfinite(v) ? number(v) : quote(number(v) == "+Inf" ? "Infinity" : number(v) == "-Inf" ? "-Infinity" : "NaN"); };  // as protobuf's JSON has them
+    const auto finite = [](double v) {  // as protobuf's JSON has them
+        if (std::isfinite(v)) return number(v);
+        return std::string(std::isnan(v) ? "\"NaN\"" : v > 0 ? "\"Infinity\"" : "\"-Infinity\"");
+    };
     std::string out = "{\"resourceMetrics\":[{\"resource\":{\"attributes\":" + attributes(resource) + "},\"scopeMetrics\":[{\"scope\":{\"name\":\"hnsw_lite\"},\"metrics\":[";
     bool first = true;
     for (const auto& [name, f] : families_) {
@@ -253,7 +261,7 @@ MetricsObserver::MetricsObserver(std::shared_ptr<Metrics> metrics) : metrics_(st
     const auto describe = [&](const char* name, const char* help, const char* unit = "", std::vector<double> bounds = {}) {
         try {
             metrics_->describe(name, help, unit, std::move(bounds));
-        } catch (const std::invalid_argument&) {  // another observer described it, and it has values
+        } catch (const std::invalid_argument&) {  // another observer described it, and it has values  GCOVR_EXCL_BR_LINE: cleanup of temporaries
         }
     };
     describe("hnsw_lite_search_seconds", "How long searches took.", "s");
@@ -285,7 +293,7 @@ void MetricsObserver::on_search(const SearchEvent& e) {
 }
 
 void MetricsObserver::on_operation(const OperationEvent& e) {
-    Metrics::Labels labels = {{"index", std::string(e.name)}, {"kind", std::string(e.kind)}};
+    Metrics::Labels labels = {{"index", std::string(e.name)}, {"kind", std::string(e.kind)}};  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
     if (e.operation == "log_sync") metrics_->add("hnsw_lite_log_synced_bytes_total", labels, double(e.bytes));
     labels.emplace_back("operation", std::string(e.operation));
     metrics_->observe("hnsw_lite_operation_seconds", labels, seconds(e.elapsed));

@@ -76,13 +76,22 @@ public:
 
 private:
     static const std::vector<std::pair<std::string, Value>>& none() {
-        static const std::vector<std::pair<std::string, Value>> empty;
+        static const std::vector<std::pair<std::string, Value>> empty;  // GCOVR_EXCL_BR_LINE: initialization guard
         return empty;
     }
     std::string what_;
     const std::vector<std::pair<std::string, Value>>& members_;
     std::vector<std::uint8_t> taken_;
 };
+
+std::string or_null(const std::optional<double>& v) {
+    if (!v) return "null";
+    return number(*v);
+}
+std::string or_null(const std::optional<std::uint64_t>& v) {
+    if (!v) return "null";
+    return std::to_string(*v);
+}
 
 /// {"$date": "2024-05-17"}: a date as the integer it is stored as.
 const Value* date_of(const Value& v) {
@@ -148,7 +157,11 @@ Filter condition(const std::string& field, const std::string& op, const Value& v
     if (op == "$has") return Filter::has_tag(field, v.string(what));
     if (op == "$has_any") return Filter::has_any_tag(field, strings(v, what));
     if (op == "$has_all") return Filter::has_all_tags(field, strings(v, what));
-    if (op == "$exists") return v.boolean(what) ? Filter::exists(field) : !Filter::exists(field);
+    if (op == "$exists") {
+        Filter f = Filter::exists(field);
+        if (v.boolean(what)) return f;
+        return !f;
+    }
     throw std::invalid_argument(what + ": unknown operator; expected $eq, $ne, $gt, $gte, $lt, $lte, $in, $nin, $has, $has_any, $has_all or $exists");
 }
 
@@ -207,7 +220,9 @@ Given read_document(const Value& v, const std::string& what, const Schema& schem
     // By "key" (as documents are returned: "id" is then the number that belongs to it) or "id".
     const Value* key = m.take("key");
     const Value* id = key ? m.take("id") : &m.need("id");
-    Given g{key ? Name{key->string(m.at("key")), 0} : name_of(*id, m.at("id")), {}};
+    Given g;
+    if (key) g.name.key = key->string(m.at("key"));
+    else g.name = name_of(*id, m.at("id"));
     if (const Value* x = m.take("vector")) g.document.vector = x->floats(m.at("vector"));
     m.get("text", g.document.text);
     if (const Value* x = m.take("sparse")) g.document.sparse = sparse(*x, m.at("sparse"));
@@ -232,7 +247,11 @@ ScoreModifiers modifiers(const Value& v) {
         RecencyDecay r;
         r.field = d.need("field").string(d.at("field"));
         r.origin = double(now_ms());
-        if (const Value* o = d.take("origin")) r.origin = o->is_string() ? double(parse_date(o->string(d.at("origin")))) : o->number(d.at("origin"));
+        if (const Value* o = d.take("origin")) {
+            const std::string at = d.at("origin");
+            if (o->is_string()) r.origin = double(parse_date(o->string(at)));
+            else r.origin = o->number(at);
+        }
         std::size_t units = 0;
         for (const auto& [unit, ms] : std::initializer_list<std::pair<const char*, double>>{
                  {"half_life", 1}, {"half_life_seconds", 1e3}, {"half_life_minutes", 6e4}, {"half_life_hours", 3.6e6}, {"half_life_days", 8.64e7}})
@@ -324,7 +343,8 @@ Schema schema_of(const Value& v) {
             fields.push_back({name, it->second});
         }
     m.done();
-    return strict ? Schema::strict(std::move(fields)) : Schema::dynamic(std::move(fields));
+    if (strict) return Schema::strict(std::move(fields));
+    return Schema::dynamic(std::move(fields));
 }
 
 const char* type_name(FieldType t) {
@@ -463,7 +483,7 @@ std::string text_of(const std::vector<FacetResult>& facets) {
             out += ",\"buckets\":[";
             for (std::size_t j = 0; j < f.buckets.size(); ++j) {
                 const FacetBucket& b = f.buckets[j];
-                out += (j ? ",{\"from\":" : "{\"from\":") + (b.from ? number(*b.from) : "null") + ",\"to\":" + (b.to ? number(*b.to) : "null") + ",\"count\":" + std::to_string(b.count) + "}";
+                out += (j ? ",{\"from\":" : "{\"from\":") + or_null(b.from) + ",\"to\":" + or_null(b.to) + ",\"count\":" + std::to_string(b.count) + "}";
             }
             out += "]";
         }
@@ -474,7 +494,11 @@ std::string text_of(const std::vector<FacetResult>& facets) {
 }
 
 std::string text_of(const HealthReport& h) {
-    const auto maybe = [](const char* name, const std::optional<double>& v) { return v ? std::string(",\"") + name + "\":" + number(*v) : std::string(); };
+    const auto maybe = [](const char* name, const std::optional<double>& v) {
+        std::string out;
+        if (v) out = std::string(",\"") + name + "\":" + number(*v);
+        return out;
+    };
     return "{\"live\":" + std::to_string(h.live) + ",\"slots\":" + std::to_string(h.slots) + ",\"free_slots\":" + std::to_string(h.free_slots) +
            ",\"mean_degree\":" + number(h.mean_degree) + ",\"min_degree\":" + std::to_string(h.min_degree) + ",\"underfull\":" + std::to_string(h.underfull) +
            ",\"unreachable\":" + std::to_string(h.unreachable) + ",\"links_to_removed\":" + std::to_string(h.links_to_removed) + ",\"stale_links\":" + std::to_string(h.stale_links) +
@@ -593,10 +617,15 @@ std::string write_documents(Collection& c, Members& m, const char* what, bool re
                 else name.key ? t.add(*name.key, d) : t.add(name.id, d), ++added;
             } catch (const std::invalid_argument& e) {
                 if (one) throw;
-                throw std::invalid_argument("documents[" + std::to_string(i) + "]: " + e.what() + (i == 0 ? " (nothing is stored)" : " (the " + std::to_string(i) + " before it are stored)"));
+                std::string why = "documents[" + std::to_string(i) + "]: " + e.what();
+                if (i == 0) why += " (nothing is stored)";
+                else why += " (the " + std::to_string(i) + " before it are stored)";
+                throw std::invalid_argument(why);
             }
         }
-        return "{\"added\":" + std::to_string(added) + (replace ? ",\"replaced\":" + std::to_string(replaced) : "") + "}";
+        std::string out = "{\"added\":" + std::to_string(added);
+        if (replace) out += ",\"replaced\":" + std::to_string(replaced);
+        return out + "}";
     });
 }
 
@@ -617,8 +646,8 @@ std::string info(const Collection& c) {
     out += ",\"vectors\":[";
     for (std::size_t i = 0; i < o.vectors.size(); ++i)
         out += (i ? ",{\"name\":" : "{\"name\":") + quote(o.vectors[i].name) + ",\"dim\":" + std::to_string(o.vectors[i].dim) + ",\"metric\":\"" + metric_name(o.vectors[i].metric) + "\",\"multi\":" + (o.vectors[i].multi ? "true" : "false") + "}";
-    out += "],\"tenant_field\":" + (o.tenant_field.empty() ? "null" : quote(o.tenant_field));
-    if (!o.tenant_field.empty()) out += ",\"tenants\":" + std::to_string(c.tenants().size());
+    if (o.tenant_field.empty()) out += "],\"tenant_field\":null";
+    else out += "],\"tenant_field\":" + quote(o.tenant_field) + ",\"tenants\":" + std::to_string(c.tenants().size());
     out += ",\"schema\":" + text_of(c.schema()) + ",\"payload_indexes\":" + quoted_list(c.payload_indexes());
     if (c.durable()) {
         const MaintenanceStatus s = c.maintenance_status();
@@ -685,7 +714,9 @@ const Entry kOperations[] = {
              for (std::size_t i = 0; i < ids.size(); ++i) {
                  std::optional<DocumentRecord> d = ids[i].key ? t.get(*ids[i].key) : t.get(ids[i].id);
                  if (d && !vectors) d->vector.reset(), d->sparse.reset(), d->vectors.clear();
-                 out += (i ? "," : "") + (d ? text_of(*d, o, true, true) : "null");
+                 if (i) out += ',';
+                 if (d) out += text_of(*d, o, true, true);
+                 else out += "null";
              }
              return out + "]}";
          });
@@ -705,7 +736,7 @@ const Entry kOperations[] = {
              const CollectionPage p = t.scan(s);
              std::string out = "{\"documents\":[";
              for (std::size_t i = 0; i < p.documents.size(); ++i) out += (i ? "," : "") + text_of(p.documents[i], o, s.with_text, s.with_metadata);
-             return out + "],\"next\":" + (p.next ? std::to_string(*p.next) : "null") + "}";
+             return out + "],\"next\":" + or_null(p.next) + "}";
          });
      }},
     {"count", true,
@@ -881,7 +912,7 @@ std::optional<std::string> common_call(Index& x, std::string_view op, Members& m
             if (s.with_metadata) out += ",\"metadata\":" + json::text_of(p.records[i].metadata);
             out += "}";
         }
-        return out + "],\"next\":" + (p.next ? std::to_string(*p.next) : "null") + "}";
+        return out + "],\"next\":" + or_null(p.next) + "}";
     }
     if (op == "create_payload_index") {
         const std::string field = m.need("field").string(m.at("field"));
@@ -1096,7 +1127,8 @@ std::string text_of(const Metadata& m) {
         if (out.size() > 1) out += ',';
         append_quoted(out, name);
         out += ':';
-        out += v ? text_of(*v) : "null";
+        if (v) out += text_of(*v);
+        else out += "null";
     }
     return out + "}";
 }
@@ -1156,7 +1188,9 @@ std::string call(HnswIndex& x, std::string_view op, const Value& arguments) {
     }
     if (op == "compact" || op == "reorder") {
         m.done();
-        const CompactStats s = op == "compact" ? x.compact() : x.reorder();
+        CompactStats s;
+        if (op == "compact") s = x.compact();
+        else s = x.reorder();
         return "{\"kept\":" + std::to_string(s.kept) + ",\"reclaimed\":" + std::to_string(s.reclaimed) + "}";
     }
     if (op == "upkeep") {

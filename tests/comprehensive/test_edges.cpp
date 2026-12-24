@@ -182,3 +182,47 @@ TEST(edges, e11_inconsistent_codec_and_list_sections) {
         CHECK(std::string(e.what()).find("training flag") != std::string::npos);  // rejected by its own rule
     }
 }
+
+TEST(edges, e12_answers_at_the_limits) {
+    // Bits are given back as they were given.
+    FlatIndex bits(9, Metric::Hamming);
+    const std::vector<float> b = {1, 0, 1, 1, 0, 0, 0, 1, 1};
+    bits.add(4, b);
+    CHECK(bits.get_vector(4) == b && bits.get(4)->vector == b && !bits.get(5));
+    // Nothing to train on, no page of nothing, a query of another size.
+    QuantizationParams q;
+    q.codec = CodecKind::SQ8;
+    FlatIndex empty(3, Metric::L2, Schema::dynamic(), q);
+    CHECK_THROWS_AS(std::invalid_argument, empty.train_codec());
+    ScanOptions none;
+    none.limit = 0;
+    CHECK_THROWS_AS(std::invalid_argument, empty.scan(none));
+    CHECK_THROWS_AS(std::invalid_argument, HnswIndex(3, Metric::L2).scan(none));
+    CHECK(!empty.get_code(1));
+    // float16 and bfloat16 of what is not finite, and of what rounds up to infinity.
+    CHECK(float_to_f16(kInf) == 0x7C00 && float_to_f16(-kInf) == 0xFC00 && (float_to_f16(kNaN) & 0x7FFF) == 0x7E00 && float_to_f16(65519.0f) == 0x7BFF && float_to_f16(1e30f) == 0x7BFF && float_to_f16(-65535.0f) == 0xFBFF);
+    CHECK(float_to_bf16(kInf) == 0x7F80 && float_to_bf16(-kInf) == 0xFF80 && (float_to_bf16(kNaN) & 0x7F80) == 0x7F80 && (float_to_bf16(kNaN) & 0x7F) != 0 && float_to_bf16(std::numeric_limits<float>::max()) == 0x7F7F);
+    CHECK(float_to_bf16(std::bit_cast<float>(0x7F800001u)) == 0x7FC0);  // a NaN whose upper bits are infinity's
+    // A search of multivectors takes only the options that mean something there.
+    MultiVectorIndex m(2, Metric::Cosine);
+    m.add(1, std::vector<float>{1, 0, 0, 1});
+    for (int i = 0; i < 6; ++i) {
+        SearchOptions o;
+        if (i == 0) o.filter = Filter::all();
+        if (i == 1) o.planner = PlannerParams{};
+        if (i == 2) o.probes = 3;
+        if (i == 3) o.target_recall = 0.9;
+        if (i == 4) o.modifiers = ScoreModifiers{};
+        if (i == 5) o.diversity = 0.5;
+        CHECK_THROWS_AS(std::invalid_argument, m.search(std::vector<float>{1, 0}, 1, o));
+    }
+    const std::vector<std::uint64_t> two = {5, 6};
+    for (const std::vector<std::size_t>& counts : {std::vector<std::size_t>{1}, std::vector<std::size_t>{1, 0}, std::vector<std::size_t>{1, MultiVectorIndex::kMaxVectors + 1}})
+        CHECK_THROWS_AS(std::invalid_argument, m.add_batch(two, counts, std::vector<float>(4)));
+    CHECK(m.size() == 1);
+    // Dates that are none.
+    for (const char* bad : {"", "2024", "2024-13-01", "2024-00-10", "2024-02-30", "2023-02-29", "2024-01-00", "2024-01-01T", "2024-01-01T24:00", "2024-01-01T10:60", "2024-01-01T10:00:60", "2024-01-01T10:00:00.", "2024-01-01T10:00+24:00", "2024-01-01T10:00+01:60",
+                            "2024-01-01T10:00+0100", "2024-01-01Z", "2024-01-01T10:00Zx", "2024/01/01", "24-01-01"})
+        CHECK_THROWS_AS(std::invalid_argument, parse_date(bad));
+    CHECK(parse_date("1970-01-01T01:00:00.0019+01:00") == 1 && parse_date("1969-12-31 23:00:00-01:00") == 0 && parse_date("2000-02-29") - parse_date("2000-02-28") == 86400000 && parse_date("1970-01-01T00:00:00.5Z") == 500);
+}

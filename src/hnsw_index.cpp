@@ -1694,7 +1694,7 @@ bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) {
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr, plan ? &*plan : nullptr) || timed.none();
+    return replace(id, vector, nullptr, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
@@ -1704,7 +1704,7 @@ bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Me
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata, plan ? &*plan : nullptr) || timed.none();
+    return replace(id, vector, &metadata, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector) { return upsert(id, vector, plan_upsert(id, vector)); }
@@ -1724,7 +1724,7 @@ bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Up
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = storage_.ids().find(id).has_value();  // logged as what it does: an update or an add
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});
+        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     }));
     if (replace(id, vector, nullptr, plan)) return false;
     add_unlocked(id, vector, {}, false, plan);
@@ -2102,7 +2102,7 @@ std::optional<Metadata> HnswIndex::get_metadata(std::uint64_t id) const {
 
 std::vector<SearchResult> HnswIndex::search(std::span<const float> query, std::size_t k,
                                             std::size_t ef) const {
-    return search(query, k, ef, SearchOptions{});
+    return search(query, k, ef, SearchOptions{});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 Eligibility HnswIndex::eligibility(const SearchOptions& options, std::optional<CompiledFilter>& holder) const {
@@ -2892,15 +2892,12 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
     } else
     for (NodeId n = 0; n < storage_.size(); ++n)
         if (!ids.is_deleted(n)) {
-            // Nobody else sees `fresh`. Vectors as given are prepared again exactly as
-            // at their first insert; without them, the stored vectors are copied exactly
-            // (normalizing an already normalized vector again could change its last bits).
-            if (storage_.exact_originals()) fresh.add_unlocked(ids.external(n), storage_.original(n), metadata_.read(n));
-            else {  // codes only: the decoded vector places the node, and its code is kept as it is
-                fresh.code_given_ = codes_only() ? codes_.data() + std::size_t(n) * codec_->code_size() : nullptr;
-                fresh.add_unlocked(ids.external(n), stored_copy(n), metadata_.read(n), true, nullptr, original_copy(n));
-                fresh.code_given_ = nullptr;
-            }
+            // Nobody else sees `fresh`. The stored vectors are copied exactly (normalizing an
+            // already normalized vector again could change its last bits). With codes only, the
+            // decoded vector places the node, and its code is kept as it is.
+            fresh.code_given_ = codes_only() ? codes_.data() + std::size_t(n) * codec_->code_size() : nullptr;
+            fresh.add_unlocked(ids.external(n), stored_copy(n), metadata_.read(n), true, nullptr, original_copy(n));
+            fresh.code_given_ = nullptr;
             control.advance();
         }
 

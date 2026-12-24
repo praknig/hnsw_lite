@@ -102,11 +102,11 @@ float hamming_avx2(const float* a, const float* b, std::size_t n) {
     const __m256i low = _mm256_set1_epi8(0x0F);
     __m256i acc = _mm256_setzero_si256();
     for (std::size_t i = 0; i < n; i += 8) {
-        const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),
+        const __m256i x = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(a + i)),  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
                                            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(b + i)));
-        const __m256i bytes = _mm256_add_epi8(_mm256_shuffle_epi8(counts, _mm256_and_si256(x, low)),
+        const __m256i bytes = _mm256_add_epi8(_mm256_shuffle_epi8(counts, _mm256_and_si256(x, low)),  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
                                               _mm256_shuffle_epi8(counts, _mm256_and_si256(_mm256_srli_epi16(x, 4), low)));
-        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(bytes, _mm256_setzero_si256()));
+        acc = _mm256_add_epi64(acc, _mm256_sad_epu8(bytes, _mm256_setzero_si256()));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
     }
     alignas(32) std::uint64_t sums[4];
     _mm256_store_si256(reinterpret_cast<__m256i*>(sums), acc);
@@ -345,17 +345,17 @@ void pq4_block_avx2(const std::uint8_t* lut, const std::uint8_t* block, std::siz
         __m256i even = zero, odd = zero;
         for (const std::size_t end = n - b > 128 ? b + 128 : n; b < end; ++b, lut += 32, block += 32) {
             const __m256i code = load32(block), tables = load32(lut);
-            const __m256i x = _mm256_shuffle_epi8(_mm256_permute2x128_si256(tables, tables, 0x00), _mm256_and_si256(code, low));
-            const __m256i y = _mm256_shuffle_epi8(_mm256_permute2x128_si256(tables, tables, 0x11), _mm256_and_si256(_mm256_srli_epi16(code, 4), low));
-            even = _mm256_add_epi16(even, _mm256_add_epi16(_mm256_and_si256(x, bytes), _mm256_and_si256(y, bytes)));
-            odd = _mm256_add_epi16(odd, _mm256_add_epi16(_mm256_srli_epi16(x, 8), _mm256_srli_epi16(y, 8)));
+            const __m256i x = _mm256_shuffle_epi8(_mm256_permute2x128_si256(tables, tables, 0x00), _mm256_and_si256(code, low));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+            const __m256i y = _mm256_shuffle_epi8(_mm256_permute2x128_si256(tables, tables, 0x11), _mm256_and_si256(_mm256_srli_epi16(code, 4), low));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+            even = _mm256_add_epi16(even, _mm256_add_epi16(_mm256_and_si256(x, bytes), _mm256_and_si256(y, bytes)));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+            odd = _mm256_add_epi16(odd, _mm256_add_epi16(_mm256_srli_epi16(x, 8), _mm256_srli_epi16(y, 8)));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
         }
-        const __m256i lo = _mm256_unpacklo_epi16(even, odd), hi = _mm256_unpackhi_epi16(even, odd);  // back in order, lane by lane
-        const __m256i first = _mm256_permute2x128_si256(lo, hi, 0x20), second = _mm256_permute2x128_si256(lo, hi, 0x31);
-        total[0] = _mm256_add_epi32(total[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(first)));
-        total[1] = _mm256_add_epi32(total[1], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(first, 1)));
-        total[2] = _mm256_add_epi32(total[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(second)));
-        total[3] = _mm256_add_epi32(total[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(second, 1)));
+        const __m256i lo = _mm256_unpacklo_epi16(even, odd), hi = _mm256_unpackhi_epi16(even, odd);  // back in order, lane by lane  GCOVR_EXCL_BR_LINE: intrinsics have no branches
+        const __m256i first = _mm256_permute2x128_si256(lo, hi, 0x20), second = _mm256_permute2x128_si256(lo, hi, 0x31);  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+        total[0] = _mm256_add_epi32(total[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(first)));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+        total[1] = _mm256_add_epi32(total[1], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(first, 1)));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+        total[2] = _mm256_add_epi32(total[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(second)));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
+        total[3] = _mm256_add_epi32(total[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(second, 1)));  // GCOVR_EXCL_BR_LINE: intrinsics have no branches
     }
     for (std::size_t i = 0; i < 4; ++i) _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums + 8 * i), total[i]);
 }

@@ -26,6 +26,7 @@
 #include <cstring>
 #include <ios>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <ostream>
 #include <stdexcept>
@@ -69,6 +70,7 @@ inline constexpr std::uint32_t kOldestVersion = 1;
 inline constexpr std::uint32_t kByteOrderMark = 0x01020304u;
 
 enum class IndexKind : std::uint32_t { Flat = 1, Hnsw = 2, Sparse = 3, Collection = 4, MultiVector = 5 };
+constexpr const char* kIndexKindNames[] = {"", "a Flat index", "an HNSW index", "a sparse index", "a collection", "a multivector index"};
 
 /// In place of a 32-bit length: a 64-bit one follows (Writer::put_blob).
 constexpr std::uint32_t kLongBlob = 0xFFFFFFFFu;
@@ -147,21 +149,12 @@ public:
     explicit Writer(std::ostream* out) : out_(out) {}
 
     void bytes(const void* p, std::size_t n) {
-        if (out_) {
-            if (n <= kBufSize - buf_pos_) {
-                if (n > 0) std::memcpy(buf_ + buf_pos_, p, n);
-                buf_pos_ += n;
-            } else {
-                flush();
-                if (n >= kBufSize) {
-                    write_raw(p, n);
-                } else {
-                    std::memcpy(buf_, p, n);
-                    buf_pos_ = n;
-                }
-            }
-        }
         count_ += n;
+        if (!out_) return;
+        if (n > kBufSize - buf_pos_) flush();
+        if (n > kBufSize) return write_raw(p, n);
+        if (n > 0) std::memcpy(buf_ + buf_pos_, p, n);
+        buf_pos_ += n;
     }
 
     void flush() {
@@ -357,13 +350,12 @@ public:
         version_ = version;
         if (from_little_endian<std::uint32_t>(buf + 12) != kByteOrderMark) throw FormatError("unsupported byte order");
         const auto kind = from_little_endian<std::uint32_t>(buf + 16);
-        if (kind != static_cast<std::uint32_t>(expected))
-            throw FormatError(kind == 1 ? "the file holds a Flat index, not " + std::string(expected == IndexKind::Hnsw ? "an HNSW" : "a sparse") + " index"
-                              : kind == 2 ? "the file holds an HNSW index, not " + std::string(expected == IndexKind::Flat ? "a Flat" : "a sparse") + " index"
-                              : kind == 3 ? std::string("the file holds a sparse index")
-                              : kind == 4 ? std::string("the file holds a collection")
-                              : kind == 5 ? std::string("the file holds a multivector index")
-                                          : std::string("unknown index kind"));
+        if (kind == 0 || kind >= std::size(kIndexKindNames)) throw FormatError("unknown index kind");
+        if (kind != static_cast<std::uint32_t>(expected)) {
+            std::string message = std::string("the file holds ") + kIndexKindNames[kind];
+            if (kind <= 2) message += std::string(", not ") + kIndexKindNames[static_cast<std::uint32_t>(expected)];
+            throw FormatError(message);
+        }
         if (from_little_endian<std::uint32_t>(buf + 20) != 0) throw FormatError("reserved header field is not zero");
     }
 

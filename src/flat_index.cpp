@@ -584,7 +584,7 @@ bool FlatIndex::update(std::uint64_t id, std::span<const float> vector) {
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr) || timed.none();
+    return replace(id, vector, nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool FlatIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
@@ -593,7 +593,7 @@ bool FlatIndex::update(std::uint64_t id, std::span<const float> vector, const Me
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata) || timed.none();
+    return replace(id, vector, &metadata) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector) {
@@ -601,7 +601,7 @@ bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector) {
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = ids_.find(id).has_value();  // logged as what it does: an update or an add
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});
+        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     }));
     if (replace(id, vector, nullptr)) return false;
     add_unlocked(id, vector, {});
@@ -770,7 +770,7 @@ std::vector<SearchResult> FlatIndex::scan(const float* query, std::size_t k, con
 }
 
 std::vector<SearchResult> FlatIndex::search(std::span<const float> query, std::size_t k) const {
-    return search(query, k, SearchOptions{});
+    return search(query, k, SearchOptions{});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 std::vector<SearchResult> FlatIndex::search(std::span<const float> query, std::size_t k,

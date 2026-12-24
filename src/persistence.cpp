@@ -27,6 +27,7 @@
  * on load rather than trusted from the file.
  */
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -98,7 +99,10 @@ MetadataStore MetadataStore::load(Reader& r, std::size_t slots, const std::funct
         specs.push_back({std::move(name), static_cast<FieldType>(type)});
         indexed.push_back(is_indexed == 1);
     }
-    MetadataStore m(mode == 1 ? Schema::strict(specs) : Schema::dynamic(specs));  // checks names
+    for (std::size_t f = 0; f < specs.size(); ++f)  // (as Schema does, which would throw std::invalid_argument)
+        if (specs[f].name.empty() || std::any_of(specs.begin(), specs.begin() + std::ptrdiff_t(f), [&](const FieldSpec& other) { return other.name == specs[f].name; }))
+            throw FormatError("metadata field names are empty or repeated");
+    MetadataStore m(mode == 1 ? Schema::strict(specs) : Schema::dynamic(specs));
 
     const auto string_count = r.get<std::uint32_t>();
     if (string_count > r.section_left() / 4) throw FormatError("count of strings exceeds the data in the file");

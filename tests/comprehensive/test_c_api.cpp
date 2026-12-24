@@ -234,3 +234,31 @@ TEST(c_api, ca04_metrics) {
     const std::string page = taken(text);
     CHECK(has(page, R"(hnsw_lite_operations_total{index="c-index",kind="hnsw",operation="add",outcome="ok"} 1)") && has(page, "hnsw_lite_search_recall_count{index=\"c-index\",kind=\"hnsw\"} 1") && has(page, "index=\"c-docs\""));
 }
+
+TEST(c_api, ca05_every_kind_and_every_operation) {
+    const Dir dir;
+    const float v[4] = {1, 2, 3, 4};
+    const std::uint64_t ids[2] = {1, 2};
+    for (const hnsw_lite_kind kind : {HNSW_LITE_HNSW, HNSW_LITE_FLAT}) {
+        Index x, copy;
+        CHECK(hnsw_lite_index_create(kind, 2, HNSW_LITE_L2, R"({"quantization":{"codec":"float16"}})", &x.p) == HNSW_LITE_OK);
+        // Nothing at all: no arrays are needed.
+        std::size_t count = 9;
+        CHECK(hnsw_lite_index_add_batch(x.p, nullptr, nullptr, 0, 2, nullptr, 0) == HNSW_LITE_OK && hnsw_lite_index_search(x.p, v, 2, 0, 0, nullptr, nullptr, nullptr, &count) == HNSW_LITE_OK && count == 0);
+        CHECK(hnsw_lite_index_search_batch(x.p, nullptr, 0, 2, 5, 0, nullptr, 0, nullptr, nullptr, nullptr) == HNSW_LITE_OK && hnsw_lite_index_search_batch(x.p, v, 2, 2, 0, 0, nullptr, 0, nullptr, nullptr, &count) != HNSW_LITE_FAILED);
+        CHECK(hnsw_lite_index_add_batch(x.p, ids, v, 2, 2, R"([null,{"g":"a"}])", 0) == HNSW_LITE_OK);
+        std::uint64_t found[2];
+        float distances[2];
+        CHECK(hnsw_lite_index_search(x.p, v, 2, 2, 50, R"({"strategy":"exact"})", found, distances, &count) == HNSW_LITE_OK && count == 2 && found[0] == 1 && distances[1] == 8);
+        std::size_t counts[2];
+        CHECK(hnsw_lite_index_search_batch(x.p, v, 2, 2, 1, 50, nullptr, 0, found, distances, counts) == HNSW_LITE_OK && counts[1] == 1 && found[0] == 1 && found[1] == 2);
+        char* text = nullptr;
+        std::int32_t yes = 5;
+        CHECK(hnsw_lite_index_get_metadata(x.p, 2, &text) == HNSW_LITE_OK && taken(text) == R"({"g":"a"})" && hnsw_lite_index_get_metadata(x.p, 3, &text) == HNSW_LITE_OK && text == nullptr);
+        CHECK(hnsw_lite_index_set_metadata(x.p, 1, R"({"g":"b"})", nullptr) == HNSW_LITE_OK && hnsw_lite_index_set_metadata(x.p, 3, "{}", &yes) == HNSW_LITE_OK && yes == 0);
+        CHECK(call(x.p, "create_payload_index", R"({"field":"g"})") == "{}" && call(x.p, "count_where", R"({"filter":{"g":"b"}})") == R"({"count":1})" && has(call(x.p, "scan", R"({"filter":{"g":{"$exists":true}},"after":1})"), R"("next":null)") && has(call(x.p, "nothing"), "unknown operation"));
+        CHECK(hnsw_lite_index_save_mapped(x.p, (dir / "m.idx").c_str()) == HNSW_LITE_OK && hnsw_lite_index_save_mapped(x.p, "") == HNSW_LITE_INVALID_ARGUMENT && hnsw_lite_index_save_mapped(nullptr, "x") == HNSW_LITE_INVALID_ARGUMENT);
+        CHECK(hnsw_lite_index_load((dir / "m.idx").c_str(), 1, &copy.p) == HNSW_LITE_OK && hnsw_lite_index_size(copy.p) == 2 && hnsw_lite_index_save(copy.p, (dir / "o.idx").c_str()) == HNSW_LITE_OK);
+        CHECK(call(copy.p, "remove_where", R"({"filter":{}})").rfind("! ", 0) == 0);
+    }
+}

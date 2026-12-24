@@ -526,3 +526,142 @@ TEST(mapped, mm13_flat_with_an_inverted_file) {
     CHECK(same && save_bytes(*x) == save_bytes(f) && save_bytes(*FlatIndex::load(path)) == save_bytes(f));
     std::filesystem::remove(path);
 }
+
+namespace {
+
+/// The sections inside a mapped file's part HEAD, to be edited like an ordinary file's.
+ParsedFile head_of(const MappedParts& m) { return ParsedFile::parse(std::string(24, '\0') + m.bytes.substr(m.at("HEAD"), m.length("HEAD"))); }
+void put_head(MappedParts& m, const ParsedFile& f) {
+    const std::string s = f.assemble().substr(24);
+    REQUIRE(s.size() == m.length("HEAD"));
+    m.bytes.replace(m.at("HEAD"), s.size(), s);
+}
+
+/// A stream that cannot seek, as a pipe.
+struct OneWay : std::streambuf {
+    int_type overflow(int_type c) override { return traits_type::not_eof(c); }
+    std::streamsize xsputn(const char*, std::streamsize n) override { return n; }
+};
+
+template <class Index>
+bool is_refused(MappedParts bad) {
+    std::istringstream in(bad.seal().bytes);
+    try {
+        (void)Index::load(in);
+        return false;
+    } catch (const FormatError&) {
+        return true;
+    }
+}
+
+/// Files changed at random with every checksum made right: refused, or an index that works.
+template <class Index>
+void change_at_random(const MappedParts& good, const std::vector<float>& query, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    const std::uint32_t parts = peek<std::uint32_t>(good.bytes, 24);
+    int accepted = 0;
+    for (int round = 0; round < 1500; ++round) {
+        MappedParts b = good;
+        if (rng() % 3 == 0) {
+            ParsedFile h = head_of(b);
+            std::string& p = h.sections[rng() % h.sections.size()].second;
+            if (p.empty()) continue;
+            p[rng() % p.size()] = char(rng() % 3 == 0 ? 0xFF : rng() % 3 == 0 ? 0 : rng());
+            put_head(b, h);
+        } else {
+            const std::size_t part = 32 + 24 * std::size_t(rng() % parts), at = std::size_t(peek<std::uint64_t>(b.bytes, part + 8)), size = std::size_t(peek<std::uint64_t>(b.bytes, part + 16));
+            if (size == 0) continue;
+            b.bytes[at + rng() % size] = char(rng() % 4 == 0 ? 0xFF : rng());
+        }
+        std::istringstream in(b.seal().bytes);
+        try {
+            const auto x = Index::load(in);
+            ++accepted;
+            if (x->dim() == query.size()) CHECK(x->search(query, 3).size() <= 3);
+        } catch (const FormatError&) {
+        }
+    }
+    std::printf("    %d of 1500 changed files were sound\n", accepted);
+}
+
+}  // namespace
+
+TEST(mapped, mm14_contradictions_between_the_parts) {
+    HnswParams p;
+    p.M = 4;
+    HnswIndex h(4, Metric::L2, p);
+    const auto data = random_vectors(60, 4, 9320);
+    for (std::uint64_t i = 0; i < 60; ++i) h.add(i, data[i]);
+    h.remove(7);
+    const MappedParts good{mapped_bytes(h)};
+    // SIZE: slots, live, entry point, top level, random state, vectors with upper levels.
+    const auto sizes = [&](const std::function<void(std::string&)>& change) {
+        MappedParts b = good;
+        ParsedFile f = head_of(b);
+        change(f.payload("SIZE"));
+        put_head(b, f);
+        return is_refused<HnswIndex>(b);
+    };
+    CHECK(!sizes([](std::string&) {}));
+    for (const std::uint64_t n : {std::uint64_t(0), std::uint64_t(59), std::uint64_t(61), std::uint64_t(1) << 32, ~std::uint64_t(0)}) {
+        CHECK(sizes([&](std::string& s) { poke(s, 0, n); }));
+        CHECK(sizes([&](std::string& s) { poke(s, 8, n); }) || n == 59);
+        CHECK(sizes([&](std::string& s) { poke(s, 32, n); }));
+    }
+    for (const std::uint32_t e : {60u, 7u, kEmpty}) CHECK(sizes([&](std::string& s) { poke(s, 16, e); }));
+    for (const std::uint32_t top : {~0u, 200u}) CHECK(sizes([&](std::string& s) { poke(s, 20, top); }));
+    CHECK(sizes([](std::string& s) { poke(s, 8, std::uint64_t(0)), poke(s, 16, kEmpty), poke(s, 20, ~0u); }));  // empty, with vectors
+    // Bits that are not, and bits beyond the last.
+    HnswIndex bits(40, Metric::Hamming, p);
+    FlatIndex flat_bits(40, Metric::Hamming);
+    std::mt19937 rng(9321);
+    std::vector<float> v(40);
+    for (std::uint64_t i = 0; i < 50; ++i) {
+        for (float& x : v) x = float(rng() % 2);
+        bits.add(i, v);
+        flat_bits.add(i, v);
+    }
+    const MappedParts packed{mapped_bytes(bits)}, flat_packed{mapped_bytes(flat_bits)};
+    {
+        MappedParts b = packed, f = flat_packed;
+        b.set<std::uint32_t>("VECT", 1, 0x00000100u);  // bit 40 of 40
+        f.set<std::uint32_t>("VECT", 1, 0x80000000u);
+        CHECK(!is_refused<HnswIndex>(packed) && !is_refused<FlatIndex>(flat_packed) && is_refused<HnswIndex>(b) && is_refused<FlatIndex>(f));
+    }
+    // An index without vectors, whose settings say there are some, or that nothing is trained.
+    HnswParams c = p;
+    c.quantization.codec = CodecKind::SQ8;
+    c.quantization.train_after = 0;
+    c.quantization.keep_full_vectors = false;
+    HnswIndex codes(4, Metric::L2, c);
+    std::vector<std::uint64_t> ids(60);
+    std::iota(ids.begin(), ids.end(), 0);
+    std::vector<float> all;
+    for (const auto& row : data) all.insert(all.end(), row.begin(), row.end());
+    codes.add_batch(ids, all);
+    codes.train_codec();
+    FlatIndex flat_codes(4, Metric::L2, Schema::dynamic(), c.quantization);
+    flat_codes.add_batch(ids, all);
+    flat_codes.train_codec();
+    CHECK(codes.codec_trained() && flat_codes.codec_trained());
+    const MappedParts only{mapped_bytes(codes)}, flat_only{mapped_bytes(flat_codes)};
+    CHECK(!is_refused<HnswIndex>(only) && !is_refused<FlatIndex>(flat_only));
+    change_at_random<HnswIndex>(packed, v, 9322);
+    change_at_random<HnswIndex>(only, data[0], 9323);
+    change_at_random<FlatIndex>(flat_packed, v, 9324);
+    change_at_random<FlatIndex>(flat_only, data[0], 9325);
+    // A flat index's table of IDs.
+    FlatIndex flat(4, Metric::L2);
+    flat.add_batch(ids, all);
+    const MappedParts plain{mapped_bytes(flat)};
+    const std::size_t buckets = plain.length("BUCK") / 4;
+    MappedParts full = plain, nan = plain, repeated = plain;
+    for (std::size_t i = 0; i < buckets; ++i) full.set<std::uint32_t>("BUCK", i, 0);
+    nan.set<float>("VECT", 1, kNaN);
+    repeated.set<std::uint64_t>("EXTI", 1, 0);
+    CHECK(!is_refused<FlatIndex>(plain) && is_refused<FlatIndex>(full) && is_refused<FlatIndex>(nan) && is_refused<FlatIndex>(repeated));
+    // Such a file needs a stream that can go back.
+    OneWay pipe;
+    std::ostream out(&pipe);
+    CHECK_THROWS_AS(std::runtime_error, h.save_mapped(out));
+}

@@ -199,7 +199,7 @@ public:
     explicit Observed(const char* kind) : kind_(kind) {}
     void set(std::shared_ptr<Observer> observer, ObserveOptions options) {
         std::shared_ptr<const Target> t;
-        if (observer) t = std::make_shared<const Target>(Target{std::move(observer), std::move(options)});
+        if (observer) t = std::make_shared<const Target>(Target{std::move(observer), std::move(options)});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         const std::lock_guard<std::mutex> l(mutex_);
         target_ = std::move(t);
         on_.store(target_ != nullptr, std::memory_order_release);
@@ -248,7 +248,7 @@ public:
     ~Timed() {
         if (!target_) return;
         stop();
-        if (linked_) innermost() = outer_;
+        if (linked_) innermost() = outer_;  // GCOVR_EXCL_BR_LINE: always, with a target
         const bool failed = std::uncaught_exceptions() > exceptions_;
         try {
             if (search_) {
@@ -332,7 +332,7 @@ std::vector<SearchResult> observed_search(const Observed& observed, std::size_t 
         if (std::string_view(observed.kind()) == "flat") with.probes = std::numeric_limits<std::size_t>::max();  // every list
         try {
             const auto exact = search(with);
-            if (!stats.stopped_early) timed.event.recall = recall_of(results, exact);
+            if (!stats.stopped_early) timed.event.recall = recall_of(results, exact);  // GCOVR_EXCL_BR_LINE: timing decides
         } catch (...) {  // the search itself went well: its results stand
         }
     }

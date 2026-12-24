@@ -310,3 +310,108 @@ TEST(json, js07_tenants) {
     Collection plain = make(R"({"dim":2})");
     CHECK(has(ask(plain, "count", R"({"tenant":"a"})"), "! ") && has(ask(plain, "clear_tenant", R"({"tenant":"a"})"), "! ") && ask(plain, "tenants") == R"({"tenants":[]})");
 }
+
+TEST(json, js08_the_less_usual_ways_to_say_it) {
+    Collection c = make(R"({"dim":2,"metric":"l2","string_ids":true,"ttl":{},"maintenance":"manual","vectors":[{"name":"t","dim":2,"multi":true},{"name":"u","dim":1,"metric":"l2"}],
+        "schema":{"strict":true,"fields":{"n":"int","p":"float","b":"bool","k":"keyword","l":"tags","at":"int"}}})");
+    // A document by key and the id that belongs to it; an expiry as milliseconds; a multi field of no vectors.
+    CHECK(ask(c, "upsert", R"({"document":{"key":"a","id":)" + std::to_string(Collection::id_of("a")) + R"(,"vector":[0,0],"metadata":{"n":1,"p":2,"b":true,"k":"x","l":["y"],"at":1000},"expires_at":32503680000000}})") == R"({"added":1,"replaced":0})");
+    CHECK(c.get("a")->expires_at == 32503680000000 && c.get("a")->metadata.get("p")->f == 2.0);
+    CHECK(ask(c, "upsert", R"({"documents":[{"id":"b","vector":[3,0],"vectors":{"t":[[1,0],[0,1]],"u":[4]},"metadata":{"n":2,"b":false,"at":5000}},{"id":"c","vector":[9,0],"vectors":{"u":[5]}}]})") == R"({"added":2,"replaced":0})");
+    CHECK(has(ask(c, "upsert", R"({"document":{"key":7,"vector":[0,0]}})"), "document.key") && has(ask(c, "upsert", R"({"document":{"key":"z","vector":[0,0],"expires_at":true}})"), "document.expires_at"));
+    // A whole number, however large, is not cut to fit; a fraction is not a whole number.
+    CHECK(has(ask(c, "set_metadata", R"({"id":"a","metadata":{"n":1.5}})"), "! ") && has(ask(c, "set_metadata", R"({"id":"a","metadata":{"n":18446744073709551615}})"), "! ") && has(ask(c, "set_metadata", R"({"id":"a","metadata":{"new":1}})"), "! "));
+    CHECK(has(ask(c, "upsert", R"({"document":{"id":"z","vectors":{"t":[]}}})"), "! ") && !c.contains("z"));
+    // The settings, read back, with fields of every type.
+    const std::string info = ask(c, "info");
+    for (const char* part : {R"("strict":true)", R"("n":"int")", R"("p":"float")", R"("b":"bool")", R"("k":"keyword")", R"("l":"tags")", R"("ttl":{"enabled":true)", R"("string_ids":true)", R"("tenant_field":null)", R"("durable":false)", R"("multi":true)", R"("multi":false)"})
+        CHECK(has(info, part));
+    CHECK(has(ask(c, "search", R"({"vectors":{"u":[4],"t":[[1,0]]},"k":1})"), R"("vectors":{"t":{"rank":1,)") && has(ask(c, "search", R"({"vectors":{"u":[4],"t":[1,0]},"k":1})"), R"(},"u":{"rank":1,)"));
+    // One rule or several; a date in a rule.
+    const std::string near = ask(c, "search", R"({"vector":[0,0],"modifiers":{"decay":[{"field":"at","origin":"1970-01-01","half_life_seconds":1},{"field":"at","origin":0,"half_life":1000}],"multiply":["n",{"field":"p"}],"boost":[{"when":{"b":true},"bonus":1},{"when":{"b":false},"bonus":2}]}})");
+    CHECK(!has(near, "! ") && has(near, R"("base_score":)"));
+    const auto decayed = [&](const char* origin) { return ask(c, "search", std::string(R"({"vector":[0,0],"modifiers":{"decay":{"field":"at","half_life_seconds":1,"origin":)") + origin + "}}}"); };
+    CHECK(!has(decayed("0"), "! ") && decayed("\"1970-01-01\"") == decayed("0") && decayed("\"1970-01-02\"") != decayed("0"));
+    for (const char* bad : {R"({"decay":{"field":"at"}})", R"({"decay":{"field":"at","half_life":1,"half_life_days":1}})", R"({"decay":{"field":"at","origin":"yesterday","half_life":1}})", R"({"decay":[1]})", R"({"multiply":[1]})", R"({"multiply":{"min":1}})",
+                            R"({"boost":[{"when":{}}]})", R"({"decay":{"field":"at","half_life":-1}})", R"({"boosts":[]})", "[]"})
+        CHECK(has(ask(c, "search", std::string(R"({"vector":[0,0],"modifiers":)") + bad + "}"), "! "));
+    // Filters of every operator, over every type.
+    const auto count = [&](const char* f) { return ask(c, "count", std::string(R"({"filter":)") + f + "}"); };
+    CHECK(count(R"({"b":{"$in":[true,false]}})") == R"({"count":2})" && count(R"({"b":{"$nin":[true]}})") == R"({"count":1})" && count(R"({"n":{"$nin":[1]}})") == R"({"count":1})" && count(R"({"n":{"$in":[]}})") == R"({"count":0})");
+    CHECK(count(R"({"n":{"$exists":true}})") == R"({"count":2})" && count(R"({"n":{"$exists":false}})") == R"({"count":1})" && count(R"({"l":{"$has_any":["q","y"]}})") == R"({"count":1})" && count(R"({"l":{"$has_all":["q","y"]}})") == R"({"count":0})");
+    CHECK(count(R"({"at":{"$lt":{"$date":"1970-01-01T00:00:02Z"}}})") == R"({"count":1})" && count(R"({"p":2})") == R"({"count":1})" && count(R"({"p":{"$gte":1.5}})") == R"({"count":1})");
+    for (const char* bad : {R"({"n":{"$in":1}})", R"({"l":{"$has_any":"y"}})", R"({"l":{"$has_all":[1]}})", R"({"n":{"$exists":1}})", R"({"n":{"$near":1}})", R"({"n":{"$eq":null}})", R"({"n":{"$date":1}})", R"({"n":{"$in":[[1]]}})"}) CHECK(has(count(bad), "! "));
+    // Ids that are not a list; a filter beside an id; a repeated facet; ids and a filter.
+    for (const char* bad : {R"({"ids":1})", R"({"ids":[true]})", R"({"ids":["a"],"id":"a"})", "{}"})
+        for (const char* op : {"get", "remove"}) CHECK(has(ask(c, op, bad), "! "));
+    CHECK(has(ask(c, "remove", R"({"filter":{},"id":"a"})"), "either ids or a filter") && has(ask(c, "set_metadata", R"({"filter":{},"ids":["a"],"metadata":{}})"), "either ids or a filter"));
+    CHECK(has(ask(c, "facets", R"({"fields":["n","n"]})"), "asked for twice") && has(ask(c, "facets", R"({"fields":["n"],"filter":{},"ids":["a"]})"), "not both") && has(ask(c, "facets", R"({"fields":"n"})"), "! "));
+    CHECK(has(ask(c, "facets", R"({"fields":["b",{"field":"n","ranges":[2],"distinct":true}],"ids":["a","b"]})"), R"("buckets":[{"from":null,"to":2,"count":1},{"from":2,"to":null,"count":1}])"));
+    CHECK(has(ask(c, "facets", R"({"fields":["b"],"filter":{"n":1}})"), R"("total":1)") && has(ask(c, "facets", "{\"fields\":[\"n\"],\"ids\":[" + std::to_string(Collection::id_of("a")) + "]}"), R"("total":1)"));
+    // Recommending, by number and by key.
+    CHECK(has(ask(c, "recommend", "{\"positive\":[" + std::to_string(Collection::id_of("a")) + "],\"negative\":[\"c\"],\"k\":1}"), "\"key\":\"b\"") && has(ask(c, "recommend", R"({"positive":["nobody"]})"), "unknown document"));
+    // Maintenance as it is reported; what needs a directory without one.
+    CHECK(has(ask(c, "maintain", R"({"budget_ms":1000})"), R"("rebuilt":false)") && has(ask(c, "maintain", R"({"budget_ms":-1})"), "must not be negative") && has(ask(c, "rebuild", R"({"retrain":false})"), R"("kept":)") && has(ask(c, "checkpoint"), "! "));
+    CHECK(ask(c, "create_payload_index", R"({"field":"k"})") == "{}" && has(ask(c, "info"), R"("payload_indexes":["k"])") && has(ask(c, "create_payload_index", R"({"field":"n"})"), "! "));
+    Collection forgetful = make(R"({"dim":0,"store_text":false,"maintenance":"manual","ttl":{"enabled":true,"default_ms":1}})");
+    CHECK(ask(forgetful, "add", R"({"document":{"id":1,"text":"words"}})") == R"({"added":1})" && has(ask(forgetful, "info"), R"("store_text":false)"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5));
+    CHECK(ask(forgetful, "remove_expired") == R"({"removed":1})");
+}
+
+TEST(json, js09_tenants_by_number_and_page) {
+    Collection c = make(R"({"dim":1,"metric":"l2","tenant_field":"org","maintenance":"manual"})");
+    CHECK(ask(c, "add", R"({"tenant":"a","documents":[{"id":1,"vector":[1]},{"id":2,"vector":[2],"metadata":{"n":5}}]})") == R"({"added":2})" && ask(c, "add", R"({"tenant":"b","document":{"id":3,"vector":[3]}})") == R"({"added":1})");
+    CHECK(ask(c, "set_metadata", R"({"tenant":"a","ids":[1,3],"metadata":{"n":1}})") == R"({"changed":1})" && ask(c, "set_metadata", R"({"tenant":"a","filter":{"n":{"$exists":true}},"metadata":{"n":2}})") == R"({"changed":2})");
+    CHECK(has(ask(c, "scan", R"({"tenant":"a","limit":1,"with_vectors":false})"), R"("next":1)") && has(ask(c, "scan", R"({"tenant":"a","after":1,"filter":{"n":2}})"), R"("id":2)") && !has(ask(c, "scan", R"({"tenant":"a"})"), R"("id":3)"));
+    CHECK(has(ask(c, "facets", R"({"tenant":"a","fields":["n"],"filter":{"n":2}})"), R"("total":2)") && has(ask(c, "recommend", R"({"tenant":"a","positive":[1]})"), R"("id":2)"));
+    CHECK(ask(c, "count", R"({"tenant":"b"})") == R"({"count":1})" && ask(c, "count", R"({"tenant":"nobody"})") == R"({"count":0})" && has(ask(c, "tenants"), R"([{"name":"a","documents":2},{"name":"b","documents":1}])"));
+    CHECK(ask(c, "remove", R"({"tenant":"b","id":1})") == R"({"removed":0})" && has(ask(c, "get", R"({"tenant":"b","ids":[1,3]})"), R"({"documents":[null,{"id":3)") && has(ask(c, "info"), R"("tenant_field":"org","tenants":2)"));
+    CHECK(has(ask(c, "count", R"({"tenant":7})"), "! ") && has(ask(c, "clear_tenant", R"({"tenant":7})"), "! ") && has(ask(c, "clear_tenant"), "! "));
+}
+
+TEST(json, js10_operations_of_an_index) {
+    const auto data = random_vectors(300, 8, 8310);
+    const auto run = [&](auto& x) {
+        const auto done = [&](const char* op, const std::string& arguments = "") {
+            try {
+                return json::call(x, op, arguments.empty() ? J() : J::parse(arguments));
+            } catch (const std::exception& e) {
+                return std::string("! ") + e.what();
+            }
+        };
+        for (std::uint64_t i = 0; i < 300; ++i) {
+            Metadata m;
+            m.set("n", std::int64_t(i % 10));
+            if (i % 2) m.set("b", false);
+            x.add(i, data[i], m);
+        }
+        CHECK(done("create_payload_index", R"({"field":"b"})") == "{}" && has(done("info"), R"("payload_indexes":["b"])") && has(done("create_payload_index", R"({"field":"n"})"), "! ") && has(done("info"), R"("vectors":300,"dim":8,"metric":"l2","durable":false)"));
+        CHECK(done("count_where", R"({"filter":{"b":false}})") == R"({"count":150})" && done("set_metadata_where", R"({"filter":{"n":3},"metadata":{"b":true}})") == R"({"changed":30})" && done("count_where", R"({"filter":{"b":true}})") == R"({"count":30})");
+        const std::string page = done("scan", R"({"filter":{"n":4},"after":4,"limit":2,"with_vectors":false})");
+        CHECK(page == R"({"records":[{"id":14,"metadata":{"n":4}},{"id":24,"metadata":{"n":4}}],"next":24})");
+        CHECK(done("scan", R"({"after":298,"with_metadata":false})").rfind(R"({"records":[{"id":299,"vector":[)", 0) == 0 && has(done("scan", R"({"after":298})"), R"("next":null)") && has(done("scan", R"({"after":299})"), R"("records":[])"));
+        CHECK(has(done("facets", R"({"fields":["n"],"filter":{"b":true}})"), R"("values":[{"value":3,"count":30}])") && has(done("facets", R"({"fields":[{"field":"n","limit":1}]})"), R"("other":270)") && has(done("facets"), "! "));
+        CHECK(done("remove_where", R"({"filter":{"n":{"$gte":8}}})") == R"({"removed":60})" && has(done("remove_where"), "! ") && has(done("count_where", R"({"filter":null})"), "! ") && x.size() == 240);
+        CHECK(done("train_codec") == "{}" && has(done("info"), R"("codec":"sq8")") && has(done("health", R"({"recall_sample":20,"retrain_sample":50})"), R"("codec_error":)") && has(done("health", R"({"recall_sample":0})"), R"("live":240)"));
+        CHECK(has(done("rebuild", R"({"retrain":true})"), R"("kept":240)") && has(done("checkpoint"), "! ") && has(done("fly"), "unknown operation") && has(done("info", R"({"x":1})"), "unknown member"));
+    };
+    HnswParams p;
+    p.quantization.codec = CodecKind::SQ8;
+    p.quantization.train_after = 0;
+    HnswIndex h(8, Metric::L2, p);
+    run(h);
+    for (std::uint64_t i = 0; i < 40; ++i) h.remove(i * 10);
+    CHECK(has(json::call(h, "upkeep", J::parse(R"({"max_nodes":100000})")), R"("complete":true)") && json::call(h, "compact", J()).rfind(R"({"kept":)", 0) == 0 && json::call(h, "reorder", J()).rfind(R"({"kept":)", 0) == 0);
+    CHECK_THROWS_AS(std::invalid_argument, json::call(h, "train_lists", J()));
+    IvfParams ivf;
+    ivf.lists = 4;
+    ivf.train_after = 0;
+    QuantizationParams q;
+    q.codec = CodecKind::SQ8;
+    q.train_after = 0;
+    FlatIndex f(8, Metric::L2, Schema::dynamic(), q, ivf);
+    run(f);
+    CHECK(has(json::call(f, "info", J()), R"("lists_trained":)") && json::call(f, "train_lists", J()) == "{}" && has(json::call(f, "info", J()), R"("lists_trained":true)"));
+    CHECK_THROWS_AS(std::invalid_argument, json::call(f, "compact", J()));
+}

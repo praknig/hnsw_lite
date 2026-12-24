@@ -632,3 +632,81 @@ TEST(server, sv11_describes_itself) {
     }
     CHECK(references > 40);
 }
+
+TEST(server, sv12_the_edges_of_every_route) {
+    const Dir dir;
+    ServerOptions o = quiet(dir.path.string());
+    o.threads = 0;  // as many as there are processors
+    std::filesystem::create_directories(dir.path);
+    std::optional<Server> s(std::in_place, o);
+    s->start();
+    Client c(s->port());
+    // Names that some system keeps for devices, and names that are none.
+    for (const std::string bad : {"con", "nul", "com1", "lpt9", "com0", "-a", "_a", "A", "a.b", "a%2Fb", "%C3%A9"}) CHECK(c.ask("PUT", "/collections/" + bad, "{}") == 400 && has(c.body, "possible name"));
+    CHECK(c.ask("PUT", "/collections/" + std::string(65, 'a'), "{}") == 400);
+    for (const std::string& good : std::vector<std::string>{"com", "com10", "comx", "lpt", "lptx", "1", std::string(64, 'a')}) CHECK(c.ask("PUT", "/collections/" + good, "{\"dim\":2,\"metric\":\"l2\"}") == 201);
+    // Settings left out; settings that are refused leave no directory behind.
+    CHECK(c.ask("PUT", "/collections/plain") == 201 && c.ask("PUT", "/collections/plain?if_not_exists=true") == 200 && c.ask("PUT", "/collections/plain?if_not_exists=false") == 409);
+    CHECK(c.ask("PUT", "/collections/x?if_not_exists=1") == 400 && c.ask("PUT", "/collections/x?force=true") == 400 && c.ask("PUT", "/collections/x", "{\"dim\":2,\"hnsw\":{\"M\":1}}") == 400 && c.ask("PUT", "/collections/x", "{") == 400);
+    CHECK(c.ask("GET", "/collections/x") == 404 && c.ask("DELETE", "/collections/x") == 404 && c.ask("DELETE", "/collections/plain?now=1") == 400);
+    std::filesystem::create_directories(dir.path / "there");
+    CHECK(c.ask("PUT", "/collections/there", "{}") == 409 && std::filesystem::exists(dir.path / "there"));
+    // Methods.
+    for (const std::string t : {"/", "/health", "/metrics", "/collections"}) CHECK(c.ask("POST", t, "{}") == 405 && has(c.headers, "Allow: GET, HEAD\r\n") && c.ask("HEAD", t) == 200);
+    CHECK(c.ask("PATCH", "/collections/com", "{}") == 405 && has(c.headers, "Allow: GET, HEAD, PUT, DELETE\r\n") && c.ask("DELETE", "/collections/com/documents") == 405 && has(c.headers, "Allow: GET, HEAD, POST, PUT\r\n"));
+    CHECK(c.ask("POST", "/collections/com/documents/1", "{}") == 405 && c.ask("GET", "/collections/com/search") == 405 && has(c.headers, "Allow: POST\r\n") && c.ask("BREW", "/collections") == 405);
+    CHECK(c.ask("GET", "/nothing") == 404 && c.ask("GET", "/collections/com/documents/1/more") == 404 && c.ask("GET", "/collections/com/documents/1/2/3") == 404 && c.ask("POST", "/collections/com/search/x", "{}") == 404 && c.ask("GET", "/other/com") == 404);
+    // Documents by number: leading zeros, numbers that are too large, and parameters.
+    CHECK(c.ask("PUT", "/collections/com/documents/007", "{\"vector\":[1,2],\"text\":\"seven\"}") == 200 && c.ask("GET", "/collections/com/documents/7") == 200 && has(c.body, "\"id\":7,") && c.ask("PUT", "/collections/com/documents/000", "{}") == 200 && c.ask("GET", "/collections/com/documents/0") == 200);
+    for (const std::string bad : {"x", "-1", "1.5", "99999999999999999999", "000000000000000000001", "%20"}) CHECK(c.ask("GET", "/collections/com/documents/" + bad) == 400);
+    CHECK(c.ask("GET", "/collections/com/documents/7?with_vectors=false") == 200 && !has(c.body, "vector") && c.ask("GET", "/collections/com/documents/7?with_vectors=true") == 200 && has(c.body, "\"vector\":[1,2]"));
+    CHECK(c.ask("GET", "/collections/com/documents?limit=1&with_vectors=false&with_text=false&with_metadata=false&after=0") == 200 && has(c.body, "{\"documents\":[{\"id\":7}]"));
+    for (const std::string bad : {"with_vectors=1", "with_text=", "limit=", "limit=x", "limit=-1", "limit=999999999999999999999", "limt=1", "limit=1&limit=2"}) CHECK(c.ask("GET", "/collections/com/documents?" + bad) == 400);
+    CHECK(c.ask("GET", "/collections/com/documents?tenant=a") == 409);  // it has none
+    CHECK(c.ask("PATCH", "/collections/com/documents/7", "{\"a\":1}") == 200 && c.ask("PATCH", "/collections/com/documents/8", "{\"a\":1}") == 404 && c.ask("PATCH", "/collections/com/documents/7", "[]") == 400 && c.ask("PUT", "/collections/com/documents/7", "7") == 400 && c.ask("GET", "/collections/com/documents/8") == 404);
+    CHECK(c.ask("DELETE", "/collections/com/documents/7") == 200 && has(c.body, "{\"removed\":1}") && c.ask("DELETE", "/collections/com/documents/7") == 200 && has(c.body, "{\"removed\":0}") && c.ask("DELETE", "/collections/com/documents/7?limit=1") == 400);
+    // By key and tenant.
+    CHECK(c.ask("PUT", "/collections/keyed", "{\"dim\":1,\"string_ids\":true,\"tenant_field\":\"org\"}") == 201 && c.ask("PUT", "/collections/keyed/documents/a%2Fb%20c?tenant=t%26u", "{\"vector\":[1]}") == 200);
+    CHECK(c.ask("GET", "/collections/keyed/documents/a%2Fb%20c?tenant=t%26u&with_vectors=true") == 200 && has(c.body, "\"key\":\"a/b c\"") && has(c.body, "\"org\":\"t&u\"") && c.ask("GET", "/collections/keyed/documents/a%2Fb%20c?tenant=other") == 404 && c.ask("GET", "/collections/keyed/documents/%FF") == 400);
+    CHECK(c.ask("GET", "/collections/keyed/documents?tenant=t%26u") == 200 && has(c.body, "a/b c") && c.ask("PATCH", "/collections/keyed/documents/a%2Fb%20c?tenant=t%26u", "{\"n\":1}") == 200 && c.ask("DELETE", "/collections/keyed/documents/a%2Fb%20c?tenant=t%26u") == 200);
+    // An operation without a body, and one that is not possible.
+    CHECK(c.ask("POST", "/collections/com/count") == 200 && c.ask("POST", "/collections/com/count?x=1") == 400 && c.ask("POST", "/collections/com/tenants") == 200 && c.ask("POST", "/collections/com/clear_tenant", "{\"tenant\":\"a\"}") == 409);
+    CHECK(c.ask("GET", "/metrics") == 200 && has(c.body, "method=\"other\"") && has(c.body, "hnsw_lite_documents{index=\"com\"} 1\n"));
+    s.reset();
+    // Everything is there again, but for what was never made.
+    std::filesystem::remove_all(dir.path / "there");
+    Server again(quiet(dir.path.string()));
+    CHECK(again.collection("com") && again.collection("keyed") && again.collection("plain") && !again.collection("x"));
+    again.stop();
+}
+
+TEST(server, sv13_what_a_request_says_of_itself) {
+    const auto read = [](const std::string& text) {
+        Parser p({4096, 1000});
+        p.append(text.data(), text.size());
+        return std::pair{p.advance(), std::move(p)};
+    };
+    const std::string host = "Host: h\r\n";
+    // A client that waits to be asked for the body is asked once; one that already sent it, or sends none, never.
+    const std::string expect = "Expect: 100-Continue\r\n";
+    auto [a, waits] = read("POST / HTTP/1.1\r\n" + host + expect + "Content-Length: 2\r\n\r\n");
+    CHECK(a == Parser::State::More && waits.wants_continue() && !waits.wants_continue());
+    auto [b, sent] = read("POST / HTTP/1.1\r\n" + host + expect + "Content-Length: 2\r\n\r\nx");
+    CHECK(b == Parser::State::More && !sent.wants_continue());
+    auto [d, chunks] = read("POST / HTTP/1.1\r\n" + host + expect + "Transfer-Encoding: chunked\r\n\r\n");
+    CHECK(d == Parser::State::More && chunks.wants_continue());
+    for (const std::string& none : {"GET / HTTP/1.1\r\n" + host + expect + "\r\n", "POST / HTTP/1.1\r\n" + host + "Expect: magic\r\nContent-Length: 2\r\n\r\n", "POST / HTTP/1.0\r\n" + expect + "Content-Length: 2\r\n\r\n", "POST / HTTP/1.1\r\n" + host + expect + "Content-Length: 0\r\n\r\n"}) {
+        auto [state, p] = read(none);
+        CHECK(!p.wants_continue());
+    }
+    // Tabs around and inside a value; escapes at the very end; parts of a query left empty.
+    auto [e, tabs] = read("GET /a%41/%7e%7E?%61=%2B&&x=%&y HTTP/1.1\r\nHost: h\r\n\r\n");
+    CHECK(e == Parser::State::Failed && tabs.status() == 400);
+    auto [f, good] = read("GET /a%41/%7e%7E//b/?%61=%2B+&&x==&y HTTP/1.1\r\nHost:\th\t\r\nX:\t a\tb \r\n\r\n");
+    CHECK(f == Parser::State::Ready);
+    const http::Request r = good.take();
+    CHECK(r.path == (std::vector<std::string>{"aA", "~~", "", "b"}) && *r.header("host") == "h" && *r.header("x") == "a\tb");
+    CHECK(r.query == (std::vector<std::pair<std::string, std::string>>{{"a", "+ "}, {"x", "="}, {"y", ""}}));
+    for (const std::string bad : {"/%", "/%4", "/%4g", "/%g4", "/?a=%", "/?%=a", "/?a=%4"}) CHECK(read("GET " + bad + " HTTP/1.1\r\nHost: h\r\n\r\n").first == Parser::State::Failed);
+    for (const std::string c : {"\x7f", "\x1f", "\x01"}) CHECK(read("GET /" + c + " HTTP/1.1\r\nHost: h\r\n\r\n").first == Parser::State::Failed && read("GET / HTTP/1.1\r\nHost: h\r\nX: a" + c + "b\r\n\r\n").first == Parser::State::Failed);
+}

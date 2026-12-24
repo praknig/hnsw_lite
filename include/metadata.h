@@ -248,7 +248,8 @@ public:
 
     /// The schema as it is now: declared fields plus fields created dynamically.
     Schema current_schema() const {
-        return mode_ == SchemaMode::Strict ? Schema::strict(specs_) : Schema::dynamic(specs_);
+        if (mode_ == SchemaMode::Strict) return Schema::strict(specs_);
+        return Schema::dynamic(specs_);
     }
 
     /// Number of distinct strings stored (keywords and tags).

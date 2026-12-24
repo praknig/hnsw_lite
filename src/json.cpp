@@ -68,8 +68,14 @@ std::size_t utf8_length(std::string_view s) {
     return n;
 }
 
-std::string number(double v) { return std::isfinite(v) ? shortest(v) : "null"; }
-std::string number(float v) { return std::isfinite(v) ? shortest(v) : "null"; }
+std::string number(double v) {
+    if (!std::isfinite(v)) return "null";
+    return shortest(v);
+}
+std::string number(float v) {
+    if (!std::isfinite(v)) return "null";
+    return shortest(v);
+}
 
 void append_quoted(std::string& out, std::string_view s) {
     out += '"';

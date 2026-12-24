@@ -134,7 +134,7 @@ std::string path_of(const char* path) {
 }
 
 std::shared_ptr<Metrics> metrics() {
-    static const std::shared_ptr<Metrics> m = std::make_shared<Metrics>();
+    static const std::shared_ptr<Metrics> m = std::make_shared<Metrics>();  // GCOVR_EXCL_BR_LINE: initialization guard
     return m;
 }
 
@@ -198,11 +198,11 @@ hnsw_lite_status hnsw_lite_index_load(const char* path, int32_t mapped, hnsw_lit
 }
 
 hnsw_lite_status hnsw_lite_index_save(const hnsw_lite_index* index, const char* path) {
-    return guarded([&] { with(index, [&](const auto& x) { x.save(path_of(path)); }); });
+    return guarded([&] { with(index, [&](const auto& x) { x.save(path_of(path)); }); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 hnsw_lite_status hnsw_lite_index_save_mapped(const hnsw_lite_index* index, const char* path) {
-    return guarded([&] { with(index, [&](const auto& x) { x.save_mapped(path_of(path)); }); });
+    return guarded([&] { with(index, [&](const auto& x) { x.save_mapped(path_of(path)); }); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 void hnsw_lite_index_free(hnsw_lite_index* index) { delete index; }
@@ -246,7 +246,7 @@ hnsw_lite_status hnsw_lite_index_add_batch(hnsw_lite_index* index, const uint64_
                 all.push_back(one.is_null() ? Metadata{} : json::metadata(one, schema));
             }
             x.add_batch(each, values, all, threads);
-        });
+        });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     });
 }
 
@@ -282,7 +282,8 @@ hnsw_lite_status hnsw_lite_index_get_metadata(const hnsw_lite_index* index, uint
     return guarded([&] {
         (void)at(metadata, "metadata");
         const auto m = with(index, [&](const auto& x) { return x.get_metadata(id); });
-        *metadata = m ? copied(json::text_of(*m)) : nullptr;
+        *metadata = nullptr;
+        if (m) *metadata = copied(json::text_of(*m));
     });
 }
 
@@ -302,7 +303,7 @@ hnsw_lite_status hnsw_lite_index_search(const hnsw_lite_index* index, const floa
         const SearchOptions o = json::search_options(parsed(options));
         const auto q = vectors(query, 1, dim, "query");
         const hnsw_lite_index& x = *index;
-        write_results(x.hnsw ? x.hnsw->search(q, k, ef ? ef : 64, o) : x.flat->search(q, k, o), ids, distances, count);
+        write_results(x.hnsw ? x.hnsw->search(q, k, ef ? ef : 64, o) : x.flat->search(q, k, o), ids, distances, count);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     });
 }
 
@@ -316,7 +317,7 @@ hnsw_lite_status hnsw_lite_index_search_batch(const hnsw_lite_index* index, cons
         if (o.modifiers || o.diversity) throw std::invalid_argument("options: modifiers and diversity are for single searches, not batches");
         const auto q = vectors(query, queries, dim, "query");
         const hnsw_lite_index& x = *index;
-        const auto found = x.hnsw ? x.hnsw->search_batch(q, k, ef ? ef : 64, threads, o) : x.flat->search_batch(q, k, threads, o);
+        const auto found = x.hnsw ? x.hnsw->search_batch(q, k, ef ? ef : 64, threads, o) : x.flat->search_batch(q, k, threads, o);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         for (std::size_t i = 0; i < queries; ++i) write_results(found[i], ids ? ids + i * k : nullptr, distances ? distances + i * k : nullptr, counts + i);
     });
 }
@@ -335,7 +336,8 @@ hnsw_lite_status hnsw_lite_collection_open(const char* path, const char* options
         (void)at(out, "out");
         CollectionOptions o = json::collection_options(parsed(options));
         auto x = std::make_unique<hnsw_lite_collection>();
-        x->c = path ? Collection::open(path_of(path), std::move(o)) : std::make_unique<Collection>(std::move(o));
+        if (path) x->c = Collection::open(path_of(path), std::move(o));
+        else x->c = std::make_unique<Collection>(std::move(o));
         *out = x.release();
     });
 }

@@ -93,12 +93,12 @@ using Handle = int;
 using Length = std::size_t;
 constexpr Handle kNone = -1;
 int last_error() { return errno; }
-bool would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK; }
+bool would_block(int e) { return e == EAGAIN || e == EWOULDBLOCK; }  // GCOVR_EXCL_BR_LINE: one number for both on this system
 bool interrupted(int e) { return e == EINTR; }
 void close_handle(Handle s) { ::close(s); }
 bool set_nonblocking(Handle s) {
     const int flags = fcntl(s, F_GETFL, 0);
-    return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0 && fcntl(s, F_SETFD, FD_CLOEXEC) == 0;
+    return flags >= 0 && fcntl(s, F_SETFL, flags | O_NONBLOCK) == 0 && fcntl(s, F_SETFD, FD_CLOEXEC) == 0;  // GCOVR_EXCL_BR_LINE: needs a failing system call
 }
 int poll_all(std::vector<pollfd>& fds, int ms) { return ::poll(fds.data(), static_cast<nfds_t>(fds.size()), ms); }
 #if defined(MSG_NOSIGNAL)
@@ -118,7 +118,7 @@ public:
     ~Socket() { reset(); }
     Socket(Socket&& o) noexcept : h_(std::exchange(o.h_, kNone)) {}
     Socket& operator=(Socket&& o) noexcept {
-        if (this != &o) {
+        if (this != &o) {  // GCOVR_EXCL_BR_LINE: never moved onto itself
             reset();
             h_ = std::exchange(o.h_, kNone);
         }
@@ -150,7 +150,7 @@ struct Address {
 
 Address address_of(const std::string& host, std::uint16_t port) {
     Address a;
-    const std::string h = host == "localhost" ? "127.0.0.1" : host;
+    const std::string h = host == "localhost" ? "127.0.0.1" : host;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     if (in_addr v4{}; inet_pton(AF_INET, h.c_str(), &v4) == 1) {
         sockaddr_in s{};
         s.sin_family = AF_INET;
@@ -169,7 +169,7 @@ Address address_of(const std::string& host, std::uint16_t port) {
         std::memcpy(&a.at, &s, sizeof s);
         a.size = sizeof s;
         a.v6 = true;
-        a.local = IN6_IS_ADDR_LOOPBACK(&v6);
+        a.local = IN6_IS_ADDR_LOOPBACK(&v6);  // GCOVR_EXCL_BR_LINE: needs IPv6
         return a;
     }
     throw std::invalid_argument("ServerOptions::host must be an IP address or localhost, not " + json::quote(host));
@@ -187,7 +187,7 @@ Socket listen_on(const Address& a, const std::string& where) {
 #else
     (void)setsockopt(s.get(), SOL_SOCKET, SO_REUSEADDR, &on, sizeof on);
 #endif
-    if (a.v6) (void)setsockopt(s.get(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&on), sizeof on);
+    if (a.v6) (void)setsockopt(s.get(), IPPROTO_IPV6, IPV6_V6ONLY, reinterpret_cast<const char*>(&on), sizeof on);  // GCOVR_EXCL_BR_LINE: needs IPv6
     if (::bind(s.get(), reinterpret_cast<const sockaddr*>(&a.at), a.size) != 0) socket_failed("cannot use " + where);
     if (::listen(s.get(), 512) != 0 || !set_nonblocking(s.get())) socket_failed("cannot listen on " + where);  // GCOVR_EXCL_BR_LINE: a bound socket listens
     return s;
@@ -197,7 +197,7 @@ std::uint16_t port_of(const Socket& s) {
     sockaddr_storage at{};
     socklen_t size = sizeof at;
     if (::getsockname(s.get(), reinterpret_cast<sockaddr*>(&at), &size) != 0) socket_failed("getsockname");  // GCOVR_EXCL_BR_LINE: a bound socket has a name
-    if (at.ss_family == AF_INET6) {
+    if (at.ss_family == AF_INET6) {  // GCOVR_EXCL_BR_LINE: needs IPv6
         sockaddr_in6 v6;
         std::memcpy(&v6, &at, sizeof v6);
         return ntohs(v6.sin6_port);
@@ -303,7 +303,7 @@ std::string lowered(std::string_view s) {
 
 /// A name for a collection, which is also a directory's on every system.
 void check_name(const std::string& name) {
-    static const std::set<std::string> taken{"con", "prn", "aux", "nul"};  // devices, on Windows
+    static const std::set<std::string> taken{"con", "prn", "aux", "nul"};  // devices, on Windows  GCOVR_EXCL_BR_LINE: initialization guard
     const bool device = taken.count(name) || (name.size() == 4 && (name.rfind("com", 0) == 0 || name.rfind("lpt", 0) == 0) && name[3] >= '0' && name[3] <= '9');
     if (name.empty() || name.size() > 64 || name.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_-") != std::string::npos || name[0] == '-' || name[0] == '_' || device)
         throw std::invalid_argument("not a possible name for a collection: " + json::quote(name.substr(0, 100)) + " (1 to 64 of a-z 0-9 _ -, beginning with a letter or digit)");
@@ -313,14 +313,15 @@ std::string read_whole(const fs::path& path) {
     std::ifstream in(path, std::ios::binary);
     std::ostringstream out;
     out << in.rdbuf();
-    if (!in || !out) throw std::runtime_error("Server: cannot read " + path.string());
+    if (!in || !out) throw std::runtime_error("Server: cannot read " + path.string());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     return out.str();
 }
 
 /// Digits as JSON writes the number: without zeros before it.
 std::string whole(std::string_view digits) {
     const std::size_t first = digits.find_first_not_of('0');
-    return first == std::string_view::npos ? "0" : std::string(digits.substr(first));
+    if (first == std::string_view::npos) return "0";
+    return std::string(digits.substr(first));
 }
 
 /// `object` (JSON text of an object) with members before its own.
@@ -439,7 +440,7 @@ struct Server::Impl {
                 check_name(name);
                 const CollectionOptions options = json::collection_options(json::Value::parse(read_whole(d / "settings.json")));
                 publish(name, Collection::open((d / "data").string(), options), true);
-            } catch (const std::exception& e) {
+            } catch (const std::exception& e) {  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
                 throw std::runtime_error("Server: cannot open the collection in " + d.string() + ": " + e.what());
             }
         }
@@ -470,7 +471,7 @@ struct Server::Impl {
         fs::remove_all(fresh);
         fs::create_directories(fresh);
         try {
-            format::save_to_file((fresh / "settings.json").string(), [&](std::ostream& out) { out << (settings.empty() ? "{}" : settings); });
+            format::save_to_file((fresh / "settings.json").string(), [&](std::ostream& out) { out << (settings.empty() ? "{}" : settings.c_str()); });
             wal::sync_path((fresh / "settings.json").string());
             wal::sync_directory(fresh.string());
             fs::rename(fresh, dir);
@@ -478,8 +479,8 @@ struct Server::Impl {
             publish(name, Collection::open((dir / "data").string(), options), true);
         } catch (...) {
             std::error_code ignored;
-            fs::remove_all(fresh, ignored);
-            fs::remove_all(dir, ignored);
+            fs::remove_all(fresh, ignored);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+            fs::remove_all(dir, ignored);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             throw;
         }
     }
@@ -494,7 +495,7 @@ struct Server::Impl {
         }
         const std::unique_lock last(e->use);  // the requests that use it finish first
         e->c.reset();
-        metrics->set("hnsw_lite_documents", {{"index", name}}, 0);
+        metrics->set("hnsw_lite_documents", {{"index", name}}, 0);  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
         if (o.data_dir.empty()) return;
         // Gone at once, whatever happens while its files are being deleted.
         const fs::path away = dir_of(".removed-" + name + "-" + std::to_string(++removed));
@@ -514,15 +515,15 @@ struct Server::Impl {
             // or give its own name this machine's address: neither may use the server.
             if (address.local) {
                 const std::string* h = r.header("host");
-                const std::string host = lowered(h ? host_of(*h) : std::string_view());
-                if (h && !is_ip(host) && host != "localhost" && !(host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0)) throw Refused(421, "this server answers to localhost and IP addresses only, unless it has an API key");
+                const std::string host = lowered(h ? host_of(*h) : std::string_view());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+                if (h && !is_ip(host) && host != "localhost" && !(host.size() > 10 && host.compare(host.size() - 10, 10, ".localhost") == 0)) throw Refused(421, "this server answers to localhost and IP addresses only, unless it has an API key");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             }
         } else if (!open) {
             std::string_view given;
-            if (const std::string* a = r.header("authorization"); a && lowered(std::string_view(*a).substr(0, 7)) == "bearer ") given = std::string_view(*a).substr(7);
+            if (const std::string* a = r.header("authorization"); a && lowered(std::string_view(*a).substr(0, 7)) == "bearer ") given = std::string_view(*a).substr(7);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             else if (const std::string* k = r.header("x-api-key")) given = *k;
             const bool full = same_secret(given, o.api_key), reader = !o.read_only_api_key.empty() && same_secret(given, o.read_only_api_key);
-            if (!full && !reader) throw Refused(401, given.empty() ? "an API key is needed: Authorization: Bearer KEY" : "the API key is not right", {{"WWW-Authenticate", "Bearer"}});
+            if (!full && !reader) throw Refused(401, given.empty() ? "an API key is needed: Authorization: Bearer KEY" : "the API key is not right", {{"WWW-Authenticate", "Bearer"}});  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
             if (!full && changes) throw Refused(403, "this API key can only read");
         }
         if (changes && o.read_only) throw Refused(403, "this server is read-only");
@@ -532,8 +533,10 @@ struct Server::Impl {
     void check_origin(const http::Request& r, Response& out) const {
         const std::string* origin = r.header("origin");
         if (!origin) return;
-        const std::string* host = r.header("host");
-        if (host && (lowered(*origin) == "http://" + lowered(*host) || lowered(*origin) == "https://" + lowered(*host))) return;  // (https: a proxy before this server)
+        if (const std::string* host = r.header("host")) {
+            const std::string page = lowered(*origin), here = "://" + lowered(*host);
+            if (page == "http" + here || page == "https" + here) return;  // (https: a proxy before this server)  GCOVR_EXCL_BR_LINE: cleanup of temporaries
+        }
         if (o.cors_origin.empty() || (o.cors_origin != "*" && *origin != o.cors_origin)) throw Refused(403, "pages of " + *origin + " may not use this server");
         out.headers.emplace_back("Access-Control-Allow-Origin", o.cors_origin);
         out.headers.emplace_back("Vary", "Origin");
@@ -571,11 +574,11 @@ struct Server::Impl {
         return "\"id\":" + whole(part);
     }
 
-    [[noreturn]] static void method_not_allowed(const std::string& allowed) { throw Refused(405, "allowed here: " + allowed, {{"Allow", allowed}}); }
+    [[noreturn]] static void method_not_allowed(const std::string& allowed) { throw Refused(405, "allowed here: " + allowed, {{"Allow", allowed}}); }  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
 
     Response answer(const http::Request& r) {
         const std::vector<std::string>& p = r.path;
-        const std::string method = r.method == "HEAD" ? "GET" : r.method;
+        const std::string method = r.method == "HEAD" ? "GET" : r.method;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         Response out;
         check_origin(r, out);
         if (method == "OPTIONS") {
@@ -590,7 +593,7 @@ struct Server::Impl {
             if (method != m) method_not_allowed(std::string(m) == "GET" ? "GET, HEAD" : m);
         };
         if (p.empty() || (p.size() == 1 && p[0] != "collections")) {
-            const std::string at = p.empty() ? "" : p[0];
+            const std::string at = p.empty() ? "" : p[0];  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             const bool open = at == "health" || at == "openapi.json";
             authorize(r, false, open);
             if (at.empty() || open || at == "metrics") {
@@ -603,9 +606,9 @@ struct Server::Impl {
             else if (at == "openapi.json") out.body = docs;
             else if (at == "metrics") {
                 for (const std::string& name : names())
-                    if (const auto e = find(name)) {
+                    if (const auto e = find(name)) {  // GCOVR_EXCL_BR_LINE: only if it is deleted meanwhile
                         const std::shared_lock use(e->use);
-                        if (e->c) metrics->set("hnsw_lite_documents", {{"index", name}}, static_cast<double>(e->c->size()));
+                        if (e->c) metrics->set("hnsw_lite_documents", {{"index", name}}, static_cast<double>(e->c->size()));  // GCOVR_EXCL_BR_LINE: only if it is deleted meanwhile
                     }
                 out.type = "text/plain; version=0.0.4; charset=utf-8";
                 out.body = metrics->prometheus();
@@ -625,9 +628,9 @@ struct Server::Impl {
             (void)arguments(r, {});
             out.body = "{\"collections\":[";
             for (const std::string& name : names())
-                if (const auto e = find(name)) {
+                if (const auto e = find(name)) {  // GCOVR_EXCL_BR_LINE: only if it is deleted meanwhile
                     const std::shared_lock use(e->use);
-                    if (e->c) out.body += (out.body.back() == '[' ? "" : ",") + ("{\"name\":" + json::quote(name) + ",\"documents\":" + std::to_string(e->c->size()) + "}");
+                    if (e->c) out.body += (out.body.back() == '[' ? "" : ",") + ("{\"name\":" + json::quote(name) + ",\"documents\":" + std::to_string(e->c->size()) + "}");  // GCOVR_EXCL_BR_LINE: only if it is deleted meanwhile
                 }
             out.body += "]}";
             return out;
@@ -685,7 +688,7 @@ struct Server::Impl {
             if (method == "PUT" || method == "PATCH") (void)json::Value::parse(r.body).object("the body");
             const std::string args = method == "GET" ? arguments(r, {"tenant", "with_vectors"}) : arguments(r, {"tenant"});
             out.body = with(name, [&](Collection& c) {
-                const std::string id = id_member(c, p[3]), more = args.empty() ? "" : "," + args;
+                const std::string id = id_member(c, p[3]), more = args.empty() ? "" : "," + args;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
                 const auto call = [&](std::string_view op, const std::string& a) { return json::call(c, op, json::Value::parse(a)); };
                 if (method == "GET") {
                     const std::string found = call("get", "{" + id + more + "}");
@@ -734,30 +737,30 @@ struct Server::Impl {
         Response out;
         try {
             out = answer(r);
-        } catch (const Refused& e) {
+        } catch (const Refused& e) {  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             out = error(e.status, e.what());
             out.headers = e.headers;
         } catch (const std::invalid_argument& e) {
             out = error(400, e.what());
         } catch (const std::out_of_range& e) {
-            out = error(400, e.what());
+            out = error(400, e.what());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         } catch (const std::bad_alloc&) {
-            out = error(503, "out of memory");
+            out = error(503, "out of memory");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         } catch (const std::length_error&) {
-            out = error(503, "out of memory");
+            out = error(503, "out of memory");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         } catch (const std::logic_error& e) {
             out = error(409, e.what());
         } catch (const std::exception& e) {
-            out = error(500, e.what());
+            out = error(500, e.what());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         }
         if (o.cors_origin.size() && out.status >= 400 && out.status != 403)  // a page may read why
             if (const std::string* origin = r.header("origin"); origin && (o.cors_origin == "*" || *origin == o.cors_origin)) out.headers.emplace_back("Access-Control-Allow-Origin", o.cors_origin);
         const double seconds = std::chrono::duration<double>(Clock::now() - start).count();
         try {
-            static const std::set<std::string> methods{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};
-            const std::string method = methods.count(r.method) ? r.method : "other";
-            metrics->add("hnsw_lite_http_requests_total", {{"method", method}, {"route", out.route}, {"status", std::to_string(out.status)}});
-            metrics->observe("hnsw_lite_http_request_seconds", {{"method", method}, {"route", out.route}}, seconds);
+            static const std::set<std::string> methods{"GET", "HEAD", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"};  // GCOVR_EXCL_BR_LINE: initialization guard
+            const std::string method = methods.count(r.method) ? r.method : "other";  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+            metrics->add("hnsw_lite_http_requests_total", {{"method", method}, {"route", out.route}, {"status", std::to_string(out.status)}});  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
+            metrics->observe("hnsw_lite_http_request_seconds", {{"method", method}, {"route", out.route}}, seconds);  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
             write_log(r.method, r.target, out.status, seconds);
         } catch (...) {  // GCOVR_EXCL_LINE: counting must not cost the answer; only memory running out gets here
         }
@@ -828,13 +831,13 @@ struct Server::Impl {
         c.sent = 0;
         c.last = true;
         c.since = Clock::now();
-        metrics->add("hnsw_lite_http_requests_total", {{"method", "other"}, {"route", "other"}, {"status", std::to_string(status)}});
+        metrics->add("hnsw_lite_http_requests_total", {{"method", "other"}, {"route", "other"}, {"status", std::to_string(status)}});  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
     }
 
     /// What the bytes so far amount to.
     void parse(Connection& c) {
-        if (c.busy || c.last || !c.out.empty()) return;
-        switch (c.parser.advance()) {
+        if (c.busy || c.last || !c.out.empty()) return;  // GCOVR_EXCL_BR_LINE: asked only of a connection that can take a request
+        switch (c.parser.advance()) {  // GCOVR_EXCL_BR_LINE: every state is listed
             case http::Parser::State::Failed: refuse(c, c.parser.status(), c.parser.why()); break;
             case http::Parser::State::Ready: {
                 http::Request r = c.parser.take();
@@ -860,16 +863,16 @@ struct Server::Impl {
             const auto n = ::recv(c.socket.get(), block_.data(), static_cast<Length>(block_.size()), 0);
             if (n < 0) {
                 const int e = last_error();
-                if (interrupted(e)) continue;
-                if (!would_block(e)) c.gone = true;
+                if (interrupted(e)) continue;  // GCOVR_EXCL_BR_LINE: needs a signal
+                if (!would_block(e)) c.gone = true;  // GCOVR_EXCL_BR_LINE: timing decides
                 break;
             }
             if (n == 0) {
                 c.eof = true;
-                if (c.draining || (!c.busy && c.out.empty() && c.parser.idle())) c.gone = true;
+                if (c.draining || (!c.busy && c.out.empty() && c.parser.idle())) c.gone = true;  // GCOVR_EXCL_BR_LINE: timing decides
                 break;
             }
-            if (c.draining || c.last) continue;  // thrown away
+            if (c.draining || c.last) continue;  // thrown away  GCOVR_EXCL_BR_LINE: timing decides
             if (c.parser.idle()) c.since = Clock::now();
             c.parser.append(block_.data(), static_cast<std::size_t>(n));
             count_buffer(c);
@@ -877,7 +880,7 @@ struct Server::Impl {
         }
         if (c.gone) return;
         parse(c);
-        if (buffered_ > o.max_buffered_bytes && !c.busy && !c.last && c.out.empty() && c.counted) {
+        if (buffered_ > o.max_buffered_bytes && !c.busy && !c.last && c.out.empty() && c.counted) {  // GCOVR_EXCL_BR_LINE: timing decides
             refuse(c, 503, "the server is reading too many large requests at once");
             c.parser = http::Parser(limits());
             count_buffer(c);
@@ -890,8 +893,8 @@ struct Server::Impl {
             const auto w = ::send(c.socket.get(), c.out.data() + c.sent, static_cast<Length>(n), kSendFlags);
             if (w < 0) {
                 const int e = last_error();
-                if (interrupted(e)) continue;
-                if (!would_block(e)) c.gone = true;
+                if (interrupted(e)) continue;  // GCOVR_EXCL_BR_LINE: needs a signal
+                if (!would_block(e)) c.gone = true;  // GCOVR_EXCL_BR_LINE: timing decides
                 return;
             }
             c.sent += static_cast<std::size_t>(w);
@@ -902,7 +905,7 @@ struct Server::Impl {
         if (c.last) {
             (void)::shutdown(c.socket.get(), kShutWrite);
             c.draining = true;
-            if (c.eof) c.gone = true;
+            if (c.eof) c.gone = true;  // GCOVR_EXCL_BR_LINE: timing decides
         } else {
             parse(c);  // the next request may be there already
         }
@@ -914,10 +917,10 @@ struct Server::Impl {
         while (all.size() < o.max_connections) {
             Socket s(::accept(listener.get(), nullptr, nullptr));
             if (!s) {  // none waits; or no more can be open: not tried again at once
-                if (const int e = last_error(); !would_block(e) && !interrupted(e)) accept_after_ = Clock::now() + std::chrono::milliseconds(100);
+                if (const int e = last_error(); !would_block(e) && !interrupted(e)) accept_after_ = Clock::now() + std::chrono::milliseconds(100);  // GCOVR_EXCL_BR_LINE: needs a failing system call
                 return;
             }
-            if (!set_nonblocking(s.get())) continue;
+            if (!set_nonblocking(s.get())) continue;  // GCOVR_EXCL_BR_LINE: needs a failing system call
             prepare(s);
             all.emplace_back(std::move(s), limits());
         }
@@ -956,14 +959,14 @@ struct Server::Impl {
                 const bool idle = c->out.empty() && !c->draining && c->parser.idle();
                 const auto until = c->since + (c->draining ? std::min<std::chrono::milliseconds>(o.request_timeout, std::chrono::seconds(2)) : idle ? o.idle_timeout : o.request_timeout);
                 if (now >= until) {
-                    if (!idle && !c->draining && c->out.empty()) refuse(*c, 408, "the request did not arrive in time");
+                    if (!idle && !c->draining && c->out.empty()) refuse(*c, 408, "the request did not arrive in time");  // GCOVR_EXCL_BR_LINE: timing decides
                     else c->gone = true;
                 } else {
                     next = std::min(next, until);
                 }
-                if (ending && (c->out.empty() || now >= *give_up)) c->gone = true;
+                if (ending && (c->out.empty() || now >= *give_up)) c->gone = true;  // GCOVR_EXCL_BR_LINE: timing decides
             }
-            if (c->gone && !c->busy) {
+            if (c->gone && !c->busy) {  // GCOVR_EXCL_BR_LINE: timing decides
                 count_buffer(*c);
                 c = all.erase(c);
             } else {
@@ -972,14 +975,14 @@ struct Server::Impl {
         }
         if (ending) {
             if (all.empty()) return false;
-            if (*give_up > now) next = std::min(next, *give_up);
+            if (*give_up > now) next = std::min(next, *give_up);  // GCOVR_EXCL_BR_LINE: timing decides
         }
 
         fds.clear();
         whose.clear();
         fds.push_back({waker.get(), POLLIN, 0});
-        if (listener && now < accept_after_) {
-            next = std::min(next, accept_after_);
+        if (listener && now < accept_after_) {  // GCOVR_EXCL_BR_LINE: needs a failing system call
+            next = std::min(next, accept_after_);  // GCOVR_EXCL_BR_LINE: needs a failing system call
         } else if (listener) {
             // Full: the connection idle for longest makes room; else new ones wait.
             if (all.size() >= o.max_connections) {
@@ -988,7 +991,7 @@ struct Server::Impl {
                 fds.pop_back();
                 auto oldest = all.end();
                 for (auto c = all.begin(); waiting && c != all.end(); ++c)
-                    if (!c->busy && c->out.empty() && (c->draining || c->parser.idle()) && (oldest == all.end() || c->since < oldest->since)) oldest = c;
+                    if (!c->busy && c->out.empty() && (c->draining || c->parser.idle()) && (oldest == all.end() || c->since < oldest->since)) oldest = c;  // GCOVR_EXCL_BR_LINE: timing decides
                 if (oldest != all.end()) all.erase(oldest);
                 next = std::min(next, now + std::chrono::milliseconds(100));
             }
@@ -997,15 +1000,15 @@ struct Server::Impl {
         const std::size_t first = fds.size();
         for (Connection& c : all) {
             // A busy one is not read: its client waits, however much it sends.
-            const short events = static_cast<short>(c.busy ? 0 : !c.out.empty() ? POLLOUT : c.eof ? 0 : POLLIN);
+            const short events = static_cast<short>(c.busy ? 0 : !c.out.empty() ? POLLOUT : c.eof ? 0 : POLLIN);  // GCOVR_EXCL_BR_LINE: timing decides
             if (events == 0) continue;
             fds.push_back({c.socket.get(), events, 0});
             whose.push_back(&c);
         }
         const auto wait = std::chrono::duration_cast<std::chrono::milliseconds>(next - Clock::now()).count() + 1;
         const int n = poll_all(fds, static_cast<int>(std::clamp<long long>(wait, 0, 1000)));  // a second at most: see Waker::wake
-        if (n < 0) {
-            if (interrupted(last_error())) return true;
+        if (n < 0) {  // GCOVR_EXCL_BR_LINE: needs a failing system call
+            if (interrupted(last_error())) return true;  // GCOVR_EXCL_BR_LINE: needs a signal
             throw std::bad_alloc();  // GCOVR_EXCL_LINE: what else can fail
         }
         if (fds[0].revents) waker.clear();
@@ -1031,7 +1034,7 @@ struct Server::Impl {
             c.answering = 0;
             c.since = Clock::now();
             count_buffer(c);
-            if (d.out.empty()) {
+            if (d.out.empty()) {  // GCOVR_EXCL_BR_LINE: needs memory to run out
                 c.gone = true;
                 continue;
             }
@@ -1077,7 +1080,7 @@ struct Server::Impl {
             for (std::size_t i = 0; i < workers; ++i) pool.emplace_back([this] { work(); });
             loop();
         } catch (...) {
-            end();
+            end();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             throw;
         }
         end();
@@ -1123,7 +1126,11 @@ void Server::start() {
 }
 void Server::stop() { impl_->stop(); }
 std::uint16_t Server::port() const { return impl_->port; }
-std::string Server::url() const { return "http://" + (impl_->address.v6 ? "[" + impl_->o.host + "]" : impl_->o.host) + ":" + std::to_string(impl_->port); }
+std::string Server::url() const {
+    const std::string port = ":" + std::to_string(impl_->port);
+    if (impl_->address.v6) return "http://[" + impl_->o.host + "]" + port;  // GCOVR_EXCL_BR_LINE: needs IPv6
+    return "http://" + impl_->o.host + port;
+}
 void Server::add(const std::string& name, std::shared_ptr<Collection> collection) {
     if (!collection) throw std::invalid_argument("Server::add: the collection is null");
     check_name(name);

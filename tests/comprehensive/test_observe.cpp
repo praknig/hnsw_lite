@@ -722,3 +722,56 @@ TEST(observe, ob11_out_of_memory) {
         CHECK(seen == 1 || seen == 2);
     }
 }
+
+TEST(observe, ob12_names_sizes_and_what_is_not_finite) {
+    Metrics m;
+    // Names as Prometheus has them; labels have no colon.
+    for (const char* good : {"a", "_a", "a:b", "Z9_"}) m.add(good, {{"l_9", "x"}}, 1);
+    for (const char* bad : {"", "9a", "a-b", "a b", "\xC3\xA9", "a{"}) CHECK_THROWS_AS(std::invalid_argument, m.add(bad, {}, 1));
+    for (const char* bad : {"", "9", "a:b", "a-b"}) CHECK_THROWS_AS(std::invalid_argument, m.add("ok", {{bad, "x"}}, 1));
+    // One kind each, described before its first value.
+    CHECK_THROWS_AS(std::invalid_argument, m.set("a", {{"l_9", "x"}}, 1));
+    CHECK_THROWS_AS(std::invalid_argument, m.describe("a", "too late"));
+    CHECK_THROWS_AS(std::invalid_argument, m.describe("9", "no name"));
+    CHECK_THROWS_AS(std::invalid_argument, m.describe("h", "", "", {1, 1}));
+    CHECK_THROWS_AS(std::invalid_argument, m.describe("h", "", "", {double(kInf)}));
+    m.describe("h", "", "By", {1, 2.5});
+    m.describe("h", "again, before a value", "By", {1, 2.5});
+    m.describe("unused", "nothing yet");
+    for (const double v : {0.5, 1.0, 2.0, 1e9}) m.observe("h", {}, v);
+    const std::string text = m.prometheus();
+    CHECK(has(text, "h_bucket{le=\"1\"} 2\nh_bucket{le=\"2.5\"} 3\nh_bucket{le=\"+Inf\"} 4\n") && has(text, "h_count 4\n") && !has(text, "unused"));
+    m.set("g", {{"s", "+"}}, kInf);
+    m.set("g", {{"s", "-"}}, -double(kInf));
+    m.set("g", {{"s", "n"}}, kNaN);
+    const std::string otlp = m.otlp_json({{"a", "1"}, {"b", "2"}});
+    CHECK(Json::valid(otlp) && has(otlp, "\"Infinity\"") && has(otlp, "\"-Infinity\"") && has(otlp, "\"NaN\"") && has(otlp, "\"explicitBounds\":[1,2.5]") && has(otlp, "\"bucketCounts\":[\"2\",\"1\",\"1\"]"));
+    CHECK_THROWS_AS(std::invalid_argument, MetricsObserver{nullptr});
+    CHECK_THROWS_AS(std::invalid_argument, LogObserver{nullptr});
+    // The bytes a log wrote, and searches of every outcome.
+    std::vector<std::string> lines;
+    LogObserver log([&](const std::string& s) { lines.push_back(s); }, {std::chrono::nanoseconds(0), std::chrono::nanoseconds(0)});
+    OperationEvent sync;
+    sync.operation = "log_sync";
+    sync.bytes = 4096;
+    log.on_operation(sync);
+    sync.failed = true;
+    sync.bytes = 0;
+    log.on_operation(sync);
+    CHECK(lines.size() == 2 && has(lines[0], "\"bytes\":4096") && has(lines[0], "\"outcome\":\"ok\"") && !has(lines[1], "bytes") && has(lines[1], "\"outcome\":\"failed\""));
+    const auto metrics = std::make_shared<Metrics>();
+    MetricsObserver counts(metrics);
+    SearchEvent e;
+    e.kind = "hnsw";
+    e.call = "search";
+    e.stats = SearchStats{};
+    for (const Strategy s : {Strategy::Auto, Strategy::ForceExact, Strategy::ForceAcorn, Strategy::ForceGraph}) {
+        e.stats->strategy = s;
+        e.stats->stopped_early = s == Strategy::ForceAcorn;
+        counts.on_search(e);
+        log.on_search(e);
+    }
+    const std::string all = metrics->prometheus();
+    CHECK(has(all, "outcome=\"ok\",strategy=\"none\"") && has(all, "outcome=\"ok\",strategy=\"exact\"") && has(all, "outcome=\"stopped\",strategy=\"acorn\"") && has(all, "outcome=\"ok\",strategy=\"graph\"") && lines.size() == 6);
+    for (const std::string& s : lines) CHECK(Json::valid(s));
+}

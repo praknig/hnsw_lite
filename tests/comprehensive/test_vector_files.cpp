@@ -99,3 +99,18 @@ TEST(vector_files, vf03_damaged_or_wrong) {
     write_fvecs(d / "none.fvecs", {}, 3);
     CHECK(read_fvecs(d / "none.fvecs").size() == 0);
 }
+
+TEST(vector_files, vf04_every_kind_by_its_name) {
+    const Dir d;
+    write(d / "a.bvecs", std::string("\2\0\0\0\7\xff\2\0\0\0\0\1", 12));
+    const auto bytes = read_vector_file(d / "a.bvecs");
+    CHECK(bytes.dim == 2 && bytes.values == (std::vector<float>{7, 255, 0, 1}) && read_vector_file(d / "a.bvecs", 1, 1).values == (std::vector<float>{0, 1}));
+    write(d / "a.ivecs", std::string("\1\0\0\0\xff\xff\xff\xff", 8));
+    CHECK(read_vector_file(d / "a.ivecs").values == std::vector<float>{-1});
+    const std::vector<float> v = {1, 2, 3, 4};
+    write_fvecs(d / "a.fvecs", v, 2);
+    write_vectors_file(d / "a.fbin", v, 2);
+    CHECK(read_vector_file(d / "a.fvecs").values == v && read_vector_file(d / "a.fbin").values == v);
+    CHECK_THROWS_AS(std::invalid_argument, read_vector_file(d / "a.csv"));
+    CHECK_THROWS_AS(std::runtime_error, read_vector_file(d / "none.fvecs"));
+}

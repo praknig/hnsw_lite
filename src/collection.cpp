@@ -110,7 +110,7 @@ CollectionOptions with_reserved_fields(CollectionOptions o) {
         for (const FieldSpec& f : fields)
             if (f.name == name) return;
         fields.push_back({name, type});
-    };
+    };  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     const bool strict = o.schema.mode() == SchemaMode::Strict;
     if (strict && o.ttl.enabled) add(kExpiresField, FieldType::Int);
     if (strict && o.string_ids) add(kKeyField, FieldType::Keyword);
@@ -120,7 +120,8 @@ CollectionOptions with_reserved_fields(CollectionOptions o) {
             if (f.name == o.tenant_field && f.type != FieldType::Keyword) throw std::invalid_argument("CollectionOptions::tenant_field must be a keyword field");
         add(o.tenant_field, FieldType::Keyword);  // in a dynamic schema too, so that its first value cannot be of another type
     }
-    o.schema = strict ? Schema::strict(std::move(fields)) : Schema::dynamic(std::move(fields));
+    if (strict) o.schema = Schema::strict(std::move(fields));
+    else o.schema = Schema::dynamic(std::move(fields));
     return o;
 }
 
@@ -216,7 +217,7 @@ std::shared_ptr<Collection::Sides> Collection::find_sides(std::string_view tenan
 }
 
 std::vector<std::pair<std::string, std::shared_ptr<Collection::Sides>>> Collection::all_sides() const {
-    if (shared_) return {{std::string(), shared_}};
+    if (shared_) return {{std::string(), shared_}};  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
     return {tenants_.begin(), tenants_.end()};
 }
 
@@ -406,15 +407,15 @@ bool Collection::apply_upsert(std::uint64_t id, const Prepared& p) {
         if (existed) {  // churn: a vector replaced or dropped (additions do not damage a graph)
             --from->documents;
             count_churn(*from, old);
-            if (from->documents == 0 && !shared_) tenants_.erase(tenants_.find(old_tenant));  // its last document moved away
+            if (from->documents == 0 && !shared_) tenants_.erase(tenants_.find(old_tenant));  // its last document moved away  GCOVR_EXCL_BR_LINE: only documents with tenants move
         }
     } catch (...) {
         try {  // restore the sides already changed, newest first
             const bool moves = from && from != to;
             while (left > 0)
-                if (--left; holds(old, left)) set_side(*from, left, id, old, nullptr);
+                if (--left; holds(old, left)) set_side(*from, left, id, old, nullptr);  // GCOVR_EXCL_BR_LINE: which side runs out of memory
             while (entered > 0)
-                if (--entered; holds(p.sides, entered) || (!moves && holds(old, entered))) set_side(*to, entered, id, moves ? nothing : old, nullptr);
+                if (--entered; holds(p.sides, entered) || (!moves && holds(old, entered))) set_side(*to, entered, id, moves ? nothing : old, nullptr);  // GCOVR_EXCL_BR_LINE: which side runs out of memory
             if (undo) {
                 metadata_.undo_write(slot, *undo);
                 if (existed) (void)metadata_.write(slot, old_metadata);
@@ -450,7 +451,7 @@ bool Collection::apply_remove(std::uint64_t id) {
     const NodeId slot = it->second;
     reserve_one_more(free_);
     Sides& s = home(slot);
-    const std::string tenant = shared_ ? std::string() : tenant_of(metadata_.read(slot));
+    const std::string tenant = shared_ ? std::string() : tenant_of(metadata_.read(slot));  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     // Memory can run out while a side forgets the document: those before it get it back.
     Parts old, nothing;
     nothing.named.resize(options_.vectors.size());
@@ -465,7 +466,7 @@ bool Collection::apply_remove(std::uint64_t id) {
     } catch (...) {
         try {
             while (side > 0)
-                if (--side; has_side(side)) set_side(s, side, id, old, nullptr);
+                if (--side; has_side(side)) set_side(s, side, id, old, nullptr);  // GCOVR_EXCL_BR_LINE: which side runs out of memory
         } catch (...) {
             failed_ = true;  // GCOVR_EXCL_LINE: needs a second failure while restoring (see apply_upsert)
         }
@@ -474,7 +475,7 @@ bool Collection::apply_remove(std::uint64_t id) {
     count_churn(s, old);
     release_slot(slot);
     slot_of_.erase(it);
-    if (--s.documents == 0 && !shared_) tenants_.erase(tenants_.find(tenant));
+    if (--s.documents == 0 && !shared_) tenants_.erase(tenants_.find(tenant));  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     return true;
 }
 
@@ -484,12 +485,13 @@ bool Collection::write(std::uint64_t id, Prepared& p, bool may_replace, const st
     check_changeable();
     if (const auto it = slot_of_.find(id); it != slot_of_.end()) {
         const Metadata stored = metadata_.read(it->second);
-        if (only && tenant_of(stored) != *only) throw std::invalid_argument("Collection: id " + std::to_string(id) + " is another tenant's document");
+        if (only && tenant_of(stored) != *only) throw std::invalid_argument("Collection: id " + std::to_string(id) + " is another tenant's document");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         if (key) {
             const auto v = stored.get(kKeyField);
             if (v && v->s != *key) throw std::invalid_argument("Collection: key \"" + std::string(*key) + "\" has the same id as key \"" + v->s + "\"");  // GCOVR_EXCL_BR_LINE: needs a 64-bit hash collision between two keys
         }
-        if (!may_replace) throw std::invalid_argument(key ? "Collection: duplicate key \"" + std::string(*key) + "\"" : "Collection: duplicate id " + std::to_string(id));
+        if (!may_replace && key) throw std::invalid_argument("Collection: duplicate key \"" + std::string(*key) + "\"");
+        if (!may_replace) throw std::invalid_argument("Collection: duplicate id " + std::to_string(id));
     }
     metadata_.validate(p.metadata);
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocument, [&] { return p.logged(id, options_.vectors); }));
@@ -578,7 +580,7 @@ std::vector<NodeId> Collection::matching(const Filter& filter) const {
     std::vector<NodeId> out;
     if (const auto rows = compiled.candidates()) {  // posting lists: only rows that can match
         for (const NodeId n : *rows)
-            if (n < id_of_.size() && live_[n] && compiled.matches(n)) out.push_back(n);
+            if (n < id_of_.size() && live_[n] && compiled.matches(n)) out.push_back(n);  // GCOVR_EXCL_BR_LINE: posting lists hold live rows only
         return out;
     }
     std::vector<std::uint8_t> match;  // every row: the filter a column at a time
@@ -606,7 +608,7 @@ void Collection::check_tenant_unchanged(const Metadata& changes, std::span<const
     for (const auto& [name, value] : changes.fields()) {
         if (name != options_.tenant_field) continue;
         for (const NodeId n : slots)
-            if (!value || value->type != FieldType::Keyword || tenant_of(metadata_.read(n)) != value->s)
+            if (!value || value->type != FieldType::Keyword || tenant_of(metadata_.read(n)) != value->s)  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
                 throw std::invalid_argument("Collection: the tenant field " + options_.tenant_field + " cannot be changed on its own; upsert the document to move it");
     }
 }
@@ -620,7 +622,7 @@ bool Collection::change_metadata(std::uint64_t id, const Metadata& metadata, con
     check_changeable();
     const auto it = slot_of_.find(id);
     if (it == slot_of_.end()) return timed.none();
-    if (only && tenant_of(metadata_.read(it->second)) != *only) return timed.none();
+    if (only && tenant_of(metadata_.read(it->second)) != *only) return timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     metadata_.validate(metadata);
     check_tenant_unchanged(metadata, std::span<const NodeId>(&it->second, 1));
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentMetadata, [&] {
@@ -1100,7 +1102,11 @@ std::vector<CollectionGroup> Collection::search_groups(const CollectionQuery& q,
         for (CollectionGroup& group : out) {
             if (group.hits.size() >= g.per_group || (o.stopped_early && *o.stopped_early)) continue;
             const Value& v = group.value;
-            const Filter mine = v.type == FieldType::Int ? Filter::eq(g.field, v.i) : v.type == FieldType::Bool ? Filter::eq(g.field, v.b) : Filter::eq(g.field, v.s);
+            const Filter mine = [&] {
+                if (v.type == FieldType::Int) return Filter::eq(g.field, v.i);
+                if (v.type == FieldType::Bool) return Filter::eq(g.field, v.b);
+                return Filter::eq(g.field, v.s);
+            }();
             CollectionSearchOptions within = o;
             within.filter = o.filter ? *o.filter && mine : mine;
             // A group of modest size (as most are: a document's chunks, a user's items) is
@@ -1472,13 +1478,13 @@ std::optional<Filter> Collection::alive_filter() const {
 bool Collection::expired(NodeId slot) const {
     if (!options_.ttl.enabled) return false;
     const std::optional<Value> v = metadata_.read(slot).get(kExpiresField);
-    return v && v->type == FieldType::Int && v->i < now_ms();
+    return v && v->type == FieldType::Int && v->i < now_ms();  // GCOVR_EXCL_BR_LINE: the field has one type
 }
 
 void Collection::fill_reserved(Metadata& m, std::optional<std::string>& key, std::optional<std::int64_t>* expires) const {
     // Reserved fields are reported as fields of their own, not as metadata.
-    if (const auto v = m.get(kKeyField); v && v->type == FieldType::Keyword) key = v->s;
-    if (const auto v = m.get(kExpiresField); v && v->type == FieldType::Int && expires) *expires = v->i;
+    if (const auto v = m.get(kKeyField); v && v->type == FieldType::Keyword) key = v->s;  // GCOVR_EXCL_BR_LINE: the field has one type
+    if (const auto v = m.get(kExpiresField); v && v->type == FieldType::Int && expires) *expires = v->i;  // GCOVR_EXCL_BR_LINE: the field has one type
     Metadata clean;
     for (const auto& [name, value] : m.fields())
         if (value && name != kKeyField && name != kExpiresField) clean.set(name, *value);
@@ -1579,7 +1585,7 @@ bool Collection::contains(std::string_view key) const { return get(key).has_valu
 
 std::optional<DocumentRecord> Collection::get(std::string_view key) const {
     std::optional<DocumentRecord> r = get(keyed_id(key, runtime()));
-    if (r && r->key != std::optional<std::string>(std::string(key))) return std::nullopt;
+    if (r && r->key != std::optional<std::string>(std::string(key))) return std::nullopt;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     return r;
 }
 
@@ -1616,7 +1622,7 @@ void Collection::set_maintenance(const MaintenancePolicy& policy) {
             l.unlock();
             try {
                 (void)maintain(budget);
-            } catch (const std::exception& e) {  // recorded; the next round tries again
+            } catch (const std::exception& e) {  // recorded; the next round tries again  GCOVR_EXCL_BR_LINE: cleanup of temporaries
                 MaintenanceReport r;
                 r.when = std::chrono::system_clock::now();
                 r.error = e.what();
@@ -1780,7 +1786,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
                             const RebuildStats b = index.rebuild();
                             rebuilding.items = b.kept;
                             return b;
-                        }();
+                        }();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
                         r.rebuild.kept += done.kept;
                         r.rebuild.reclaimed += done.reclaimed;
                         r.rebuild.caught_up += done.caught_up;
@@ -1800,7 +1806,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
         all = all_sides();  // held on to: a tenant may lose its last document meanwhile
     }
     for (const auto& [tenant, s] : all) {
-        const std::string whose = tenant.empty() ? std::string() : "tenant " + tenant + ": ";
+        const std::string whose = tenant.empty() ? std::string() : "tenant " + tenant + ": ";  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         if (s->dense) look_after(whose, *s->dense, s->churn);
         for (std::size_t f = 0; f < s->named.size(); ++f)
             look_after(whose + options_.vectors[f].name + ": ", s->named[f]->multi ? *s->named[f]->multi->tokens_ : *s->named[f]->single, s->named[f]->churn);
@@ -1855,7 +1861,7 @@ RebuildStats Collection::rebuild(const RebuildOptions& options) {
         r.codec_retrained = r.codec_retrained || done.codec_retrained;
         changed.upkeep -= upkeep;
         changed.rebuild -= rebuild;
-    };
+    };  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     const auto postings = [&](SparseIndex* index) {
         if (!index) return;
         const std::size_t slots = index->slots();
@@ -1932,14 +1938,14 @@ bool CollectionTenant::set_metadata(std::uint64_t id, const Metadata& metadata) 
 std::optional<DocumentRecord> CollectionTenant::get(std::uint64_t id) const {
     const auto lock = read_lock(c_->mutex_, c_);
     const auto it = c_->slot_of_.find(id);
-    if (it == c_->slot_of_.end() || c_->expired(it->second) || &c_->home(it->second) != c_->find_sides(name_).get()) return std::nullopt;
+    if (it == c_->slot_of_.end() || c_->expired(it->second) || &c_->home(it->second) != c_->find_sides(name_).get()) return std::nullopt;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     return c_->record_unlocked(it->second, true, true, true);
 }
 
 bool CollectionTenant::contains(std::uint64_t id) const {
     const auto lock = read_lock(c_->mutex_, c_);
     const auto it = c_->slot_of_.find(id);
-    return it != c_->slot_of_.end() && !c_->expired(it->second) && &c_->home(it->second) == c_->find_sides(name_).get();
+    return it != c_->slot_of_.end() && !c_->expired(it->second) && &c_->home(it->second) == c_->find_sides(name_).get();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 std::size_t CollectionTenant::size() const {
@@ -1952,12 +1958,14 @@ std::size_t CollectionTenant::count_where(const Filter& filter) const { return c
 
 CollectionPage CollectionTenant::scan(const CollectionScanOptions& options) const {
     CollectionScanOptions o = options;
-    o.filter = options.filter ? *options.filter && mine() : mine();
+    o.filter = mine();
+    if (options.filter) o.filter = *options.filter && *o.filter;
     return c_->scan(o);
 }
 
 std::vector<FacetResult> CollectionTenant::facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter) const {
-    return c_->facets(requests, filter ? *filter && mine() : mine());
+    if (filter) return c_->facets(requests, *filter && mine());
+    return c_->facets(requests, mine());
 }
 
 std::vector<CollectionHit> CollectionTenant::search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options) const {

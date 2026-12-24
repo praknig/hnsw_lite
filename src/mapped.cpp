@@ -82,10 +82,10 @@ public:
         if (fd < 0) throw std::runtime_error("cannot open " + path + " for reading");
         struct stat st {};
         const bool sized = ::fstat(fd, &st) == 0;
-        size_ = sized ? static_cast<std::size_t>(st.st_size) : 0;
+        size_ = sized ? static_cast<std::size_t>(st.st_size) : 0;  // GCOVR_EXCL_BR_LINE: needs a failing system call
         void* p = size_ > 0 ? ::mmap(nullptr, size_, PROT_READ, MAP_SHARED, fd, 0) : nullptr;
         ::close(fd);  // the mapping keeps the file
-        if (!sized || p == MAP_FAILED) throw std::runtime_error("cannot map " + path);
+        if (!sized || p == MAP_FAILED) throw std::runtime_error("cannot map " + path);  // GCOVR_EXCL_BR_LINE: needs a failing system call
         data_ = static_cast<const std::byte*>(p);
 #endif
         mapped_ = true;

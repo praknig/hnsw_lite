@@ -470,3 +470,178 @@ TEST(tenants, tn09_damaged_files) {
         CHECK_THROWS_AS(FormatError, load(bad));
     }
 }
+
+TEST(tenants, tn10_contradictions_behind_right_checksums) {
+    std::mt19937 rng(9931);
+    CollectionOptions o = options();
+    o.vectors.push_back({"one", 3, Metric::L2, false, {}});
+    o.ttl.enabled = true;
+    o.bm25.stem = true;
+    Collection c(o), other(o), single([&] { CollectionOptions s = o; s.tenant_field.clear(); return s; }());
+    for (std::uint64_t i = 0; i < 6; ++i) {
+        Document d = random_document(rng, i % 2 ? "a" : "b");
+        d.vectors["one"] = random_rows(rng, 3);
+        d.vectors["tokens"] = random_rows(rng, 8);
+        d.vector = random_rows(rng, 8);
+        c.add(i, d);
+        single.add(i, d);
+        d.metadata.set("org", i % 2 ? "a" : "c");
+        other.add(i + 10, d);
+    }
+    const auto loads = [](const ParsedFile& f) {
+        std::istringstream in(f.assemble());
+        try {
+            (void)Collection::load(in);
+            return true;
+        } catch (const FormatError&) {
+            return false;
+        }
+    };
+    const ParsedFile good = ParsedFile::parse(bytes_of(c)), foreign = ParsedFile::parse(bytes_of(other)), plain = ParsedFile::parse(bytes_of(single));
+    CHECK(loads(good) && loads(foreign) && loads(plain));
+    const auto with = [&](const ParsedFile& from, const std::function<void(ParsedFile&)>& change) {
+        ParsedFile f = from;
+        change(f);
+        return loads(f);
+    };
+    // CCFG: 39 bytes, then blocks: 1 (expiry and keys: 11 bytes), 2 (text analysis: 2), 3 (named vectors), 4 (tenants).
+    constexpr std::size_t kExpiry = 39, kText = kExpiry + 11, kNamed = kText + 2, kFirst = kNamed + 9;  // name, u64 dim, u32 metric, u8 multi
+    const auto config = [&](const std::function<void(std::string&)>& change) { return with(good, [&](ParsedFile& f) { change(f.payload("CCFG")); }); };
+    CHECK(good.sections[0].second[kExpiry] == 1 && good.sections[0].second[kText] == 2 && good.sections[0].second[kNamed] == 3);
+    CHECK(!config([&](std::string& s) { s[kExpiry] = 5; }) && !config([&](std::string& s) { s[kText] = 1; }) && !config([&](std::string& s) { s[kExpiry] = 0; }));  // unknown, repeated, none
+    CHECK(!config([&](std::string& s) { s[kExpiry + 1] = 2; }) && !config([&](std::string& s) { s[kExpiry + 10] = 2; }) && !config([&](std::string& s) { s[kExpiry + 9] = char(0x80); }));
+    CHECK(!config([&](std::string& s) { s[kText + 1] = 0; }) && !config([&](std::string& s) { s[kText + 1] = 8; }));
+    CHECK(!config([&](std::string& s) { poke(s, kNamed + 1, std::uint64_t(0)); }) && !config([&](std::string& s) { poke(s, kNamed + 1, ~std::uint64_t(0)); }) && !config([&](std::string& s) { poke(s, kNamed + 1, std::uint64_t(3)); }));
+    const std::size_t dim = kFirst + 4 + 6;  // "tokens"
+    for (const std::uint64_t d : {std::uint64_t(0), std::uint64_t(5), std::uint64_t(1) << 40}) CHECK(!config([&](std::string& s) { poke(s, dim, d); }));
+    CHECK(!config([&](std::string& s) { poke(s, dim + 8, 99u); }) && !config([&](std::string& s) { poke(s, dim + 8, std::uint32_t(Metric::L2)); }));  // no metric; another one
+    CHECK(!config([&](std::string& s) { s[dim + 12] = 2; }) && !config([&](std::string& s) { s[dim + 12] = 0; }));
+    CHECK(!config([&](std::string& s) { s.replace(kFirst + 4, 6, std::string(6, char(0xFF))); }) || !config([&](std::string& s) { poke(s, kFirst, 0u); }));  // a name of no characters
+    CHECK(!config([&](std::string& s) { s.resize(s.size() - 3); }) && !config([&](std::string& s) { s.resize(s.size() - 7), s += std::string(4, '\0'); }));  // cut; an empty tenant field
+    CHECK(!config([&](std::string& s) { s.replace(s.size() - 3, 3, "gro"); }));  // no document has that field
+    CHECK(!config([&](std::string& s) { s.resize(s.size() - 8); }) && !with(plain, [&](ParsedFile& f) { f.payload("CCFG") += std::string("\4\3\0\0\0org", 8); }));  // with tenants and without them
+    CHECK(!config([&](std::string& s) { poke(s, 0, std::uint64_t(9)); }));  // the dense side's
+    // The sides, of other documents or other tenants.
+    CHECK(!with(good, [&](ParsedFile& f) { f.payload("CSID") = foreign.sections[3].second; }) && !with(good, [&](ParsedFile& f) { f.payload("CDOC") = foreign.sections[1].second; }));
+    CHECK(!with(good, [&](ParsedFile& f) { f.payload("CMET") = foreign.sections[2].second; }) && !with(plain, [&](ParsedFile& f) { f.payload("CDOC") = foreign.sections[1].second; }));
+    CHECK(!with(good, [&](ParsedFile& f) { f.payload("CSID") += 'x'; }) && !with(good, [&](ParsedFile& f) { f.payload("CSID") = plain.sections[3].second; }));
+    // Anything changed: refused, or a collection that works.
+    CollectionSearchOptions all;
+    all.all_tenants = true;
+    int accepted = 0;
+    for (int round = 0; round < 3000; ++round) {
+        const bool shared = round % 2;
+        ParsedFile f = shared ? plain : good;
+        std::string& s = f.sections[rng() % (f.sections.size() - (rng() % 4 != 0))].second;  // rarely the sides, which have checksums of their own
+        s[rng() % s.size()] = char(rng() % 3 == 0 ? 0xFF : rng());
+        std::istringstream in(f.assemble());
+        try {
+            const auto x = Collection::load(in);
+            ++accepted;
+            (void)x->scan({});
+            CollectionQuery q;
+            q.text = "common";
+            (void)x->search(q, 3, shared ? CollectionSearchOptions{} : all);
+            (void)x->remove_where(Filter::all());
+            CHECK(x->size() <= 6);
+        } catch (const FormatError&) {
+        }
+    }
+    std::printf("    %d of 3000 changed files were sound\n", accepted);
+}
+
+TEST(tenants, tn11_a_tenants_part_in_every_call) {
+    std::mt19937 rng(9932);
+    CollectionOptions o = options();
+    o.string_ids = true;
+    o.ttl.enabled = true;
+    Collection c(o);
+    CollectionTenant a = c.tenant("a"), b = c.tenant("b");
+    Document d = random_document(rng);
+    d.vector = random_rows(rng, 8);
+    a.add("x", d);
+    a.add("y", d);
+    CHECK(b.upsert("x", d) && !b.upsert("x", d) && a.size() == 2 && b.size() == 1);
+    Document wrong = d;
+    wrong.metadata.set("org", "b");
+    CHECK_THROWS_AS(std::invalid_argument, a.add("z", wrong));
+    wrong.metadata.set("org", std::int64_t(1));
+    CHECK_THROWS_AS(std::invalid_argument, a.add("z", wrong));
+    // Another tenant's document, by its number.
+    const std::uint64_t x = a.id_of("x");
+    CHECK(a.contains(x) && !b.contains(x) && !b.get(x) && !b.remove(x) && !b.set_metadata(x, Metadata().set("n", std::int64_t(1))) && b.id_of("x") != x);
+    CHECK_THROWS_AS(std::invalid_argument, b.upsert(x, d));
+    CHECK_THROWS_AS(std::invalid_argument, a.add("x", d));  // there already
+    CHECK(!a.get("nobody") && !a.get(12345) && !a.contains(12345) && !a.set_metadata(12345, Metadata()) && !a.remove("nobody"));
+    // Searches, pages and counts.
+    CollectionQuery q;
+    q.vector = random_rows(rng, 8);
+    CollectionSearchOptions so;
+    so.tenant = "a";
+    CHECK(a.search(q, 9, so).size() == 2 && a.search(q, 9).size() == 2);
+    so.tenant = "b";
+    CHECK_THROWS_AS(std::invalid_argument, a.search(q, 9, so));
+    so.tenant.reset();
+    so.all_tenants = true;
+    CHECK_THROWS_AS(std::invalid_argument, a.search(q, 9, so));
+    CHECK(a.set_metadata(x, Metadata().set("n", std::int64_t(77))) && a.count_where(Filter::eq("n", std::int64_t(77))) == 1 && b.count_where(Filter::eq("n", std::int64_t(77))) == 0);
+    CollectionScanOptions page;
+    page.filter = Filter::eq("n", std::int64_t(77));
+    CHECK(a.scan(page).documents.size() == 1 && b.scan(page).documents.empty() && a.scan({}).documents.size() == 2);
+    CHECK(a.facets({{"n", 5, {}, false}}, page.filter)[0].total == 1 && a.facets({{"n", 5, {}, false}})[0].total == 2);
+    // Expired: gone for its tenant too. Its last document gone, the tenant is, by whichever call.
+    d.expires_at = 1;
+    (void)b.upsert("x", d);
+    CHECK(!b.get("x") && !b.contains("x") && c.tenants().size() == 2 && c.remove_expired() == 1 && c.tenants().size() == 1);
+    CHECK(a.remove_where(page.filter.value()) == 1 && a.remove("y") && c.tenants().empty() && a.size() == 0 && a.clear() == 0);
+    a.add(5, random_document(rng));
+    CHECK(c.tenants().size() == 1 && c.remove(5) && c.tenants().empty());
+    // A document that moves takes its tenant's last place along; one refused changes nothing.
+    a.add(6, random_document(rng));
+    Document moved = random_document(rng, "b");
+    moved.vector = Rows(3);
+    CHECK_THROWS_AS(std::invalid_argument, c.upsert(6, moved));
+    CHECK(c.tenants().size() == 1 && c.tenants()[0].name == "a" && !c.upsert(6, random_document(rng, "b")) && c.tenants().size() == 1 && c.tenants()[0].name == "b");
+}
+
+TEST(tenants, tn12_reopened_with_other_settings) {
+    std::mt19937 rng(9933);
+    const std::string dir = temp_path("tn12");
+    std::filesystem::remove_all(dir);
+    CollectionOptions o = options();
+    o.vectors.push_back({"one", 3, Metric::L2, false, {}});
+    o.maintenance.mode = Maintenance::Manual;
+    {
+        const auto c = Collection::open(dir, o);
+        for (std::uint64_t i = 0; i < 40; ++i) {
+            Document d = random_document(rng, i % 2 ? "a" : "b");
+            d.vector = random_rows(rng, 8);
+            d.vectors["one"] = random_rows(rng, 3);
+            c->add(i, d);
+        }
+        CHECK(!c->dense_index("a")->params().colocate_links);
+    }
+    const auto refused = [&](const std::function<void(CollectionOptions&)>& change, const std::string& why) {
+        CollectionOptions x = o;
+        change(x);
+        try {
+            (void)Collection::open(dir, x);
+            return false;
+        } catch (const std::invalid_argument& e) {
+            return std::string(e.what()).find(why) != std::string::npos;
+        }
+    };
+    CHECK(refused([](auto& x) { x.tenant_field.clear(); }, "\"org\"") && refused([](auto& x) { x.tenant_field = "team"; }, "\"org\""));
+    CHECK(refused([](auto& x) { x.vectors[1].dim = 4; }, "named vectors") && refused([](auto& x) { x.vectors[1].metric = Metric::Cosine; }, "named vectors") && refused([](auto& x) { x.vectors.pop_back(); }, "named vectors"));
+    CHECK(refused([](auto& x) { x.vectors[0].multi = false; }, "named vectors") && refused([](auto& x) { x.vectors[0].name = "t"; }, "named vectors") && refused([](auto& x) { x.bm25.stem = true; }, "text analysis"));
+    CHECK(refused([](auto& x) { x.ttl.default_ms = -1; }, "negative") && refused([](auto& x) { x.sparse = false; }, "sides"));
+    // How memory is laid out is the caller's to say: of every graph, and of tenants to come.
+    o.hnsw.colocate_links = o.vectors[0].hnsw.colocate_links = o.vectors[1].hnsw.colocate_links = true;
+    const auto c = Collection::open(dir, o);
+    CHECK(c->size() == 40 && c->dense_index("a")->params().colocate_links && c->dense_index("b")->params().colocate_links && c->vector_index("one", "a")->params().colocate_links);
+    CHECK(!c->vector_index("two", "a") && !c->vector_index("one", "nobody") && !c->multivector_index("one", "a") && c->multivector_index("tokens", "a") && !c->multivector_index("two", "a") && !c->multivector_index("tokens", "nobody"));
+    Document d = random_document(rng, "new");
+    d.vector = random_rows(rng, 8);
+    c->add(100, d);
+    CHECK(c->dense_index("new")->params().colocate_links);
+}
