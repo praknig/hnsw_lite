@@ -36,8 +36,10 @@ namespace vecdb {
  */
 class GraphStorage {
 public:
-    explicit GraphStorage(std::size_t M = 16, unsigned shelf_bits = 16)
-        : M_(M), M0_(2 * M), shelf_bits_(shelf_bits),
+    /// With `pitch_bytes`, level-0 links are kept in memory that belongs to someone else: each
+    /// shelf's is given to add_node(), one node's links that many bytes after the last one's.
+    explicit GraphStorage(std::size_t M = 16, unsigned shelf_bits = 16, std::size_t pitch_bytes = 0)
+        : M_(M), M0_(2 * M), pitch_(pitch_bytes == 0 ? M0_ : pitch_bytes / sizeof(NodeId)), elsewhere_(pitch_bytes != 0), shelf_bits_(shelf_bits),
           mask_((std::size_t{1} << shelf_bits) - 1) {
         if (M == 0) throw std::invalid_argument("M must be > 0");
         free_upper_.resize(256);
@@ -45,12 +47,19 @@ public:
 
     // Registers the next node (its id is size()) with the given top level.
     // All-or-nothing: if it throws, nothing visible changed.
-    NodeId add_node(int level) {
+    /// `shelf`: with links kept elsewhere, where those of the first node of this node's shelf are.
+    NodeId add_node(int level, std::byte* shelf = nullptr) {
         if (level < 0 || level > 255) throw std::invalid_argument("bad level");
         auto id = static_cast<NodeId>(levels_.size());
         // Everything that can throw happens first, so a failure changes nothing.
-        if ((std::size_t(id) >> shelf_bits_) >= layer0_.size())  // new shelf: untouched until nodes are added
-            layer0_.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Uninitialized{});
+        if ((std::size_t(id) >> shelf_bits_) >= base_.size()) {  // new shelf: untouched until nodes are added
+            reserve_one_more(base_);
+            if (!elsewhere_) {
+                layer0_.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Uninitialized{});
+                shelf = layer0_.back().data();
+            }
+            base_.push_back(reinterpret_cast<NodeId*>(shelf));
+        }
         reserve_one_more(levels_);
         NodeId* upper = nullptr;
         std::uint8_t cap = 0;
@@ -60,7 +69,7 @@ public:
             std::fill_n(upper, std::size_t(level) * M_, kEmpty);
         }
         // This node's level-0 slots: all kEmpty (each node's, as it is added).
-        std::fill_n(reinterpret_cast<NodeId*>(layer0_[std::size_t(id) >> shelf_bits_].data()) + (std::size_t(id) & mask_) * M0_, M0_, kEmpty);
+        std::fill_n(layer0(id), M0_, kEmpty);
         levels_.push_back(static_cast<std::uint8_t>(level));  // cannot throw: reserved
         if (level > 0) insert_upper(id, upper, cap);          // cannot throw: reserved
         return id;
@@ -77,8 +86,7 @@ public:
         if (id >= levels_.size() || level < 0 || level > levels_[id])
             throw std::out_of_range("node does not exist on this level");
         if (level == 0) {
-            auto* base = reinterpret_cast<NodeId*>(layer0_[id >> shelf_bits_].data());
-            return {base + (id & mask_) * M0_, M0_};
+            return {layer0(id), M0_};
         }
         return {upper_block(*find_upper(id)) + std::size_t(level - 1) * M_, M_};
     }
@@ -89,8 +97,7 @@ public:
     /// Unchecked pointer to node `id`'s M0 level-0 slots for hot search loops
     /// (avoids bounds checks and the random levels_[id] cache miss on every hop).
     const NodeId* layer0_unchecked(NodeId id) const noexcept {
-        const auto* base = reinterpret_cast<const NodeId*>(layer0_[std::size_t(id) >> shelf_bits_].data());
-        return base + (std::size_t(id) & mask_) * M0_;
+        return layer0(id);
     }
 
     // Number of used slots = position of the first kEmpty.
@@ -155,8 +162,7 @@ public:
                 erase_upper(id);  // cannot throw
             }
         }
-        auto* base = reinterpret_cast<NodeId*>(layer0_[std::size_t(id) >> shelf_bits_].data());
-        std::fill_n(base + (std::size_t(id) & mask_) * M0_, M0_, kEmpty);
+        std::fill_n(layer0(id), M0_, kEmpty);
         if (level > 0) std::fill_n(upper, std::size_t(level) * M_, kEmpty);
         levels_[id] = static_cast<std::uint8_t>(level);
     }
@@ -185,7 +191,7 @@ public:
     std::span<const std::uint8_t> levels() const { return {levels_.begin(), levels_.size()}; }
     /// Level-0 slots of nodes [first, first + n) where they are stored one after another.
     std::span<const NodeId> layer0_run(NodeId first) const {
-        const std::size_t in_shelf = std::min(mask_ + 1 - (first & mask_), levels_.size() - first);
+        const std::size_t in_shelf = elsewhere_ ? 1 : std::min(mask_ + 1 - (first & mask_), levels_.size() - first);
         return {layer0_unchecked(first), in_shelf * M0_};
     }
     /// The table of upper-level nodes as a file holds it, each block given its place among
@@ -219,7 +225,7 @@ public:
         std::vector<AlignedBlock> shelves;
         for (std::size_t at = 0; at < levels.size() * M0_; at += shelf)
             shelves.emplace_back(reinterpret_cast<const std::byte*>(layer0 + at), shelf * sizeof(NodeId), AlignedBlock::Borrowed{});
-        layer0_.swap(shelves);
+        take_shelves(shelves);
         levels_.refer(levels);
         upper_table_.refer(table);
         upper_count_ = upper_nodes;
@@ -234,7 +240,7 @@ public:
             shelves.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Uninitialized{});
             std::memcpy(shelves.back().data(), layer0_[s].data(), std::min(mask_ + 1, levels_.size() - (s << shelf_bits_)) * M0_ * sizeof(NodeId));
         }
-        layer0_.swap(shelves);
+        take_shelves(shelves);
         levels_.own();
         upper_table_.own();
         for (UpperEntry& e : upper_table_) {
@@ -279,6 +285,14 @@ public:
     }
 
 private:
+    NodeId* layer0(NodeId id) const noexcept { return base_[std::size_t(id) >> shelf_bits_] + (std::size_t(id) & mask_) * pitch_; }
+    void take_shelves(std::vector<AlignedBlock>& shelves) {
+        std::vector<NodeId*> base;
+        for (const AlignedBlock& s : shelves) base.push_back(reinterpret_cast<NodeId*>(s.data()));
+        layer0_.swap(shelves);
+        base_.swap(base);
+    }
+
     static std::uint64_t position(const NodeId* block) noexcept { return static_cast<std::uint64_t>(reinterpret_cast<std::uintptr_t>(block)); }
     NodeId* upper_block(const UpperEntry& e) const noexcept {
         return upper_mapped_ ? const_cast<NodeId*>(upper_mapped_) + e.where : reinterpret_cast<NodeId*>(static_cast<std::uintptr_t>(e.where));
@@ -362,10 +376,12 @@ private:
         return block;
     }
 
-    std::size_t M_, M0_;
+    std::size_t M_, M0_, pitch_;
+    bool elsewhere_;                    // level-0 links are in memory given to add_node()
     unsigned shelf_bits_;
     std::size_t mask_;
-    std::vector<AlignedBlock> layer0_;  // shelves of level-0 pages
+    std::vector<AlignedBlock> layer0_;  // shelves of level-0 pages (none with elsewhere_)
+    std::vector<NodeId*> base_;         // where each shelf's links begin
     Buffer<std::uint8_t> levels_;       // top level of each node
     Buffer<UpperEntry> upper_table_;                      // sparse map: level>0 nodes -> upper block & cap
     std::size_t upper_count_ = 0;

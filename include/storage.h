@@ -2,6 +2,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include "graph_storage.h"
 #include "id_map.h"
 #include "original_store.h"
@@ -32,9 +33,11 @@ public:
     /// exactly as given, before normalization, so get_vector() can return it.
     /// `original_dim` (0: `dim`) is the size of the vectors as given, larger than
     /// `dim` when the index truncates them (Matryoshka). `kind`: exactly, or as float16.
+    /// `colocate`: each node's level-0 links right after its vector (HnswParams::colocate_links).
     explicit Storage(std::size_t dim, std::size_t M = 16, bool keep_originals = false, std::size_t original_dim = 0,
-                     OriginalsKind kind = OriginalsKind::Exact)
-        : vectors_(dim), graph_(M) {
+                     OriginalsKind kind = OriginalsKind::Exact, bool colocate = false)
+        : colocated_(colocate), vectors_(dim, VectorStore::kAutoShelfBits, colocate ? 2 * M * sizeof(NodeId) : 0),
+          graph_(colocate ? GraphStorage(M, vectors_.shelf_bits(), vectors_.pitch_bytes()) : GraphStorage(M)) {
         if (keep_originals) originals_.emplace(original_dim == 0 ? dim : original_dim, kind);
     }
 
@@ -51,7 +54,7 @@ public:
             throw;
         }
         try {
-            graph_.add_node(level);
+            graph_.add_node(level, links_shelf());
         } catch (...) {
             undo_last_vector();
             ids_.undo_last_add(external);
@@ -90,7 +93,7 @@ public:
             throw;
         }
         try {
-            graph_.add_node(level);
+            graph_.add_node(level, links_shelf());
         } catch (...) {
             undo_last_vector();
             ids_.pop_back_slot();
@@ -110,6 +113,28 @@ public:
         overwrite_vector(slot, v, original);      // cannot fail: dimensions and slot checked
         return slot;
     }
+
+    /// Puts every node's level-0 links right after its vector, or back into a table of their
+    /// own. The graph is the same. All-or-nothing; needs stored vector values.
+    void colocate(bool on) {
+        if (on == colocated_) return;
+        if (!vectors_.has_values()) throw std::logic_error("an index that keeps only codes has no vectors to keep links beside");
+        Storage fresh(vectors_.dim(), graph_.M(), false, 0, OriginalsKind::Exact, on);
+        fresh.graph_.reserve(size());
+        for (std::size_t n = 0; n < size(); ++n) {
+            const auto id = static_cast<NodeId>(n);
+            fresh.vectors_.add(vectors_.get(id));
+            fresh.graph_.add_node(graph_.level(id), fresh.links_shelf());
+            for (int l = 0; l <= graph_.level(id); ++l) {
+                const auto from = std::as_const(graph_).links(id, l);
+                std::copy(from.begin(), from.end(), fresh.graph_.links(id, l).begin());
+            }
+        }
+        vectors_ = std::move(fresh.vectors_);
+        graph_ = std::move(fresh.graph_);
+        colocated_ = on;
+    }
+    bool colocated() const { return colocated_; }
 
     const VectorStore& vectors() const { return vectors_; }
 
@@ -175,6 +200,10 @@ private:
         if (originals_) originals_->overwrite(slot, original.empty() ? v : original);
     }
 
+    /// Where the links of the last vector's shelf begin (after its vector was added); null: GraphStorage has its own.
+    std::byte* links_shelf() const { return colocated_ ? vectors_.tail(static_cast<NodeId>((vectors_.size() - 1) & ~(vectors_.rows_per_shelf() - 1))) : nullptr; }
+
+    bool colocated_;
     VectorStore vectors_;
     std::optional<OriginalStore> originals_;  // cosine: the vectors as given
     GraphStorage graph_;

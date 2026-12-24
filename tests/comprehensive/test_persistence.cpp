@@ -235,7 +235,7 @@ TEST(persistence, p22_wrong_magic_version_or_byte_order) {
     const std::string bytes = save_bytes(*tiny_hnsw());
     std::string magic = bytes, version = bytes, zero = bytes, order = bytes, reserved = bytes;
     magic[0] = 'X';
-    poke<std::uint32_t>(version, 8, persist::kVersion + 1);  // a future version
+    poke<std::uint32_t>(version, 8, persist::kMappedVersion + 1);  // a future version
     poke<std::uint32_t>(zero, 8, 0);
     poke<std::uint32_t>(order, 12, 0x04030201u);
     poke<std::uint32_t>(reserved, 20, 1);
@@ -243,7 +243,7 @@ TEST(persistence, p22_wrong_magic_version_or_byte_order) {
     try {
         load_hnsw(version);
     } catch (const FormatError& e) {
-        CHECK(std::string(e.what()).find("version " + std::to_string(persist::kVersion + 1)) != std::string::npos);  // a clear message
+        CHECK(std::string(e.what()).find("version " + std::to_string(persist::kMappedVersion + 1)) != std::string::npos);  // a clear message
     }
 }
 

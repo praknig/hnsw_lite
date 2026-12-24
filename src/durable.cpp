@@ -243,6 +243,7 @@ std::unique_ptr<HnswIndex> HnswIndex::open_durable(const std::string& dir, std::
         [](const std::string& path) { return HnswIndex::load(path); }, options, stats);
     if (o.index->dim() != dim || o.index->metric() != metric)
         throw std::invalid_argument("open_durable: the directory holds an index of another dimension or metric");
+    if (params.colocate_links) o.index->colocate_links(true);  // memory layout: not stored, the caller's choice
     o.index->log_.set_sync_each(options.durability == Durability::Synced);
     o.index->attach_log(std::move(*o.log));
     o.index->durable_ = std::move(o.state);
@@ -326,6 +327,7 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
         throw std::invalid_argument("Collection::open: the directory holds a collection with other text analysis (queries would not match its documents)");
     o.index->options_.durability = durability;
     o.index->options_.ef = options.ef;  // runtime settings come from the caller
+    if (options.hnsw.colocate_links && o.index->dense_) o.index->dense_->colocate_links(true);  // likewise, how memory is laid out
     // The settings stored with the collection are kept. The caller can switch a feature
     // on (and set a default lifetime), never off by leaving it out: set_ttl() and
     // set_string_ids() switch them off. Checked before anything is attached.

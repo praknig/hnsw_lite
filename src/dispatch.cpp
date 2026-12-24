@@ -245,24 +245,28 @@ CodeKernels get_code_kernels(Isa isa) {
         case Isa::Avx2: return {kernels::sq8_l2_avx2, kernels::sq8_dot_avx2, kernels::bits_sum_avx2, kernels::f16_l2_avx2,
                                  kernels::f16_dot_avx2, kernels::bf16_l2_avx2, kernels::bf16_dot_avx2,
                                  kernels::f16_decode_avx2, kernels::bf16_decode_avx2,
-                                 kernels::sq8_dot_i8_avx2};
+                                 kernels::sq8_dot_i8_avx2,
+                                 kernels::bits4_dot_i8_avx2, kernels::bits2_dot_i8_avx2, kernels::pq4_block_avx2};
 #endif
 #if defined(HNSW_LITE_HAVE_AVX512)
         case Isa::Avx512: return {kernels::sq8_l2_avx512, kernels::sq8_dot_avx512, kernels::bits_sum_avx512, kernels::f16_l2_avx512,
                                  kernels::f16_dot_avx512, kernels::bf16_l2_avx512, kernels::bf16_dot_avx512,
                                  kernels::f16_decode_avx512, kernels::bf16_decode_avx512,
-                                 kernels::sq8_dot_i8_avx512};
+                                 kernels::sq8_dot_i8_avx512,
+                                 kernels::bits4_dot_i8_avx512, kernels::bits2_dot_i8_avx512, kernels::pq4_block_avx512};
 #endif
 #if defined(HNSW_LITE_HAVE_NEON)
         case Isa::Neon: return {kernels::sq8_l2_neon, kernels::sq8_dot_neon, kernels::bits_sum_neon, kernels::f16_l2_neon,
                                  kernels::f16_dot_neon, kernels::bf16_l2_neon, kernels::bf16_dot_neon,
                                  kernels::f16_decode_neon, kernels::bf16_decode_neon,
-                                 kernels::sq8_dot_i8_neon};
+                                 kernels::sq8_dot_i8_neon,
+                                 kernels::bits4_dot_i8_neon, kernels::bits2_dot_i8_neon, kernels::pq4_block_neon};
 #endif
         default: return {kernels::sq8_l2_scalar, kernels::sq8_dot_scalar, kernels::bits_sum_scalar, kernels::f16_l2_scalar,
                          kernels::f16_dot_scalar, kernels::bf16_l2_scalar, kernels::bf16_dot_scalar,
                          kernels::f16_decode_scalar, kernels::bf16_decode_scalar,
-                         kernels::sq8_dot_i8_scalar};
+                         kernels::sq8_dot_i8_scalar,
+                                 kernels::bits4_dot_i8_scalar, kernels::bits2_dot_i8_scalar, kernels::pq4_block_scalar};
     }
 }
 

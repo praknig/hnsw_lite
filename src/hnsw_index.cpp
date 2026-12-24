@@ -37,6 +37,7 @@ const HnswParams& validated(const HnswParams& p) {
     if (p.M > kMaxM) throw std::invalid_argument("HnswParams::M must be at most 2048");
     if (p.ef_construction < 1) throw std::invalid_argument("HnswParams::ef_construction must be >= 1");
     validate(p.quantization);
+    if (p.colocate_links && p.quantization.codec != CodecKind::None) throw std::invalid_argument("HnswParams::colocate_links does not work with a codec: its searches read codes, not vectors");
     return p;
 }
 
@@ -53,7 +54,7 @@ HnswIndex::HnswIndex(std::size_t dim, Metric metric, HnswParams params, Schema s
       level_factor_(1.0 / std::log(static_cast<double>(params.M))),
       // Cosine and truncation keep the vectors as given (for get_vector).
       storage_(stored_dim(params.quantization, metric, dim), params.M,
-               keeps_originals(params.quantization, metric, dim), dim, params.quantization.originals),
+               keeps_originals(params.quantization, metric, dim), dim, params.quantization.originals, params.colocate_links),
       stride_(storage_.vectors().stride()),
       scratch_(stored_dim(params.quantization, metric, dim)),
       rng_(params.seed),
@@ -62,6 +63,13 @@ HnswIndex::HnswIndex(std::size_t dim, Metric metric, HnswParams params, Schema s
     // A codec that needs no training (half precision) is ready at once: in codes-only
     // mode the float32 vectors are never kept, from the first insert.
     if (codec_ && codec_->trained() && !params_.quantization.keep_full_vectors) storage_.drop_vector_values();
+}
+
+void HnswIndex::colocate_links(bool on) {
+    const auto guard = lock_.write("colocate_links");
+    if (on && codec_) throw std::logic_error("colocate_links: an index with a codec searches codes, not vectors");
+    storage_.colocate(on);
+    params_.colocate_links = on;
 }
 
 void HnswIndex::prepare_checked(std::span<const float> vector) {
@@ -634,7 +642,7 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
     // full vectors are stored and no repair memo is active (the common build path).
     const bool fast_dist = (t_memo.owner != this && !codes_only());
     const bool fast_code_build = (t_memo.owner != this && codes_only() &&
-                                  (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ));
+                                  (codec_->kind() == CodecKind::SQ8 || is_rabitq(codec_->kind())));
     const bool fast_direct_build = (t_memo.owner != this && codes_only() && codec_->direct());
     const VectorStore& vs = storage_.vectors();
     const DistanceFn fn = distance_;
@@ -780,7 +788,7 @@ void HnswIndex::link_back(NodeId node, std::span<const NodeId> neighbors, int le
     const std::size_t capacity = level == 0 ? graph.M0() : graph.M();
     const bool fast_dist = (t_memo.owner != this && !codes_only());
     const bool fast_code_build = (t_memo.owner != this && codes_only() &&
-                                  (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ));
+                                  (codec_->kind() == CodecKind::SQ8 || is_rabitq(codec_->kind())));
     const bool fast_direct_build = (t_memo.owner != this && codes_only() && codec_->direct());
     const VectorStore& vs = storage_.vectors();
     const DistanceFn fn = distance_;
@@ -1335,7 +1343,7 @@ std::vector<std::vector<NodeId>> HnswIndex::decide_levels(NodeId node, int level
     // chosen as a neighbor, since it is about to be removed.
     Eligibility eligible{&storage_.ids(), nullptr, nullptr, ignore};
     eligible.include_pending = true;  // a batch's pending nodes are candidates too
-    const bool fast_code_build = codes_only() && (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ);
+    const bool fast_code_build = codes_only() && (codec_->kind() == CodecKind::SQ8 || is_rabitq(codec_->kind()));
     thread_local std::vector<float> tl_build_table;
     CodeQuery code_query{this, codec_.get(), &tl_build_table, codes_.data(), fast_code_build ? codec_->code_size() : 0};
     std::optional<CodeQueryScope> code_scope;

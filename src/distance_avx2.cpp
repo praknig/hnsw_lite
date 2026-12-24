@@ -292,4 +292,72 @@ std::int32_t sq8_dot_i8_avx2(const std::int8_t* w, const std::uint8_t* c, std::s
     return sum;
 }
 
+// Codes of 4 and 2 bits. A pair of products is at most 2 * 15 * 127 = 3810 (2 * 3 * 127 for
+// 2 bits), so the planes' pairs can be added in 16 bits before widening.
+namespace {
+inline std::int32_t hsum_i32(__m256i acc) {
+    __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    s = _mm_hadd_epi32(s, s);
+    s = _mm_hadd_epi32(s, s);
+    return _mm_cvtsi128_si32(s);
+}
+inline __m256i load32(const void* p) { return _mm256_loadu_si256(static_cast<const __m256i*>(p)); }
+}  // namespace
+std::int32_t bits4_dot_i8_avx2(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n) {
+    __m256i acc = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi16(1), low = _mm256_set1_epi8(15);
+    std::size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        const __m256i code = load32(c + j);
+        const __m256i a = _mm256_maddubs_epi16(_mm256_and_si256(code, low), load32(w + j));
+        const __m256i b = _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(code, 4), low), load32(w + plane + j));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(_mm256_add_epi16(a, b), ones));
+    }
+    std::int32_t sum = hsum_i32(acc);
+    for (; j < n; ++j) sum += std::int32_t(c[j] & 15) * w[j] + std::int32_t(c[j] >> 4) * w[plane + j];
+    return sum;
+}
+std::int32_t bits2_dot_i8_avx2(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n) {
+    __m256i acc = _mm256_setzero_si256();
+    const __m256i ones = _mm256_set1_epi16(1), low = _mm256_set1_epi8(3);
+    std::size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        const __m256i code = load32(c + j);
+        __m256i pairs = _mm256_maddubs_epi16(_mm256_and_si256(code, low), load32(w + j));
+        pairs = _mm256_add_epi16(pairs, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(code, 2), low), load32(w + plane + j)));
+        pairs = _mm256_add_epi16(pairs, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(code, 4), low), load32(w + 2 * plane + j)));
+        pairs = _mm256_add_epi16(pairs, _mm256_maddubs_epi16(_mm256_and_si256(_mm256_srli_epi16(code, 6), low), load32(w + 3 * plane + j)));
+        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
+    }
+    std::int32_t sum = hsum_i32(acc);
+    for (std::size_t p = 0; p < 4; ++p)
+        for (std::size_t i = j; i < n; ++i) sum += std::int32_t((c[i] >> (2 * p)) & 3) * w[p * plane + i];
+    return sum;
+}
+
+// PQ4 fast scan: vpshufb looks 32 nibbles up in a 16-byte table held in a register. Sums are
+// kept in 16 bits, the even and odd codes apart, and widened every 128 bytes of code (256
+// lookups of at most 255 still fit).
+void pq4_block_avx2(const std::uint8_t* lut, const std::uint8_t* block, std::size_t n, std::uint32_t* sums) {
+    const __m256i low = _mm256_set1_epi8(15), bytes = _mm256_set1_epi16(255), zero = _mm256_setzero_si256();
+    __m256i total[4] = {zero, zero, zero, zero};
+    for (std::size_t b = 0; b < n;) {
+        __m256i even = zero, odd = zero;
+        for (const std::size_t end = n - b > 128 ? b + 128 : n; b < end; ++b, lut += 32, block += 32) {
+            const __m256i code = load32(block), tables = load32(lut);
+            const __m256i x = _mm256_shuffle_epi8(_mm256_permute2x128_si256(tables, tables, 0x00), _mm256_and_si256(code, low));
+            const __m256i y = _mm256_shuffle_epi8(_mm256_permute2x128_si256(tables, tables, 0x11), _mm256_and_si256(_mm256_srli_epi16(code, 4), low));
+            even = _mm256_add_epi16(even, _mm256_add_epi16(_mm256_and_si256(x, bytes), _mm256_and_si256(y, bytes)));
+            odd = _mm256_add_epi16(odd, _mm256_add_epi16(_mm256_srli_epi16(x, 8), _mm256_srli_epi16(y, 8)));
+        }
+        const __m256i lo = _mm256_unpacklo_epi16(even, odd), hi = _mm256_unpackhi_epi16(even, odd);  // back in order, lane by lane
+        const __m256i first = _mm256_permute2x128_si256(lo, hi, 0x20), second = _mm256_permute2x128_si256(lo, hi, 0x31);
+        total[0] = _mm256_add_epi32(total[0], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(first)));
+        total[1] = _mm256_add_epi32(total[1], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(first, 1)));
+        total[2] = _mm256_add_epi32(total[2], _mm256_cvtepu16_epi32(_mm256_castsi256_si128(second)));
+        total[3] = _mm256_add_epi32(total[3], _mm256_cvtepu16_epi32(_mm256_extracti128_si256(second, 1)));
+    }
+    for (std::size_t i = 0; i < 4; ++i) _mm256_storeu_si256(reinterpret_cast<__m256i*>(sums + 8 * i), total[i]);
+}
+
 }  // namespace vecdb::kernels

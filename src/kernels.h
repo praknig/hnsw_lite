@@ -91,4 +91,15 @@ VECDB_HALF_KERNELS(avx2)
 VECDB_HALF_KERNELS(avx512)
 VECDB_HALF_KERNELS(neon)
 #undef VECDB_HALF_KERNELS
+
+// Codes of 4 and 2 bits (see CodeKernels): exact integers, the same on every instruction set.
+#define VECDB_SMALL_CODE_KERNELS(isa)                                                                                          \
+    std::int32_t bits4_dot_i8_##isa(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n);            \
+    std::int32_t bits2_dot_i8_##isa(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n);            \
+    void pq4_block_##isa(const std::uint8_t* lut, const std::uint8_t* block, std::size_t n, std::uint32_t* sums);
+VECDB_SMALL_CODE_KERNELS(scalar)
+VECDB_SMALL_CODE_KERNELS(avx2)
+VECDB_SMALL_CODE_KERNELS(avx512)
+VECDB_SMALL_CODE_KERNELS(neon)
+#undef VECDB_SMALL_CODE_KERNELS
 }  // namespace vecdb::kernels

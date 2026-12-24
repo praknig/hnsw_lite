@@ -38,9 +38,11 @@ public:
 
     /// Creates a store for vectors of `dim` floats. `shelf_bits` sets the rows
     /// per block (2^shelf_bits); by default it is chosen from the vector size.
-    explicit VectorStore(std::size_t dim, unsigned shelf_bits = kAutoShelfBits)
+    /// `tail_bytes` after each row (rounded up to 64) are left for someone else to use: see tail().
+    explicit VectorStore(std::size_t dim, unsigned shelf_bits = kAutoShelfBits, std::size_t tail_bytes = 0)
         : dim_(checked_dim(dim)), stride_(round_up(checked_dim(dim), kFloatsPerLine)),
-          shelf_bits_(shelf_bits == kAutoShelfBits ? auto_shelf_bits(stride_) : shelf_bits),
+          pitch_(stride_ + round_up(tail_bytes, kAlign) / sizeof(float)),
+          shelf_bits_(shelf_bits == kAutoShelfBits ? auto_shelf_bits(pitch_) : shelf_bits),
           mask_((std::size_t{1} << shelf_bits_) - 1) {}  // checked before the stride is computed
 
     /// Rows per block: up to 65,536, but at most 8 MiB per block.
@@ -57,7 +59,7 @@ public:
         if (count_ >= kEmpty) throw std::length_error("too many vectors");  // GCOVR_EXCL_BR_LINE: needs 4 billion vectors
         if (!values_) return static_cast<NodeId>(count_++);  // slots only: counted, not stored
         if ((count_ >> shelf_bits_) >= shelves_.size())  // row lies past the last shelf: untouched until rows are written
-            shelves_.emplace_back((mask_ + 1) * stride_ * sizeof(float), AlignedBlock::Uninitialized{});
+            shelves_.emplace_back((mask_ + 1) * pitch_ * sizeof(float), AlignedBlock::Uninitialized{});
         float* r = row(count_);
         std::copy(v.begin(), v.end(), r);
         std::fill(r + dim_, r + stride_, 0.0f);  // the padding the SIMD kernels read: zero
@@ -111,6 +113,13 @@ public:
         }
         shelves_.swap(shelves);
     }
+    /// The first byte after row `id` (its tail), and the distance from one row's to the next's:
+    /// GraphStorage keeps a node's level-0 links there (HnswParams::colocate_links). A tail
+    /// holds whatever was written there last; it does not move with the row.
+    std::byte* tail(NodeId id) const { return reinterpret_cast<std::byte*>(row(id) + stride_); }
+    std::size_t pitch_bytes() const { return pitch_ * sizeof(float); }
+    unsigned shelf_bits() const { return shelf_bits_; }
+
     /// Bytes of one row, padding included.
     std::size_t row_bytes() const { return stride_ * sizeof(float); }
 
@@ -147,7 +156,7 @@ private:
     // Address math is done in size_t (64-bit) to avoid overflow.
     float* row(std::size_t id) const {
         auto* base = reinterpret_cast<float*>(shelves_[id >> shelf_bits_].data());
-        return base + (id & mask_) * stride_;
+        return base + (id & mask_) * pitch_;
     }
     std::size_t check(NodeId id) const {
         if (id >= count_) throw std::out_of_range("unknown vector id");
@@ -159,7 +168,7 @@ private:
     }
 
     bool values_ = true;  // false: slots only (see drop_values)
-    std::size_t dim_, stride_;
+    std::size_t dim_, stride_, pitch_;  // values per row; with padding; from one row to the next
     unsigned shelf_bits_;
     std::size_t mask_;
     std::size_t count_ = 0;

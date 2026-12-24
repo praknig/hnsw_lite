@@ -132,4 +132,21 @@ std::int32_t sq8_dot_i8_scalar(const std::int8_t* w, const std::uint8_t* c, std:
     return sum;
 }
 
+std::int32_t bits4_dot_i8_scalar(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n) {
+    std::int32_t sum = 0;
+    for (std::size_t j = 0; j < n; ++j) sum += std::int32_t(c[j] & 15) * w[j] + std::int32_t(c[j] >> 4) * w[plane + j];
+    return sum;
+}
+std::int32_t bits2_dot_i8_scalar(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n) {
+    std::int32_t sum = 0;
+    for (std::size_t p = 0; p < 4; ++p)
+        for (std::size_t j = 0; j < n; ++j) sum += std::int32_t((c[j] >> (2 * p)) & 3) * w[p * plane + j];
+    return sum;
+}
+void pq4_block_scalar(const std::uint8_t* lut, const std::uint8_t* block, std::size_t n, std::uint32_t* sums) {
+    for (std::size_t i = 0; i < 32; ++i) sums[i] = 0;
+    for (std::size_t b = 0; b < n; ++b, lut += 32, block += 32)
+        for (std::size_t i = 0; i < 32; ++i) sums[i] += std::uint32_t(lut[block[i] & 15]) + lut[16 + (block[i] >> 4)];
+}
+
 }  // namespace vecdb::kernels

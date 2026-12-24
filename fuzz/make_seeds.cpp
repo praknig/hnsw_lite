@@ -22,6 +22,12 @@ void write(const std::string& dir, const std::string& name, const X& x) {
     x.save(out);
 }
 
+template <class X>
+void write_mapped(const std::string& dir, const std::string& name, const X& x) {
+    fs::create_directories(dir);
+    x.save_mapped(dir + "/" + name);
+}
+
 int main(int argc, char** argv) {
     const std::string root = argc > 1 ? argv[1] : "fuzz/seeds";
     std::mt19937 rng(1);
@@ -76,6 +82,19 @@ int main(int argc, char** argv) {
     FlatIndex frq(4, Metric::Cosine, Schema::dynamic(), fr);
     for (std::uint64_t i = 0; i < 20; ++i) frq.add(i, vec(4));
     write(root + "/2", "flat_rabitq.idx", frq);
+    write_mapped(root + "/1", "hnsw_mapped.idx", h);  // format version 4: files used in place
+    write_mapped(root + "/1", "hnsw_mapped_sq8.idx", hq);
+    write_mapped(root + "/2", "flat_mapped_ivf.idx", f);
+    for (const CodecKind k : {CodecKind::RaBitQ2, CodecKind::RaBitQ4, CodecKind::PQ4}) {  // codes of 2 and 4 bits
+        QuantizationParams sq;
+        sq.codec = k;
+        sq.train_after = 10;
+        sq.keep_full_vectors = false;
+        FlatIndex small(5, Metric::L2, Schema::dynamic(), sq);
+        for (std::uint64_t i = 0; i < 20; ++i) small.add(i, vec(5));
+        write(root + "/2", "flat_codec" + std::to_string(int(k)) + ".idx", small);
+        write_mapped(root + "/2", "flat_mapped_codec" + std::to_string(int(k)) + ".idx", small);
+    }
     SparseIndex s;
     for (std::uint64_t i = 0; i < 20; ++i) s.add(i, {{std::uint32_t(i % 5), std::uint32_t(7 + i % 3)}, {1.0f, 0.5f}}, Metadata().set("b", true));
     (void)s.remove(4);

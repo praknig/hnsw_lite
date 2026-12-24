@@ -231,8 +231,8 @@ float BinaryCodec::distance(const std::vector<float>& table, const std::uint8_t*
     return metric() == Metric::Cosine ? 1.0f + sum : sum;  // cosine: 1 - dot, and sum is -dot
 }
 
-PQCodec::PQCodec(std::size_t dim, Metric metric, std::size_t parts)
-    : VectorCodec(dim, metric), parts_(parts == 0 ? std::max<std::size_t>(1, dim / 8) : parts) {
+PQCodec::PQCodec(std::size_t dim, Metric metric, std::size_t parts, std::size_t most_centroids)
+    : VectorCodec(dim, metric), parts_(parts == 0 ? std::max<std::size_t>(1, dim / 8) : parts), most_(most_centroids) {
     if (parts_ > dim) throw std::invalid_argument("PQ: more parts than dimensions");
 }
 
@@ -246,7 +246,7 @@ void PQCodec::train(std::span<const float> sample) {
     if (sample.empty() || sample.size() % d != 0) throw std::invalid_argument("PQ: sample must hold whole vectors, at least one");
     for (float x : sample)
         if (!std::isfinite(x)) throw std::invalid_argument("PQ: sample contains NaN or infinity");
-    const std::size_t n = sample.size() / d, k = std::min<std::size_t>(256, n);
+    const std::size_t n = sample.size() / d, k = std::min(most_, n);
     std::vector<float> state{float(k)};
     std::vector<float> part;
     for (std::size_t p = 0; p < parts_; ++p) {
@@ -267,8 +267,8 @@ std::vector<float> PQCodec::state() const {
 }
 
 void PQCodec::restore(std::span<const float> state) {
-    if (state.empty() || !(state[0] >= 1 && state[0] <= 256) || state[0] != std::floor(state[0]))
-        throw std::invalid_argument("PQ: saved state must start with 1 to 256 centroids per part");
+    if (state.empty() || !(state[0] >= 1 && state[0] <= float(most_)) || state[0] != std::floor(state[0]))
+        throw std::invalid_argument("PQ: saved state must start with 1 to " + std::to_string(most_) + " centroids per part");
     const std::size_t k = std::size_t(state[0]);
     if (state.size() != 1 + k * dim()) throw std::invalid_argument("PQ: saved state has wrong size");
     for (std::size_t i = 1; i < state.size(); ++i)
@@ -321,6 +321,80 @@ float PQCodec::distance(const std::vector<float>& table, const std::uint8_t* cod
     float sum = 0;
     for (std::size_t p = 0; p < parts_; ++p) sum += table[p * 256 + code[p]];  // one lookup per part
     return metric() == Metric::Cosine ? 1.0f + sum : sum;  // cosine: 1 - dot, and sum is -dot
+}
+
+// ---------------------------------------------------------------- product quantization, 4 bits
+
+void PQ4Codec::encode(std::span<const float> v, std::uint8_t* code) const {
+    thread_local std::vector<std::uint8_t> part;
+    part.assign(2 * code_size(), 0);  // an odd number of parts: the last half byte is 0
+    pq_.encode(v, part.data());
+    for (std::size_t b = 0; b < code_size(); ++b) code[b] = static_cast<std::uint8_t>(part[2 * b] | (part[2 * b + 1] << 4));
+}
+
+void PQ4Codec::decode(const std::uint8_t* code, std::span<float> out) const {
+    thread_local std::vector<std::uint8_t> part;
+    part.resize(2 * code_size());
+    for (std::size_t p = 0; p < part.size(); ++p) part[p] = (code[p / 2] >> (4 * (p % 2))) & 15;
+    pq_.decode(part.data(), out);
+}
+
+bool PQ4Codec::valid_code(const std::uint8_t* code) const {
+    for (std::size_t p = 0; p < 2 * code_size(); ++p)
+        if (((code[p / 2] >> (4 * (p % 2))) & 15u) >= (p < parts() ? centroids() : 1)) return false;
+    return true;
+}
+
+void PQ4Codec::prepare(std::span<const float> query, std::vector<float>& table) const {
+    check_trained();
+    check_size(query);
+    const std::size_t k = centroids(), n = code_size();
+    // Every part's share of the distance to every centroid, in double: finite for every
+    // finite query. Each part's smallest share goes into the base; what is left is rounded
+    // to 0 to 255 steps, the same step for all parts.
+    thread_local std::vector<double> share;
+    share.resize(parts() * k);
+    double base = metric() == Metric::Cosine ? 1.0 : 0.0, widest = 0.0;
+    for (std::size_t p = 0; p < parts(); ++p) {
+        const std::size_t b = pq_.part_begin(p), pd = pq_.part_begin(p + 1) - b;
+        double* const s = share.data() + p * k;
+        for (std::size_t c = 0; c < k; ++c) {
+            const float* x = pq_.centroid(p, c);
+            double sum = 0;
+            for (std::size_t j = 0; j < pd; ++j) {
+                const double q = query[b + j], y = x[j];
+                sum += metric() == Metric::L2 ? (q - y) * (q - y) : metric() == Metric::L1 ? std::fabs(q - y) : -q * y;
+            }
+            s[c] = sum;
+        }
+        const auto [low, high] = std::minmax_element(s, s + k);
+        const double least = *low;
+        widest = std::max(widest, *high - least);
+        base += least;
+        for (std::size_t c = 0; c < k; ++c) s[c] -= least;
+    }
+    constexpr double kMax = double(std::numeric_limits<float>::max());  // beyond it: saturated, never infinity in the table
+    const double step = std::min(widest / 255.0, kMax);
+    table.assign(2 + 8 * n, 0.0f);
+    table[0] = static_cast<float>(std::clamp(base, -kMax, kMax));
+    table[1] = static_cast<float>(step);
+    if (!(step > 0)) return;  // one centroid, or all alike
+    auto* const lut = reinterpret_cast<std::uint8_t*>(table.data() + 2);
+    for (std::size_t p = 0; p < parts(); ++p)
+        for (std::size_t c = 0; c < k; ++c) lut[16 * p + c] = static_cast<std::uint8_t>(std::min(255.0, std::floor(share[p * k + c] / step + 0.5)));
+}
+
+float PQ4Codec::distance(const std::vector<float>& table, const std::uint8_t* code) const {
+    const auto* lut = reinterpret_cast<const std::uint8_t*>(table.data() + 2);
+    std::uint32_t sum = 0;  // at most 255 * 2^24 parts
+    for (std::size_t b = 0, n = code_size(); b < n; ++b, lut += 32) sum += std::uint32_t(lut[code[b] & 15]) + lut[16 + (code[b] >> 4)];
+    return from_sum(table, sum);
+}
+
+void PQ4Codec::distances(const std::vector<float>& table, const std::uint8_t* block, float* out) const {
+    std::uint32_t sums[kPq4Block];
+    kernels_.pq4_block(reinterpret_cast<const std::uint8_t*>(table.data() + 2), block, code_size(), sums);
+    for (std::size_t i = 0; i < kPq4Block; ++i) out[i] = from_sum(table, sums[i]);
 }
 
 // ---------------------------------------------------------------- half precision
@@ -424,7 +498,9 @@ void walsh_hadamard(float* x, std::size_t n) {
 }
 }  // namespace
 
-RaBitQCodec::RaBitQCodec(std::size_t dim, Metric metric) : VectorCodec(dim, metric), block_(largest_power_of_two(dim)) {
+RaBitQCodec::RaBitQCodec(std::size_t dim, Metric metric, CodecKind kind)
+    : VectorCodec(dim, metric), kind_(kind), bits_(kind == CodecKind::RaBitQ4 ? 4 : kind == CodecKind::RaBitQ2 ? 2 : 1), block_(largest_power_of_two(dim)) {
+    if (!is_rabitq(kind)) throw std::invalid_argument("RaBitQCodec: kind must be RaBitQ, RaBitQ2 or RaBitQ4");
     if (metric == Metric::L1) throw std::invalid_argument("RaBitQ estimates angles: it does not support Metric::L1");
 }
 
@@ -493,6 +569,40 @@ void RaBitQCodec::unrotate(std::vector<float>& x) const {
     }
 }
 
+// 2 or 4 bits: writes the grid point whose direction is closest to `u` (a unit vector),
+// and returns <x, u>. The point for a scale t rounds t * u to the grid; the best t is
+// searched around the one that suits normally distributed values, which a rotation gives.
+float RaBitQCodec::encode_values(const std::vector<float>& u, std::uint8_t* code) const {
+    const std::size_t d = dim();
+    const double half = double(1 << (bits_ - 1)), top = half - 1;
+    const double usual = std::sqrt(double(d)) / (bits_ == 4 ? 0.335 : 0.996);  // 1 / the best step for a normal distribution
+    double largest = 0;
+    for (const float x : u) largest = std::max(largest, std::fabs(double(x)));
+    double best = -1, scale = 0, alignment = 0;
+    const auto attempt = [&](double t) {
+        double dot = 0, square = 0;
+        for (std::size_t j = 0; j < d; ++j) {
+            const double a = std::fabs(double(u[j])), m = std::min(top, std::floor(t * a)) + 0.5;
+            dot += m * a;
+            square += m * m;
+        }
+        if (dot * dot > best * square) {  // the cosine, squared: greater
+            best = dot * dot / square;
+            scale = t;
+            alignment = dot;
+        }
+    };
+    attempt(half / largest * (1 - 1e-9));  // nothing cut off: best with few dimensions
+    for (int i = 0; i < 12; ++i) attempt(usual * (0.55 + 0.1 * i));
+    const std::size_t per_byte = 8 / bits_;
+    for (std::size_t j = 0; j < d; ++j) {
+        const auto m = static_cast<unsigned>(std::min(top, std::floor(scale * std::fabs(double(u[j])))));
+        const unsigned c = u[j] > 0 ? unsigned(half) + m : unsigned(half) - 1 - m;
+        code[j / per_byte] = static_cast<std::uint8_t>(code[j / per_byte] | (c << (bits_ * (j % per_byte))));
+    }
+    return static_cast<float>(alignment);
+}
+
 void RaBitQCodec::encode(std::span<const float> v, std::uint8_t* code) const {
     check_trained();
     check_size(v);
@@ -515,6 +625,11 @@ void RaBitQCodec::encode(std::span<const float> v, std::uint8_t* code) const {
     rotate(u);
     std::fill(code, code + bit_bytes(), std::uint8_t(0));
     double ip = 0;  // <x, u>: the bits as a unit vector against the unit residual
+    if (bits_ > 1) {
+        const float factors[2] = {static_cast<float>(std::min(norm, double(std::numeric_limits<float>::max()))), norm > 0 ? encode_values(u, code) : 1.0f};
+        std::memcpy(code + bit_bytes(), factors, sizeof factors);
+        return;
+    }
     if (norm > 0) {
         for (std::size_t j = 0; j < d; ++j) {
             if (u[j] > 0) code[j / 8] = static_cast<std::uint8_t>(code[j / 8] | (1u << (j % 8)));
@@ -536,6 +651,20 @@ void RaBitQCodec::decode(const std::uint8_t* code, std::span<float> out) const {
     thread_local std::vector<float> x;
     const std::size_t d = dim();
     x.resize(d);
+    if (bits_ > 1) {  // the same with a grid point x: c + |r| <x, u> / |x|^2 P^-1 x
+        double square = 0;
+        for (std::size_t j = 0; j < d; ++j) {
+            const double y = double(value(code, j)) - middle();
+            x[j] = static_cast<float>(y);
+            square += y * y;
+        }
+        const double scale = double(factors[1]) / square;
+        for (float& y : x) y = static_cast<float>(double(y) * scale);  // about a unit vector: no overflow below
+        unrotate(x);
+        for (std::size_t j = 0; j < d; ++j)
+            out[j] = static_cast<float>(std::clamp(double(centroid_[j]) + double(factors[0]) * double(x[j]), -double(std::numeric_limits<float>::max()), double(std::numeric_limits<float>::max())));
+        return;
+    }
     const float unit = 1.0f / std::sqrt(static_cast<float>(d));
     for (std::size_t j = 0; j < d; ++j) x[j] = ((code[j / 8] >> (j % 8)) & 1u) ? unit : -unit;
     unrotate(x);
@@ -566,7 +695,30 @@ void RaBitQCodec::prepare(std::span<const float> query, std::vector<float>& tabl
     double sum = 0;
     for (const float t : table) sum += t;
     const double kMax = double(std::numeric_limits<float>::max());  // beyond it: saturated, never infinity in the table
-    table.push_back(static_cast<float>(sum));
+    if (bits_ > 1) {
+        // The unit query in steps of 1/127 of its largest value, kept as bytes: a row for each
+        // position in a code byte (see CodeKernels::bits4_dot_i8). Then <u_q, middle>, the step,
+        // the query's length, and <c, q>.
+        float largest = 0;
+        for (const float t : table) largest = std::max(largest, std::fabs(t));
+        const double step = double(largest) / 127.0;
+        const std::size_t per_byte = 8 / bits_, plane = bit_bytes();
+        thread_local std::vector<std::int8_t> w;
+        w.assign((plane * per_byte + 3) / 4 * 4, 0);
+        double total = 0;
+        if (step > 0)
+            for (std::size_t j = 0; j < d; ++j) {
+                const double q = std::clamp(std::floor(double(table[j]) / step + 0.5), -127.0, 127.0);
+                w[j % per_byte * plane + j / per_byte] = static_cast<std::int8_t>(q);
+                total += q;
+            }
+        table.assign(w.size() / 4, 0.0f);
+        std::memcpy(table.data(), w.data(), w.size());
+        table.push_back(static_cast<float>(total * middle()));
+        table.push_back(static_cast<float>(step));
+    } else {
+        table.push_back(static_cast<float>(sum));
+    }
     table.push_back(static_cast<float>(std::min(norm, kMax)));
     table.push_back(static_cast<float>(std::clamp(cq, -kMax, kMax)));
 }
@@ -574,16 +726,28 @@ void RaBitQCodec::prepare(std::span<const float> query, std::vector<float>& tabl
 bool RaBitQCodec::valid_code(const std::uint8_t* code) const {
     float factors[2];
     std::memcpy(factors, code + bit_bytes(), sizeof factors);
-    return std::isfinite(factors[0]) && factors[0] >= 0.0f && std::isfinite(factors[1]) && factors[1] >= 0.0f && factors[1] <= 1.001f;
+    return std::isfinite(factors[0]) && factors[0] >= 0.0f && std::isfinite(factors[1]) && factors[1] >= 0.0f &&
+           factors[1] <= (bits_ == 1 ? 1.001 : std::max(1.0, 1.001 * middle() * std::sqrt(double(dim()))));
+}
+
+double RaBitQCodec::small_codes_dot(const std::vector<float>& table, const std::uint8_t* code) const {
+    const auto* w = reinterpret_cast<const std::int8_t*>(table.data());
+    const std::size_t plane = bit_bytes();
+    const auto dot = bits_ == 4 ? kernels_.bits4_dot_i8 : kernels_.bits2_dot_i8;
+    std::int64_t sum = 0;
+    for (std::size_t j = 0; j < plane; j += kSmallCodeRun) sum += dot(w + j, plane, code + j, std::min(kSmallCodeRun, plane - j));
+    const double centered = double(sum) - double(table[table.size() - 4]);  // <x, u_q> in steps of the query
+    return centered * double(table[table.size() - 3]);
 }
 
 float RaBitQCodec::distance(const std::vector<float>& table, const std::uint8_t* code) const {
     float factors[2];
     std::memcpy(factors, code + bit_bytes(), sizeof factors);
     const std::size_t d = dim();
-    const float sum = table[d], qnorm = table[d + 1], cq = table[d + 2];
+    const float sum = table[table.size() - 3], qnorm = table[table.size() - 2], cq = table[table.size() - 1];
     // <x, u_q> from the set bits: (2 * sum over set bits - sum over all) / sqrt(d).
-    const float xq = (2.0f * kernels_.bits_sum(table.data(), code, d) - sum) / std::sqrt(static_cast<float>(d));
+    const float xq = bits_ > 1 ? static_cast<float>(small_codes_dot(table, code))
+                               : (2.0f * kernels_.bits_sum(table.data(), code, d) - sum) / std::sqrt(static_cast<float>(d));
     // <u_o, u_q>, a cosine: clamped to its range. encode() never writes <x, u> = 0, but a
     // zeroed code could hold it: 0, not a division by zero (std::clamp passes NaN through).
     const float estimate = factors[1] > 0 ? std::clamp(xq / factors[1], -1.0f, 1.0f) : 0.0f;
@@ -604,7 +768,10 @@ std::unique_ptr<VectorCodec> make_codec(CodecKind kind, std::size_t dim, Metric 
         case CodecKind::PQ: return std::make_unique<PQCodec>(dim, metric, pq_subspaces);
         case CodecKind::F16:
         case CodecKind::BF16: return std::make_unique<HalfCodec>(kind, dim, metric);
-        case CodecKind::RaBitQ: return std::make_unique<RaBitQCodec>(dim, metric);
+        case CodecKind::RaBitQ:
+        case CodecKind::RaBitQ2:
+        case CodecKind::RaBitQ4: return std::make_unique<RaBitQCodec>(dim, metric, kind);
+        case CodecKind::PQ4: return std::make_unique<PQ4Codec>(dim, metric, pq_subspaces);
     }
     throw std::invalid_argument("unknown codec kind");  // GCOVR_EXCL_LINE: every enumerator is handled above
 }

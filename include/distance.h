@@ -101,6 +101,11 @@ void normalize(std::span<float> v);
 /// The kernels behind codec distances (codec.h): for SQ8 the sum over j of
 /// (t[j] - c[j] * s[j])^2 and of w[j] * c[j]; for binary codes the sum of w[j]
 /// over the set bits of c (bit j is c[j / 8] >> (j % 8)).
+/// The most bytes bits4_dot_i8 and bits2_dot_i8 take at once: 2 * 15 * 127 * 2^18 is under 2^31.
+inline constexpr std::size_t kSmallCodeRun = std::size_t(1) << 18;
+/// The codes one pq4_block call compares.
+inline constexpr std::size_t kPq4Block = 32;
+
 struct CodeKernels {
     float (*sq8_l2)(const float* t, const float* s, const std::uint8_t* c, std::size_t n);
     float (*sq8_dot)(const float* w, const std::uint8_t* c, std::size_t n);
@@ -118,6 +123,16 @@ struct CodeKernels {
     /// [-63, 63] (so pairs of products never saturate 16 bits). Exact: the same result
     /// on every instruction set.
     std::int32_t (*sq8_dot_i8)(const std::int8_t* w, const std::uint8_t* c, std::size_t n);
+    /// Codes of 4 or 2 bits a value, n bytes of them, times weights in [-127, 127] kept as one
+    /// row per position in the byte ("plane"): the sum of w[p * plane + i] * (value p of c[i],
+    /// the lowest bits first). Exact; the caller keeps n within what 32 bits can sum
+    /// (kSmallCodeRun).
+    std::int32_t (*bits4_dot_i8)(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n);
+    std::int32_t (*bits2_dot_i8)(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n);
+    /// PQ4 fast scan: 32 codes at once. `block` holds byte 0 of the 32 codes, then byte 1, ...
+    /// (n bytes a code); each byte is two table positions, the low one first, and `lut` has 16
+    /// bytes for each position. Writes the 32 sums of the bytes looked up. Exact.
+    void (*pq4_block)(const std::uint8_t* lut, const std::uint8_t* block, std::size_t n, std::uint32_t* sums);
     /// Both sides float16 (a query rounded to float16 as well): squared L2 and dot product.
     /// nullptr unless the CPU computes in float16 (Isa::Avx512Fp16, Isa::NeonFp16), where
     /// they are faster than f16_l2 and f16_dot; there is no other reason to use them. On

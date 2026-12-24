@@ -8,6 +8,7 @@
 #include "kmeans.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <unordered_set>
 
@@ -85,10 +86,11 @@ void FlatIndex::add_vector(std::span<const float> original) {
             if (codes_.capacity() < needed) codes_.reserve(std::max(needed, codes_.capacity() + codes_.capacity() / 2));
             codes_.resize(needed);
         }
+        if (codec_->kind() == CodecKind::PQ4) blocks_.reserve_row(codec_->code_size());
     }
     vectors_.add(scratch_.values());
     if (!originals_) {
-        if (coded) codec_->encode(scratch_.values(), codes_.data() + (vectors_.size() - 1) * codec_->code_size());
+        if (coded) write_code(static_cast<NodeId>(vectors_.size() - 1), scratch_.values());
         if (ivf_trained()) ivf_append(static_cast<NodeId>(vectors_.size() - 1), list);
         return;
     }
@@ -98,7 +100,7 @@ void FlatIndex::add_vector(std::span<const float> original) {
         vectors_.undo_last_add();
         throw;
     }
-    if (coded) codec_->encode(scratch_.values(), codes_.data() + (vectors_.size() - 1) * codec_->code_size());
+    if (coded) write_code(static_cast<NodeId>(vectors_.size() - 1), scratch_.values());
     if (ivf_trained()) ivf_append(static_cast<NodeId>(vectors_.size() - 1), list);
 }
 
@@ -163,6 +165,9 @@ void FlatIndex::train_codec_unlocked() {
     trained->train(sample);
     std::vector<std::uint8_t> codes(n * trained->code_size());
     for (NodeId r = 0; r < n; ++r) trained->encode(stored_copy(r), codes.data() + std::size_t(r) * trained->code_size());
+    Pq4Blocks blocks;
+    if (trained->kind() == CodecKind::PQ4) blocks.assign(codes.data(), n, trained->code_size());
+    blocks_ = std::move(blocks);
     codec_ = std::move(trained);  // commit: moves only, and freeing memory
     codes_ = std::move(codes);
     if (!quant_.keep_full_vectors) vectors_.drop_values();  // keep only codes from now on
@@ -457,11 +462,13 @@ bool FlatIndex::remove_unlocked(std::uint64_t id) {
         if (codec_ && codec_->trained())
             std::copy_n(codes_.data() + std::size_t(last) * codec_->code_size(), codec_->code_size(),
                         codes_.data() + std::size_t(*node) * codec_->code_size());
+        if (blocks_.rows() > 0) blocks_.set(*node, codes_.data() + std::size_t(last) * codec_->code_size(), codec_->code_size());
         ids_.move_slot(last, *node);
         metadata_.move_row(last, *node);
     } else {
         metadata_.clear(last);
     }
+    if (blocks_.rows() > 0) blocks_.drop_last();
     if (ivf_trained()) {
         if (last == *node) ivf_detach(*node);
         list_of_.pop_back();
@@ -616,7 +623,7 @@ bool FlatIndex::replace(std::uint64_t id, std::span<const float> vector, const M
         pos_[*node] = static_cast<std::uint32_t>(lists_[new_list].size() - 1);
     }
     if (originals_) originals_->overwrite(*node, vector);
-    if (codec_ && codec_->trained()) codec_->encode(scratch_.values(), codes_.data() + std::size_t(*node) * codec_->code_size());
+    if (codec_ && codec_->trained()) write_code(*node, scratch_.values());
     ++updates_since_upkeep_;
     return true;
 }
@@ -685,7 +692,26 @@ std::vector<SearchResult> FlatIndex::scan(const float* query, std::size_t k, con
                 rest.filter = nullptr;
                 check = &rest;
             }
-            for (NodeId node = 0; node < count && !stop; ++node) {
+            if (coded && codec_->kind() == CodecKind::PQ4 && blocks_.rows() == count) {  // 32 codes at a time, the same distances
+                const auto& pq4 = static_cast<const PQ4Codec&>(*codec_);
+                const std::size_t size = pq4.code_size();
+                float distance[kPq4Block];
+                for (std::size_t first = 0; first < count && !stop; first += kPq4Block) {
+                    const std::size_t rows = std::min(kPq4Block, count - first);
+                    std::uint32_t take = 0;
+                    for (std::size_t i = 0; i < rows; ++i)
+                        if ((match.empty() || match[first + i]) && (!rest.filtered() || rest(static_cast<NodeId>(first + i)))) take |= std::uint32_t(1) << i;
+                    visited += rows;
+                    if ((visited & 255) == 0 && detail::search_should_stop()) stop = true;
+                    if (take == 0) continue;
+                    pq4.distances(table, blocks_.block(first / kPq4Block, size), distance);
+                    for (; take != 0; take &= take - 1) {
+                        const auto i = static_cast<std::size_t>(std::countr_zero(take));
+                        ++matches;
+                        top.push({distance[i], static_cast<NodeId>(first + i)});
+                    }
+                }
+            } else for (NodeId node = 0; node < count && !stop; ++node) {
                 if (!match.empty() && !match[node]) {  // not matching: counted as visited, as before
                     if ((++visited & 255) == 0 && detail::search_should_stop()) stop = true;
                     continue;

@@ -597,6 +597,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load_mapped_layout(std::istream& in, bool 
     if (index->originals_) index->originals_->own();
     index->ids_.own();
     index->codes_.own();
+    index->make_blocks();
     index->mapped_.reset();
     index->lock_.set_read_only(false);
     return index;

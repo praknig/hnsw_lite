@@ -407,6 +407,16 @@ private:
     QuantizationParams quant_;
     std::unique_ptr<VectorCodec> codec_;  // null without quantization
     Buffer<std::uint8_t> codes_;          // trained: code_size() bytes per row (at least as many rows as stored)
+    Pq4Blocks blocks_;                    // PQ4, trained: the same codes 32 rows to a block (none after open_mmap())
+    /// Encodes the prepared vector as row `node`, for which there is room (reserve_code()).
+    void write_code(NodeId node, std::span<const float> v) {
+        std::uint8_t* const c = codes_.data() + std::size_t(node) * codec_->code_size();
+        codec_->encode(v, c);
+        if (codec_->kind() == CodecKind::PQ4) blocks_.set(node, c, codec_->code_size());
+    }
+    void make_blocks() {  // after the codes were set some other way
+        if (codec_ && codec_->kind() == CodecKind::PQ4 && codec_->trained()) blocks_.assign(codes_.data(), vectors_.size(), codec_->code_size());
+    }
     IvfParams ivf_;
     std::vector<float> centroids_;               // trained: lists x stride, padded with zeros
     std::vector<std::vector<NodeId>> lists_;     // trained: the rows of each list

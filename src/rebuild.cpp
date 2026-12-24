@@ -264,8 +264,11 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
                 new_lists[list].push_back(row);
             }
         }
+        Pq4Blocks new_blocks;
+        if (codec && codec->kind() == CodecKind::PQ4) new_blocks.assign(new_codes.data(), live_, cs);
         // Commit: moves only, nothing can throw.
         if (codec) {
+            blocks_ = std::move(new_blocks);
             codec_ = std::move(codec);
             codes_ = std::move(new_codes);
             st.codec_retrained = true;

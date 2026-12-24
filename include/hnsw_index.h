@@ -74,6 +74,12 @@ struct HnswParams {
     bool repair_on_remove = true;
     /// Compact storage of vectors (codecs), with re-ranking at full precision.
     QuantizationParams quantization;
+    /// Keep each vector's level-0 links right after it in memory, instead of in a table of
+    /// their own: a search that has read a vector and goes on to its links finds them on the
+    /// same page. The results are the same; whether it is faster depends on the vectors and
+    /// the machine (see docs/performance.md). Only how memory is laid out: not saved with the index
+    /// (see HnswIndex::colocate_links()). Not with a codec, whose searches read codes.
+    bool colocate_links = false;
 };
 
 namespace testing {
@@ -434,6 +440,11 @@ public:
         const ChangeLog::Scope logged(log_, log_.begin(walop::kSetPlanner, [&] { return walop::encode_planner(p); }));
         planner_ = p;
     }
+    /// Changes HnswParams::colocate_links, rearranging memory (which holds both arrangements
+    /// meanwhile): for an index that was loaded. All-or-nothing. Throws std::logic_error with
+    /// a codec, and on an index opened with open_mmap().
+    void colocate_links(bool on);
+
     /// A copy, so it is safe to call while other threads change the settings.
     PlannerParams planner_params() const {
         const auto guard = lock_.read();

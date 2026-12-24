@@ -657,7 +657,7 @@ TEST(codec, q0_22_rabitq_edges) {
         std::vector<float> wrong(3);
         CHECK_THROWS_AS(std::invalid_argument, r.decode(c4.data(), wrong));
         QuantizationParams beyond;
-        beyond.codec = static_cast<CodecKind>(static_cast<int>(CodecKind::RaBitQ) + 1);
+        beyond.codec = static_cast<CodecKind>(static_cast<int>(kLastCodec) + 1);
         CHECK_THROWS_AS(std::invalid_argument, validate(beyond));
         SQ8Codec s8(4, Metric::InnerProduct);
         s8.train(std::vector<float>{1, 2, 3, 4, -1, 0, 2, 1});

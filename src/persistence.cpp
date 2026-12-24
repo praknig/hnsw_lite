@@ -331,6 +331,7 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in, const LoadOptions& 
             index->quant_ = c.params;
             index->codec_ = std::move(c.codec);
             index->codes_ = std::move(c.codes);
+            index->make_blocks();
         }
         // Codes only: there must be codes, and only when full vectors are not kept.
         if (!values && (!index->codec_ || !index->codec_->trained() || index->quant_.keep_full_vectors))

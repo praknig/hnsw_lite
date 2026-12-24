@@ -90,7 +90,12 @@ inline void check_codes(const VectorCodec& codec, const std::uint8_t* codes, std
         for (std::size_t i = 0; i < slots * size; ++i)
             if (codes[i] >= k) throw FormatError("a code refers to a centroid that does not exist");
     }
-    if (codec.kind() == CodecKind::RaBitQ) {  // its two numbers: NaN, infinity or impossible values would break distances
+    if (codec.kind() == CodecKind::PQ4) {
+        const auto& q = static_cast<const PQ4Codec&>(codec);
+        for (std::size_t s = 0; s < slots; ++s)
+            if (!q.valid_code(codes + s * size)) throw FormatError("a code refers to a centroid that does not exist");
+    }
+    if (is_rabitq(codec.kind())) {  // its two numbers: NaN, infinity or impossible values would break distances
         const auto& q = static_cast<const RaBitQCodec&>(codec);
         for (std::size_t s = 0; s < slots; ++s)
             if (!q.valid_code(codes + s * size)) throw FormatError("a RaBitQ code holds an impossible length or alignment");
@@ -111,7 +116,7 @@ struct LoadedCodec {
 inline LoadedCodec read_codec(Reader& r, std::size_t dim, Metric metric, std::size_t slots) {
     LoadedCodec c;
     const auto kind = r.get<std::uint8_t>();
-    if (kind > static_cast<std::uint8_t>(CodecKind::RaBitQ)) throw FormatError("unknown codec");
+    if (kind > static_cast<std::uint8_t>(kLastCodec)) throw FormatError("unknown codec");
     c.params.codec = static_cast<CodecKind>(kind);
     c.params.train_after = static_cast<std::size_t>(r.get<std::uint64_t>());
     const auto rerank = r.get<std::uint8_t>();

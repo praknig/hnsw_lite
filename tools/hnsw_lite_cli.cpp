@@ -69,6 +69,9 @@ const char* codec_name(CodecKind c) {
         case CodecKind::PQ: return "PQ";
         case CodecKind::F16: return "float16";
         case CodecKind::BF16: return "bfloat16";
+        case CodecKind::RaBitQ2: return "RaBitQ, 2 bits";
+        case CodecKind::RaBitQ4: return "RaBitQ, 4 bits";
+        case CodecKind::PQ4: return "PQ4";
         default: return "RaBitQ";
     }
 }
