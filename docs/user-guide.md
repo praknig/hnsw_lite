@@ -1055,7 +1055,7 @@ Between SQ8's 8 bits and binary's one:
 
 | Codec | Size against floats | Notes |
 |---|---|---|
-| `CodecKind::RaBitQ2`, `RaBitQ4` | 16 and 8 times smaller | Recall@10 of 4-bit codes on 96-dimensional clustered data: 1.00 re-ranked, 0.90 from the codes alone |
+| `CodecKind::RaBitQ2`, `RaBitQ4` | 16 and 8 times smaller | Recall@10 of 4-bit codes, re-ranked: 0.98 to 1.00. From the codes alone: 0.93 to 0.95 on vectors like embeddings, 0.66 to 0.90 on synthetic ones with noise in every dimension ([measurements](performance.md)) |
 | `CodecKind::PQ4` | 16 times smaller by default | Product quantization with 16 centroids a part. A `FlatIndex` without lists scans 32 codes at once (3 times faster than one at a time, the same results) |
 
 They are used as the [other codecs](#binary-quantization) are: set `quantization.codec`, and keep re-ranking on unless memory matters more than recall.

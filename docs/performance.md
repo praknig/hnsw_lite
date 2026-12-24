@@ -182,7 +182,7 @@ A whole search gains less, as graph traversal and memory access take the rest of
 | RaBitQ2 (2 bits) | 16x | 0.71 / 0.81 / 0.83 | 0.49 / 0.47 / 0.48 |
 | RaBitQ (1 bit) | 32x | 0.53 / 0.66 / 0.71 | 0.27 / 0.28 / 0.30 |
 
-With re-ranking (the default, which keeps the float vectors), RaBitQ4 found 99.8% to 100% on data where its codes alone found 90%.
+With re-ranking (the default, which keeps the float vectors), RaBitQ4 found 98% to 100% on every kind of data tried. The hardest for codes alone were tight clusters with noise in every dimension: there RaBitQ4 found 66% to 73% (12 datasets of 4,000 vectors, 96 dimensions).
 
 ### Inverted file (IVF)
 

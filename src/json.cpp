@@ -29,8 +29,8 @@ constexpr int kMaxDepth = 512;
 /// The digits of a finite `v`, enough to tell it from its neighbors.
 template <class T>
 std::string shortest(T v) {
-    char buf[48];
 #if defined(__cpp_lib_to_chars)
+    char buf[48];
     const auto r = std::to_chars(buf, buf + sizeof buf, v);
     return std::string(buf, r.ptr);
 #else  // a standard library without to_chars for doubles

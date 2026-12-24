@@ -469,7 +469,14 @@ TEST(mapped, mm11_cancelled_or_out_of_memory) {
     CHECK(sweep_allocation_failures([&] { (void)HnswIndex::open_mmap(path, trusting()); }, [] {}) > 0);
     CHECK(sweep_allocation_failures([&] { (void)HnswIndex::load(path); }, [] {}) > 0);
     std::string again;
-    CHECK(sweep_allocation_failures([&] { again = mapped_bytes(h); }, [] {}) > 0);
+    const auto save_again = [&] {
+        try {
+            again = mapped_bytes(h);
+        } catch (const std::ios_base::failure&) {
+            throw std::bad_alloc();  // how libc++'s string streams report running out of memory
+        }
+    };
+    CHECK(sweep_allocation_failures(save_again, [] {}) > 0);
     CHECK(again == bytes);
     std::filesystem::remove(path);
 }
