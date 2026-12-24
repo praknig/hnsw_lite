@@ -423,12 +423,50 @@ struct SearchOptions {
     std::optional<std::chrono::steady_clock::time_point> deadline;
     /// Stop when another thread sets this to true; same behavior as a deadline.
     const std::atomic<bool>* cancel = nullptr;
+    /// HnswIndex: choose `ef` so that searches find this share of the true nearest k on
+    /// average, more than 0 and at most 1 (0.95, say); the `ef` given is then ignored. How
+    /// much each ef finds is measured on the index itself, once per k, by the first search
+    /// that asks (some hundred trial searches; HnswIndex::tune_ef() does it ahead, and with
+    /// your own queries) and again when the index has doubled or halved. 1: an exact scan.
+    /// FlatIndex is exact without this, and refuses it with an inverted file, as DiskIndex
+    /// does (std::invalid_argument).
+    std::optional<double> target_recall;
     /// Opt-in re-scoring by metadata (recency decay, confidence, boosts); results
     /// then carry SearchResult::score and are ordered by it. See ScoreModifiers.
     std::optional<ScoreModifiers> modifiers;
     /// Opt-in diversity (maximal marginal relevance), dense indexes: 1 keeps the
     /// ranking; lower values trade relevance for variety (see mmr_order). In [0, 1].
     std::optional<double> diversity;
+};
+
+/// What each beam width finds, measured by HnswIndex::tune_ef().
+struct EfCurve {
+    struct Point {
+        std::size_t ef;
+        double recall;  ///< the share of the true nearest k found, on average
+    };
+    std::size_t k = 0;
+    std::size_t vectors = 0;    ///< live vectors when it was measured
+    std::size_t queries = 0;    ///< how many it is an average of
+    bool exact_truth = true;    ///< false (large indexes): compared with a very wide search, not an exact scan
+    std::vector<Point> points;  ///< ef increasing, recall never decreasing; empty for an empty index
+    /// The smallest ef measured to reach `target`; the largest one measured if none did.
+    std::size_t ef_for(double target) const {
+        for (const Point& p : points)
+            if (p.recall >= target) return p.ef;
+        return points.empty() ? 1 : points.back().ef;
+    }
+};
+
+/// Settings of HnswIndex::tune_ef().
+struct TuneOptions {
+    /// Trial queries made up from the index when none are given: points halfway between a
+    /// stored vector and one of its neighbors in the graph (at least 1).
+    std::size_t sample = 100;
+    std::uint64_t seed = 1;
+    /// Compare with an exact scan when it takes at most this many distances in all; beyond,
+    /// with a search of a very wide beam (at least 2000).
+    std::size_t max_exact_distances = 20'000'000;
 };
 
 /// Thrown when a long operation (add_batch, compact, save) is cancelled or

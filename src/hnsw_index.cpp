@@ -10,6 +10,7 @@
  */
 #include <unordered_set>
 #include <mutex>
+#include <random>
 #include "scoring.h"
 #include "hnsw_index.h"
 #include "kmeans.h"
@@ -2090,7 +2091,8 @@ std::vector<SearchResult> HnswIndex::search(std::span<const float> query, std::s
     std::vector<NodeId> rows;
     restrict_to(options, rows, eligible);
     SearchStats stats;
-    auto results = search_impl(q.data(), k, ef, eligible, options.strategy,
+    const auto [beam, strategy] = effort(options, k, ef);
+    auto results = search_impl(q.data(), k, beam, eligible, strategy,
                                options.planner ? *options.planner : planner_, stats);
     if (options.stats) *options.stats = stats;
     return results;
@@ -2329,6 +2331,118 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     return results;
 }
 
+EfCurve HnswIndex::tune_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const {
+    if (k == 0) throw std::invalid_argument("tune_ef: k must be at least 1");
+    if (options.sample == 0) throw std::invalid_argument("TuneOptions::sample must be at least 1");
+    const auto guard = lock_.read();
+    if (!queries.empty()) (void)validate_batch(queries, dim(), metric_);
+    const std::lock_guard<std::mutex> one_at_a_time(curves_mutex_);
+    EfCurve curve = measure_ef(k, queries, options);
+    if (curve.points.empty()) curves_.erase(k);
+    else curves_[k] = curve;
+    return curve;
+}
+
+std::pair<std::size_t, Strategy> HnswIndex::effort(const SearchOptions& options, std::size_t k, std::size_t ef) const {
+    if (!options.target_recall) return {ef, options.strategy};
+    const double target = *options.target_recall;
+    if (!(target > 0.0 && target <= 1.0)) throw std::invalid_argument("SearchOptions::target_recall must be more than 0 and at most 1");
+    if (target == 1.0 && options.strategy == Strategy::Auto) return {ef, Strategy::ForceExact};
+    if (k == 0 || live_ == 0 || options.strategy == Strategy::ForceExact || options.among) return {ef, options.strategy};
+    k = std::min(k, live_);
+    const std::lock_guard<std::mutex> one_at_a_time(curves_mutex_);
+    auto it = curves_.find(k);
+    const bool stale = it != curves_.end() && (live_ / 2 > it->second.vectors || live_ < it->second.vectors / 2);
+    if (it == curves_.end() || stale) {
+        EfCurve curve = measure_ef(k, {}, TuneOptions{});
+        if (curves_.size() >= 64) curves_.clear();  // a different k with every search: keep only the latest
+        it = curves_.insert_or_assign(k, std::move(curve)).first;
+    }
+    return {it->second.ef_for(target), options.strategy};
+}
+
+EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const {
+    EfCurve curve;
+    curve.k = k;
+    curve.vectors = live_;
+    if (live_ == 0) return curve;
+    k = std::min(k, live_);
+    const detail::SearchStopScope no_limit(SearchOptions{}, nullptr);  // not the deadline of the search that asked
+    const CodeQueryScope own_query(nullptr);                            // nor its query (when called within one)
+    std::vector<PreparedVector> trials;
+    if (!queries.empty()) {
+        for (std::size_t i = 0; i < queries.size() / dim(); ++i) {
+            trials.emplace_back(indexed_dim());
+            prepare_truncated(trials.back(), queries.subspan(i * dim(), dim()), dim(), metric_);
+        }
+    } else {
+        std::vector<NodeId> nodes;
+        nodes.reserve(live_);
+        for (NodeId n = 0; n < storage_.size(); ++n)
+            if (!storage_.ids().is_deleted(n)) nodes.push_back(n);
+        std::mt19937_64 rng(options.seed);  // its raw output: the same on every platform
+        const std::size_t take = std::min(options.sample, nodes.size());
+        for (std::size_t i = 0; i < take; ++i) {
+            std::swap(nodes[i], nodes[i + std::size_t(rng() % (nodes.size() - i))]);  // a partial shuffle
+            std::vector<float> v = stored_copy(nodes[i]);
+            std::vector<NodeId> near;
+            for (const NodeId other : storage_.graph().links(nodes[i], 0)) {
+                if (other == kEmpty) break;
+                if (!storage_.ids().is_deleted(other)) near.push_back(other);
+            }
+            if (!near.empty()) {
+                const std::vector<float> w = stored_copy(near[std::size_t(rng() % near.size())]);
+                for (std::size_t j = 0; j < v.size(); ++j) {
+                    if (metric_ == Metric::Hamming) {  // packed bits: each from one of the two (the exponent is the same in both)
+                        const auto a = std::bit_cast<std::uint32_t>(v[j]), b = std::bit_cast<std::uint32_t>(w[j]);
+                        const auto mask = static_cast<std::uint32_t>(rng());
+                        v[j] = std::bit_cast<float>((a & mask) | (b & ~mask));
+                    } else {
+                        v[j] = 0.5f * v[j] + 0.5f * w[j];
+                    }
+                }
+            }
+            trials.emplace_back(indexed_dim());
+            trials.back().prepare(v, metric_);  // (packed bits are copied as they are)
+        }
+    }
+    curve.queries = trials.size();
+
+    // The true nearest: an exact scan at full precision where that is affordable. An index
+    // that keeps only codes is compared with a scan of those: the same distances.
+    const std::size_t n = storage_.size();
+    const Eligibility live{&storage_.ids(), nullptr, nullptr};
+    curve.exact_truth = trials.size() <= options.max_exact_distances / live_;
+    const std::size_t widest = std::min(n, std::max<std::size_t>(saturating_mul(20, k), 1000));
+    std::vector<std::vector<SearchResult>> truth(trials.size());
+    for (std::size_t t = 0; t < trials.size(); ++t) {
+        const float* q = trials[t].data();
+        SearchStats ignored;
+        if (!curve.exact_truth) {
+            truth[t] = search_impl(q, k, saturating_mul(2, widest), live, Strategy::ForceGraph, planner_, ignored);
+        } else if (codes_only()) {
+            truth[t] = search_impl(q, k, k, live, Strategy::ForceExact, planner_, ignored);
+        } else {
+            for (const Candidate& c : exact_scan(q, k, live, ignored)) truth[t].push_back({storage_.ids().external(c.id), c.distance});
+        }
+    }
+    double reached = 0;
+    for (std::size_t ef = k;;) {
+        std::size_t hits = 0, wanted = 0;
+        for (std::size_t t = 0; t < trials.size(); ++t) {
+            SearchStats ignored;
+            const auto found = search_impl(trials[t].data(), k, ef, live, Strategy::ForceGraph, planner_, ignored);
+            wanted += truth[t].size();
+            for (const SearchResult& r : found)  // as near as the k-th nearest: right, whichever of equals it is
+                hits += r.distance <= truth[t].back().distance;
+        }
+        reached = std::max(reached, std::min(1.0, double(hits) / double(wanted)));
+        curve.points.push_back({ef, reached});
+        if (ef >= widest || reached >= 0.9999) return curve;
+        ef = std::min(widest, ef + std::max<std::size_t>(1, ef / 4));
+    }
+}
+
 std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                std::size_t ef, std::size_t threads,
                                                                const SearchOptions& options) const {
@@ -2347,6 +2461,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
                                      eligible.exclude, batch_bits);
         eligible.filter_bits = batch_bits.data();
     }
+    const std::pair<std::size_t, Strategy> how = effort(options, k, ef);  // (a pair: Clang 15 cannot capture structured bindings)
     std::atomic<bool> any_stopped{false};
     std::atomic<std::size_t> next{0};
     auto worker_loop = [&](std::size_t) {
@@ -2362,7 +2477,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
             } note{stop, any_stopped};
             prepare_truncated(q, queries.subspan(i * dim(), dim()), dim(), metric_);
             SearchStats stats;
-            results[i] = search_impl(q.data(), k, ef, eligible, options.strategy, params, stats, &(*visited));
+            results[i] = search_impl(q.data(), k, how.first, eligible, how.second, params, stats, &(*visited));
         }
     };
     if (threads == 1 || nq <= 1) {

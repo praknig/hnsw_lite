@@ -14,6 +14,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 - **RaBitQ with 2 and 4 bits per dimension** (`CodecKind::RaBitQ2`, `RaBitQ4`): 16 and 8 times smaller than floats. Recall@10 of 4-bit codes on 96-dimensional clustered data: 1.00 re-ranked, 0.90 from the codes alone. Their distances are sums of integers, the same on every CPU.
 - **PQ4** (`CodecKind::PQ4`): product quantization with 16 centroids a part, 16 times smaller than floats by default. A `FlatIndex` without lists scans 32 codes at once with shuffle instructions (3 times faster than one at a time, same results), keeping its codes a second time in that order.
 - **`HnswParams::colocate_links`** and `HnswIndex::colocate_links()`: keep each vector's level-0 links right after it in memory. Same results; no difference in speed was measured on our test machine, so it is off by default and there to be measured on yours.
+- **`SearchOptions::target_recall`** (`HnswIndex`): ask for a share of the true nearest neighbors instead of an `ef`. The index measures what each `ef` finds, once per `k`, and again when it has doubled or halved. `HnswIndex::tune_ef()` does it ahead of time and with your own queries, and returns the curve. 1.0 is an exact scan.
 
 ### Fixed
 

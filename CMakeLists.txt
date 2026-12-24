@@ -171,7 +171,7 @@ if(HNSW_LITE_BUILD_TESTS)
           add_batch bulk records control codec sq8 matryoshka lean review codes_only
           binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
           collection maintenance presets acorn reorder scoring features half facets
-          stress e2e metrics mapped layout small_codes)
+          stress e2e metrics mapped layout small_codes tuning)
   list(TRANSFORM HNSW_LITE_TEST_GROUPS REPLACE "(.+)" "tests/comprehensive/test_\\1.cpp" OUTPUT_VARIABLE HNSW_LITE_TEST_FILES)
   add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
   target_precompile_headers(test_comprehensive PRIVATE tests/comprehensive/helpers.h)  # every file starts with it

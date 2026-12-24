@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <utility>
+#include <map>
 #include <mutex>
 #include <string>
 #include <random>
@@ -440,6 +442,15 @@ public:
         const ChangeLog::Scope logged(log_, log_.begin(walop::kSetPlanner, [&] { return walop::encode_planner(p); }));
         planner_ = p;
     }
+    /// Measures how many of the true nearest `k` each beam width finds, and keeps the result
+    /// for searches with SearchOptions::target_recall. `queries` (whole vectors, one after
+    /// another) should be like those you will search with: real queries often lie further
+    /// from the stored vectors than vectors made up from the index, and then need a larger
+    /// ef. None: made up (see TuneOptions). Deterministic. Searches and changes may go on
+    /// meanwhile (a change waits). The result is not saved with the index. Throws
+    /// std::invalid_argument for k = 0 or malformed queries.
+    EfCurve tune_ef(std::size_t k, std::span<const float> queries = {}, const TuneOptions& options = {}) const;
+
     /// Changes HnswParams::colocate_links, rearranging memory (which holds both arrangements
     /// meanwhile): for an index that was loaded. All-or-nothing. Throws std::logic_error with
     /// a codec, and on an index opened with open_mmap().
@@ -872,6 +883,11 @@ private:
     UpkeepStats upkeep_unlocked(const UpkeepOptions& upkeep_options, const OperationOptions& options);  // likewise
     MetadataStore metadata_;
     PlannerParams planner_;
+    mutable std::mutex curves_mutex_;               // held while measuring: others wait for the result
+    mutable std::map<std::size_t, EfCurve> curves_;  // by k (see tune_ef)
+    EfCurve measure_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const;
+    /// The ef and strategy a search uses, given SearchOptions::target_recall.
+    std::pair<std::size_t, Strategy> effort(const SearchOptions& options, std::size_t k, std::size_t ef) const;
     mutable VisitedListPool visited_pool_;
     mutable SharedPool pool_;
     IndexLock lock_;  // reads share it, changes take it alone (see IndexLock)
