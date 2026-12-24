@@ -12,7 +12,7 @@ The Python package has its own pytest suite in `python/tests` (51 tests: convers
 
 ### The comprehensive suite
 
-`tests/test_comprehensive.cpp` contains **every test scenario in one program: 978 individually named tests** in 51 groups, with a built-in runner. It needs no external test framework.
+`tests/comprehensive/` holds **every test scenario in one program, `test_comprehensive`: 978 individually named tests** in 51 groups, one source file per group (so they compile in parallel, and changing one rebuilds in seconds), with a built-in runner. It needs no external test framework.
 
 | Group | Tests | What it covers |
 |---|---|---|

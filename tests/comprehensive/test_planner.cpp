@@ -1,0 +1,389 @@
+/**
+ * @file test_planner.cpp
+ * @brief Tests of the group "planner" (run: test_comprehensive --group planner).
+ */
+#include "helpers.h"
+
+// ===========================================================================
+// Query planner (PL1-PL16)
+// ===========================================================================
+
+TEST(planner, pl01_sampled_selectivity_is_accurate) {
+    const MetaFixture& fx = meta_fixture();
+    for (int pct : {50, 20, 5}) {
+        SearchStats st;
+        SearchOptions o = with_filter(Filter::lt("bucket", pct));
+        o.stats = &st;
+        fx.hnsw->search(fx.queries[0], 10, 64, o);
+        CHECK(!st.exact_count && std::fabs(st.selectivity - pct / 100.0) < 0.08);
+    }
+}
+
+TEST(planner, pl02_payload_index_gives_exact_count) {
+    auto data = clustered(1000, 8, 4, 320);
+    HnswIndex h(8, Metric::L2, HnswParams{}, Schema::strict(search_fields()));
+    for (std::size_t i = 0; i < data.size(); ++i) h.add(i, data[i], meta_for(i));
+    h.create_payload_index("category");
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::eq("category", "music"));
+    o.stats = &st;
+    h.search(data[0], 10, 64, o);
+    CHECK(st.exact_count && st.estimated_matches == reference_ids(1000, Filter::eq("category", "music")).size());
+}
+
+TEST(planner, pl03_few_matches_use_exact_search) {
+    const MetaFixture& fx = meta_fixture();
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::lt("bucket", 5));  // ~150 matches
+    o.stats = &st;
+    fx.hnsw->search(fx.queries[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceExact && st.reason == PlanReason::MatchCount);
+}
+
+TEST(planner, pl04_small_fraction_uses_exact_search) {
+    const MetaFixture& fx = meta_fixture();
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::lt("bucket", 5));
+    o.planner = PlannerParams{10, 0.10, 256, 32.0};
+    o.stats = &st;
+    fx.hnsw->search(fx.queries[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceExact && st.reason == PlanReason::MatchFraction);
+}
+
+TEST(planner, pl05_otherwise_graph_with_wider_beam) {
+    const MetaFixture& fx = meta_fixture();
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::lt("bucket", 25));
+    o.planner = PlannerParams{10, 0.01, 256, 32.0};
+    o.planner->fallback_factor = 0;  // the decision itself (the exact fallback has its own test, pl20)
+    o.stats = &st;
+    fx.hnsw->search(fx.queries[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceGraph && st.reason == PlanReason::Graph);
+    CHECK(st.ef >= 64 * 3 && st.ef <= 64 * 32);  // about 64 / 0.25
+}
+
+TEST(planner, pl06_limits_are_inclusive) {
+    auto data = clustered(1000, 8, 4, 321);
+    HnswIndex h(8, Metric::L2, HnswParams{}, Schema::strict(search_fields()));
+    for (std::size_t i = 0; i < data.size(); ++i) h.add(i, data[i], meta_for(i));
+    h.create_payload_index("category");
+    const std::size_t n = reference_ids(1000, Filter::eq("category", "news")).size();
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::eq("category", "news"));
+    o.stats = &st;
+    o.planner = PlannerParams{n, 0.0, 256, 32.0};
+    h.search(data[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceExact && st.reason == PlanReason::MatchCount);
+    o.planner = PlannerParams{n - 1, 0.0, 256, 32.0};
+    h.search(data[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceGraph);
+    o.planner = PlannerParams{0, double(n) / 1000.0, 256, 32.0};
+    h.search(data[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceExact && st.reason == PlanReason::MatchFraction);
+}
+
+TEST(planner, pl07_per_query_overrides_index_settings) {
+    auto data = clustered(1000, 8, 4, 322);
+    HnswIndex h(8, Metric::L2);
+    for (std::size_t i = 0; i < data.size(); ++i) h.add(i, data[i], Metadata().set("b", std::int64_t(i % 10)));
+    h.set_planner_params(PlannerParams{0, 0.0, 256, 32.0});  // index: never exact
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::eq("b", 1));
+    o.stats = &st;
+    h.search(data[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceAcorn && st.reason == PlanReason::Acorn);  // a graph search: ACORN at 10% matching
+    o.planner = PlannerParams{5000, 0.5, 256, 32.0};  // query: always exact here
+    h.search(data[0], 10, 64, o);
+    CHECK(st.strategy == Strategy::ForceExact);
+}
+
+TEST(planner, pl08_forced_strategies) {
+    const MetaFixture& fx = meta_fixture();
+    for (Strategy s : {Strategy::ForceExact, Strategy::ForceGraph}) {
+        SearchStats st;
+        SearchOptions o = with_filter(Filter::lt("bucket", 30), s);
+        o.stats = &st;
+        const auto r = fx.hnsw->search(fx.queries[0], 10, 64, o);
+        CHECK(st.strategy == s && st.reason == PlanReason::Forced && r.size() == 10);
+        check_results(*fx.hnsw, r);
+    }
+}
+
+TEST(planner, pl09_exact_strategy_equals_flat) {
+    auto data = random_vectors(500, 8, 323);
+    for (Metric m : kMetrics) {
+        HnswIndex h(8, m, HnswParams{}, Schema::strict(search_fields()));
+        FlatIndex f(8, m, Schema::strict(search_fields()));
+        for (std::size_t i = 0; i < data.size(); ++i) {
+            h.add(i, data[i], meta_for(i));
+            f.add(i, data[i], meta_for(i));
+        }
+        const SearchOptions o = with_filter(Filter::ge("year", 2010), Strategy::ForceExact);
+        for (std::size_t i = 0; i < 10; ++i)
+            CHECK(same_results(tie_sorted(h.search(data[i], 10, 64, o)), tie_sorted(f.search(data[i], 10, o))));
+    }
+}
+
+TEST(planner, pl10_tiny_index_counts_every_vector) {
+    HnswIndex h(2, Metric::L2);
+    for (std::uint64_t i = 0; i < 100; ++i) h.add(i, std::vector<float>{float(i), 0}, Metadata().set("b", std::int64_t(i % 4)));
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::eq("b", 1));
+    o.stats = &st;
+    h.search(std::vector<float>{0, 0}, 5, 64, o);
+    CHECK(st.exact_count && st.estimated_matches == 25);
+}
+
+TEST(planner, pl11_empty_or_all_removed) {
+    HnswIndex h(2, Metric::L2);
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::eq("b", 1));
+    o.stats = &st;
+    CHECK(h.search(std::vector<float>{0, 0}, 5, 64, o).empty());
+    for (std::uint64_t i = 0; i < 20; ++i) h.add(i, std::vector<float>{float(i), 0}, Metadata().set("b", 1));
+    for (std::uint64_t i = 0; i < 20; ++i) h.remove(i);
+    CHECK(h.search(std::vector<float>{0, 0}, 5, 64, o).empty());
+}
+
+TEST(planner, pl12_predicate_selectivity_sampled) {
+    const MetaFixture& fx = meta_fixture();
+    SearchStats st;
+    SearchOptions o;
+    o.predicate = [](std::uint64_t id) { return id % 4 == 0; };
+    o.stats = &st;
+    fx.hnsw->search(fx.queries[0], 10, 64, o);
+    CHECK(!st.exact_count && std::fabs(st.selectivity - 0.25) < 0.08);
+}
+
+TEST(planner, pl13_planner_is_deterministic) {
+    const MetaFixture& fx = meta_fixture();
+    SearchStats a, b;
+    SearchOptions o = with_filter(Filter::lt("bucket", 40));
+    o.stats = &a;
+    const auto ra = fx.hnsw->search(fx.queries[1], 10, 64, o);
+    o.stats = &b;
+    const auto rb = fx.hnsw->search(fx.queries[1], 10, 64, o);
+    CHECK(same_results(ra, rb) && a.selectivity == b.selectivity && a.strategy == b.strategy && a.ef == b.ef);
+}
+
+TEST(planner, pl14_stats_are_consistent) {
+    const MetaFixture& fx = meta_fixture();
+    for (Strategy s : {Strategy::ForceExact, Strategy::ForceGraph}) {
+        SearchStats st;
+        SearchOptions o = with_filter(Filter::lt("bucket", 30), s);
+        o.stats = &st;
+        const auto r = fx.hnsw->search(fx.queries[2], 10, 64, o);
+        CHECK(st.distance_computations >= r.size() && st.nodes_visited > 0);
+    }
+    SearchStats flat;
+    SearchOptions o = with_filter(Filter::lt("bucket", 30));
+    o.stats = &flat;
+    fx.flat->search(fx.queries[2], 10, o);
+    CHECK(flat.reason == PlanReason::FlatIndex && flat.estimated_matches == 900 && flat.distance_computations == 900);
+}
+
+TEST(planner, pl15_invalid_settings_rejected) {
+    HnswIndex h(2, Metric::L2);
+    h.add(1, std::vector<float>{0, 0});
+    CHECK_THROWS_AS(std::invalid_argument, h.set_planner_params(PlannerParams{10, 1.5, 256, 32.0}));
+    CHECK_THROWS_AS(std::invalid_argument, h.set_planner_params(PlannerParams{10, double(kNaN), 256, 32.0}));
+    CHECK_THROWS_AS(std::invalid_argument, h.set_planner_params(PlannerParams{10, 0.1, 0, 32.0}));
+    CHECK_THROWS_AS(std::invalid_argument, h.set_planner_params(PlannerParams{10, 0.1, 256, 0.5}));
+    SearchOptions o;
+    o.planner = PlannerParams{10, -0.1, 256, 32.0};
+    CHECK_THROWS_AS(std::invalid_argument, h.search(std::vector<float>{0, 0}, 1, 64, o));
+}
+
+TEST(planner, pl16_auto_keeps_recall_across_selectivities) {
+    const MetaFixture& fx = meta_fixture();
+    for (int pct : {1, 2, 5, 10, 25, 50, 100}) {
+        const SearchOptions o = with_filter(Filter::lt("bucket", pct));
+        CHECK(filtered_recall(*fx.hnsw, *fx.flat, fx.queries, 10, 64, o) >= 0.90);
+        for (const auto& q : fx.queries)
+            for (const auto& r : fx.hnsw->search(q, 10, 64, o)) CHECK(int(r.id % 100) < pct);
+    }
+}
+
+TEST(planner, pl20_exact_fallback_bounds_correlated_filters) {
+    // A filter matching whole clusters: a graph search crosses much of the graph to find
+    // them. Past fallback_factor times the estimated matches in distances, the planner
+    // scans them exactly: the same results as exact search, reported as ExactFallback.
+    const std::size_t n = 6000, d = 16, clusters = 30;
+    std::mt19937 rng(2020);
+    std::normal_distribution<float> nd(0, 1);
+    std::vector<std::vector<float>> centers(clusters, std::vector<float>(d));
+    for (auto& c : centers) for (float& x : c) x = nd(rng) * 6;
+    HnswIndex h(d, Metric::L2);
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const std::size_t c = i % clusters;
+        std::vector<float> v(d);
+        for (std::size_t j = 0; j < d; ++j) v[j] = centers[c][j] + nd(rng);
+        h.add(i, v, Metadata().set("c", std::int64_t(c)));
+    }
+    const Filter f = Filter::lt("c", std::int64_t(3));  // 3 of 30 clusters: 10%, beyond exact search's limits
+    PlannerParams tight = h.planner_params();
+    tight.fallback_factor = 0.25;  // a budget of a quarter of the matches: the fallback happens reliably here
+    tight.acorn_below = 0;  // a graph search (ACORN counts only matching neighbors, staying within budget here)
+    tight.max_exact_matches = 0;  // 600 matches would otherwise be scanned exactly from the start
+    h.set_planner_params(tight);
+    std::size_t fell_back = 0, same = 0;
+    for (int qi = 0; qi < 40; ++qi) {
+        std::vector<float> q(d);
+        const auto& c = centers[10 + std::size_t(qi) % 20];  // queries far from the matching clusters
+        for (std::size_t j = 0; j < d; ++j) q[j] = c[j] + nd(rng);
+        SearchStats st;
+        SearchOptions o;
+        o.filter = f;
+        o.stats = &st;
+        const auto got = h.search(q, 10, 16, o);
+        SearchOptions e;
+        e.filter = f;
+        e.strategy = Strategy::ForceExact;
+        const auto truth = h.search(q, 10, 16, e);
+        if (st.reason == PlanReason::ExactFallback) {
+            ++fell_back;
+            bool equal = got.size() == truth.size() && st.strategy == Strategy::ForceExact;
+            for (std::size_t i = 0; equal && i < got.size(); ++i) equal = got[i].id == truth[i].id && got[i].distance == truth[i].distance;
+            same += equal;
+        }
+    }
+    std::printf("    %zu of 40 searches fell back to an exact scan\n", fell_back);
+    CHECK(fell_back > 0 && same == fell_back);
+    // Off, and never for a forced strategy.
+    PlannerParams off = h.planner_params();
+    off.fallback_factor = 0;
+    h.set_planner_params(off);
+    std::vector<float> q(centers[15]);
+    SearchStats st;
+    SearchOptions o;
+    o.filter = f;
+    o.stats = &st;
+    (void)h.search(q, 10, 64, o);
+    CHECK(st.reason != PlanReason::ExactFallback);
+    off.fallback_factor = 1.0;
+    h.set_planner_params(off);
+    o.strategy = Strategy::ForceGraph;
+    (void)h.search(q, 10, 64, o);
+    CHECK(st.reason == PlanReason::Forced && st.strategy == Strategy::ForceGraph);
+    for (const double bad : {-1.0, std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()}) {
+        PlannerParams p;
+        p.fallback_factor = bad;
+        CHECK_THROWS_AS(std::invalid_argument, validate(p));
+    }
+}
+
+TEST(planner, pl21_exact_fallback_from_acorn_and_with_codecs) {
+    // The fallback from an ACORN search, and from a graph search over SQ8 codes with
+    // re-ranking: both give exactly the exact search's results.
+    const std::size_t n = 3000, d = 16, clusters = 30;
+    std::mt19937 rng(2121);
+    std::normal_distribution<float> nd(0, 1);
+    std::vector<std::vector<float>> centers(clusters, std::vector<float>(d));
+    for (auto& c : centers) for (float& x : c) x = nd(rng) * 6;
+    std::vector<std::vector<float>> data(n, std::vector<float>(d));
+    for (std::size_t i = 0; i < n; ++i)
+        for (std::size_t j = 0; j < d; ++j) data[i][j] = centers[i % clusters][j] + nd(rng);
+    HnswParams coded;
+    coded.quantization.codec = CodecKind::SQ8;
+    coded.quantization.train_after = 500;  // re-ranking on, full vectors kept
+    for (const bool acorn : {true, false}) {
+        HnswIndex h(d, Metric::L2, acorn ? HnswParams{} : coded);
+        for (std::uint64_t i = 0; i < n; ++i) h.add(i, data[i], Metadata().set("c", std::int64_t(i % clusters)));
+        PlannerParams p = h.planner_params();
+        p.fallback_factor = 0.05;  // a tiny budget: the fallback happens
+        p.max_exact_matches = 0;
+        p.max_exact_fraction = 0;
+        p.acorn_below = acorn ? 1.0 : 0.0;  // ACORN for this filter, or the graph search
+        h.set_planner_params(p);
+        const Filter f = Filter::lt("c", std::int64_t(3));
+        std::size_t fell_back = 0, same = 0;
+        for (int qi = 0; qi < 20; ++qi) {
+            const auto& q = data[std::size_t(rng() % n)];
+            SearchStats st;
+            SearchOptions o;
+            o.filter = f;
+            o.stats = &st;
+            const auto got = h.search(q, 10, 16, o);
+            SearchOptions e;
+            e.filter = f;
+            e.strategy = Strategy::ForceExact;
+            const auto truth = h.search(q, 10, 16, e);
+            if (st.reason != PlanReason::ExactFallback) continue;
+            ++fell_back;
+            bool equal = got.size() == truth.size();
+            for (std::size_t i = 0; equal && i < got.size(); ++i) equal = got[i].id == truth[i].id;
+            same += equal;
+        }
+        CHECK(fell_back > 0 && same == fell_back);
+    }
+}
+
+TEST(planner, pl17_exact_counts_for_every_filter_kind) {
+    auto data = clustered(600, 8, 4, 390);
+    HnswIndex h(8, Metric::L2, HnswParams{}, Schema::strict(search_fields()));
+    for (std::size_t i = 0; i < data.size(); ++i) h.add(i, data[i], meta_for(i));
+    for (const char* field : {"category", "tags", "in_stock"}) h.create_payload_index(field);
+    auto count = [&](const Filter& flt) {
+        SearchStats st;
+        SearchOptions o = with_filter(flt);
+        o.stats = &st;
+        h.search(data[0], 5, 64, o);
+        return std::pair<bool, std::size_t>{st.exact_count && st.estimated_matches == reference_ids(600, flt).size(), st.exact_count};
+    };
+    for (const Filter& flt : {Filter::eq("category", "tech"), Filter::in("category", {"tech", "food"}),
+                              Filter::eq("in_stock", true), Filter::eq("in_stock", false), Filter::ne("in_stock", true),
+                              Filter::has_tag("tags", "c"), Filter::exists("year"), Filter::between("year", 2010, 2005)})
+        CHECK(count(flt).first);
+    HnswIndex plain(8, Metric::L2, HnswParams{}, Schema::strict(search_fields()));  // no payload index
+    for (std::size_t i = 0; i < data.size(); ++i) plain.add(i, data[i], meta_for(i));
+    SearchStats st;
+    SearchOptions o = with_filter(Filter::in("category", {"tech"}));
+    o.stats = &st;
+    plain.search(data[0], 5, 64, o);
+    CHECK(!st.exact_count && std::fabs(st.selectivity - 0.2) < 0.08);  // no payload index: sampled
+    CHECK(h.metadata().value_count(*h.metadata().find_field("category"), 999999) == 0);  // unknown value ID
+}
+
+TEST(planner, pl19_huge_multipliers_stay_defined) {
+    // Fuzzing found it: a multiplier can be finite yet huge (1e300 passes "finite and
+    // at least 1"), and ef x multiplier then exceeds size_t, whose conversion is
+    // undefined behavior. Beams are now clamped before converting. Every path: the
+    // planner's graph beam, ACORN's beam, and ACORN's fallback to the graph search.
+    auto data = clustered(1500, 8, 6, 4800);
+    HnswIndex h(8, Metric::L2);
+    for (std::uint64_t i = 0; i < 1500; ++i) h.add(i, data[i], Metadata().set("g", std::int64_t(i % 40)));
+    PlannerParams p;
+    p.max_ef_multiplier = 1e300;
+    p.acorn_ef_multiplier = 1e300;
+    h.set_planner_params(p);
+    bool ok = true;
+    for (const Strategy s : {Strategy::Auto, Strategy::ForceGraph, Strategy::ForceAcorn}) {
+        SearchOptions o;
+        o.filter = Filter::eq("g", std::int64_t(3));  // 2.5% of the vectors
+        o.strategy = s;
+        SearchStats st;
+        o.stats = &st;
+        const auto r = h.search(data[3], 10, 32, o);
+        ok = ok && r.size() == 10 && st.ef <= h.size();
+        for (const auto& x : r) ok = ok && x.id % 40 == 3;
+    }
+    CHECK(ok && clamped_count(1e300, 7) == 7 && clamped_count(-1, 7) == 0 && clamped_count(kNaN, 7) == 0 && clamped_count(3.9, 7) == 3);
+}
+
+TEST(planner, pl18_plan_search_directly) {
+    IdMap ids;
+    for (std::uint64_t i = 0; i < 1000; ++i) ids.add(i);
+    for (NodeId i = 0; i < 1000; ++i)
+        if (i % 50 != 0) ids.mark_deleted(i);  // 20 live slots out of 1,000
+    const Eligibility everything{&ids};
+    PlanDecision d = plan_search(1000, 0, everything, std::nullopt, 64, Strategy::Auto, PlannerParams{});
+    CHECK(d.strategy == Strategy::ForceExact && d.estimated_matches == 0);  // no live vectors
+    PlannerParams sparse{0, 0.0, 300, 32.0};  // sample size 300 > live: counted exactly
+    d = plan_search(1000, 20, everything, std::nullopt, 64, Strategy::Auto, sparse);
+    CHECK(d.exact_count && d.estimated_matches == 20);
+    PlannerParams tiny_sample{0, 0.0, 4, 32.0};  // sampling a mostly removed index
+    d = plan_search(1000, 20, everything, std::nullopt, 64, Strategy::Auto, tiny_sample);
+    CHECK(!d.exact_count && d.selectivity == 1.0 && d.strategy == Strategy::ForceGraph);
+    d = plan_search(1000, 20, everything, std::size_t(7), 64, Strategy::ForceGraph, PlannerParams{});
+    CHECK(d.reason == PlanReason::Forced && d.exact_count && d.estimated_matches == 7);
+}

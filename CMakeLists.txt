@@ -89,8 +89,7 @@ function(hnsw_lite_setup target)
     target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
   endif()
   # Windows object files (COFF) hold at most 65,279 sections unless built in the larger
-  # format: test_comprehensive.cpp, with every test in one file, exceeds it under MSVC
-  # (error C1128). Harmless for smaller files; MinGW's assembler has the same limit.
+  # format: a large test file can exceed it under MSVC (error C1128). Harmless for smaller files; MinGW's assembler has the same limit.
   if(MSVC)
     # Source files and string literals as UTF-8, as GCC and Clang read them: without it,
     # MSVC uses the system's code page, and literals such as the tests' "\u2019" or
@@ -113,14 +112,24 @@ hnsw_lite_setup(hnsw_lite)
 # ---------------------------------------------------------------------------
 if(HNSW_LITE_BUILD_TESTS)
   enable_testing()
-  # One test program containing every test. Each group is registered as its own
-  # CTest entry (its own process), e.g. "ctest -R comprehensive.hnsw".
-  add_executable(test_comprehensive tests/test_comprehensive.cpp)
+  # One test program containing every test. Each group has its own source file,
+  # tests/comprehensive/test_<group>.cpp, and is registered as its own CTest entry
+  # (its own process), e.g. "ctest -R comprehensive.hnsw". A new group: add its file
+  # and its name here.
+  set(HNSW_LITE_TEST_GROUPS
+          layer1 layer2 helpers flat hnsw robustness deletion concurrency metadata
+          filter planner payload batch range search_e2e update hardening persistence
+          add_batch bulk records control codec sq8 matryoshka lean review codes_only
+          binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
+          collection maintenance presets acorn reorder scoring features half facets
+          stress e2e)
+  list(TRANSFORM HNSW_LITE_TEST_GROUPS REPLACE "(.+)" "tests/comprehensive/test_\\1.cpp" OUTPUT_VARIABLE HNSW_LITE_TEST_FILES)
+  add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
+  target_precompile_headers(test_comprehensive PRIVATE tests/comprehensive/helpers.h)  # every file starts with it
   target_compile_definitions(test_comprehensive PRIVATE HNSW_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   target_link_libraries(test_comprehensive PRIVATE hnsw_lite)
   hnsw_lite_setup(test_comprehensive)
-  foreach(group layer1 layer2 helpers flat hnsw robustness deletion concurrency
-          metadata filter planner payload batch range search_e2e update hardening persistence add_batch bulk records control codec sq8 matryoshka lean review codes_only binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse collection maintenance presets acorn reorder scoring features half facets stress e2e)
+  foreach(group ${HNSW_LITE_TEST_GROUPS})
     # The heaviest groups run as several CTest entries (shards), so that a
     # parallel run (ctest -j) is not held up by one long group; they start first.
     set(shards 1)
