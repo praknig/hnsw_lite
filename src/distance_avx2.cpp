@@ -87,13 +87,23 @@ inline __m256 bytes8(const std::uint8_t* c) {  // 8 bytes, widened to 8 floats
 }  // namespace
 
 float sq8_l2_avx2(const float* t, const float* s, const std::uint8_t* c, std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 8 <= n; j += 8) {
-        const __m256 diff = _mm256_fnmadd_ps(bytes8(c + j), _mm256_loadu_ps(s + j), _mm256_loadu_ps(t + j));
-        acc = _mm256_fmadd_ps(diff, diff, acc);
+    for (; j + 32 <= n; j += 32) {
+        const __m256 d0 = _mm256_fnmadd_ps(bytes8(c + j), _mm256_loadu_ps(s + j), _mm256_loadu_ps(t + j));
+        const __m256 d1 = _mm256_fnmadd_ps(bytes8(c + j + 8), _mm256_loadu_ps(s + j + 8), _mm256_loadu_ps(t + j + 8));
+        const __m256 d2 = _mm256_fnmadd_ps(bytes8(c + j + 16), _mm256_loadu_ps(s + j + 16), _mm256_loadu_ps(t + j + 16));
+        const __m256 d3 = _mm256_fnmadd_ps(bytes8(c + j + 24), _mm256_loadu_ps(s + j + 24), _mm256_loadu_ps(t + j + 24));
+        a0 = _mm256_fmadd_ps(d0, d0, a0);
+        a1 = _mm256_fmadd_ps(d1, d1, a1);
+        a2 = _mm256_fmadd_ps(d2, d2, a2);
+        a3 = _mm256_fmadd_ps(d3, d3, a3);
     }
-    float sum = hsum(acc);
+    for (; j + 8 <= n; j += 8) {
+        const __m256 d = _mm256_fnmadd_ps(bytes8(c + j), _mm256_loadu_ps(s + j), _mm256_loadu_ps(t + j));
+        a0 = _mm256_fmadd_ps(d, d, a0);
+    }
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) {
         const float diff = t[j] - float(c[j]) * s[j];
         sum += diff * diff;
@@ -102,10 +112,16 @@ float sq8_l2_avx2(const float* t, const float* s, const std::uint8_t* c, std::si
 }
 
 float sq8_dot_avx2(const float* w, const std::uint8_t* c, std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 8 <= n; j += 8) acc = _mm256_fmadd_ps(bytes8(c + j), _mm256_loadu_ps(w + j), acc);
-    float sum = hsum(acc);
+    for (; j + 32 <= n; j += 32) {
+        a0 = _mm256_fmadd_ps(bytes8(c + j), _mm256_loadu_ps(w + j), a0);
+        a1 = _mm256_fmadd_ps(bytes8(c + j + 8), _mm256_loadu_ps(w + j + 8), a1);
+        a2 = _mm256_fmadd_ps(bytes8(c + j + 16), _mm256_loadu_ps(w + j + 16), a2);
+        a3 = _mm256_fmadd_ps(bytes8(c + j + 24), _mm256_loadu_ps(w + j + 24), a3);
+    }
+    for (; j + 8 <= n; j += 8) a0 = _mm256_fmadd_ps(bytes8(c + j), _mm256_loadu_ps(w + j), a0);
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) sum += w[j] * float(c[j]);
     return sum;
 }
@@ -135,13 +151,23 @@ inline __m256 bf16x8(const std::uint16_t* c) {
 }  // namespace
 
 float f16_l2_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(q + j), f16x8(c + j));
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(q + j + 8), f16x8(c + j + 8));
+        const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(q + j + 16), f16x8(c + j + 16));
+        const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(q + j + 24), f16x8(c + j + 24));
+        a0 = _mm256_fmadd_ps(d0, d0, a0);
+        a1 = _mm256_fmadd_ps(d1, d1, a1);
+        a2 = _mm256_fmadd_ps(d2, d2, a2);
+        a3 = _mm256_fmadd_ps(d3, d3, a3);
+    }
     for (; j + 8 <= n; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(q + j), f16x8(c + j));
-        acc = _mm256_fmadd_ps(d, d, acc);
+        a0 = _mm256_fmadd_ps(d, d, a0);
     }
-    float sum = hsum(acc);
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) {
         const float d = q[j] - f16_to_float(c[j]);
         sum += d * d;
@@ -149,21 +175,37 @@ float f16_l2_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
     return sum;
 }
 float f16_dot_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 8 <= n; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), f16x8(c + j), acc);
-    float sum = hsum(acc);
+    for (; j + 32 <= n; j += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), f16x8(c + j), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j + 8), f16x8(c + j + 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j + 16), f16x8(c + j + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j + 24), f16x8(c + j + 24), a3);
+    }
+    for (; j + 8 <= n; j += 8) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), f16x8(c + j), a0);
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) sum += q[j] * f16_to_float(c[j]);
     return sum;
 }
 float bf16_l2_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
+    for (; j + 32 <= n; j += 32) {
+        const __m256 d0 = _mm256_sub_ps(_mm256_loadu_ps(q + j), bf16x8(c + j));
+        const __m256 d1 = _mm256_sub_ps(_mm256_loadu_ps(q + j + 8), bf16x8(c + j + 8));
+        const __m256 d2 = _mm256_sub_ps(_mm256_loadu_ps(q + j + 16), bf16x8(c + j + 16));
+        const __m256 d3 = _mm256_sub_ps(_mm256_loadu_ps(q + j + 24), bf16x8(c + j + 24));
+        a0 = _mm256_fmadd_ps(d0, d0, a0);
+        a1 = _mm256_fmadd_ps(d1, d1, a1);
+        a2 = _mm256_fmadd_ps(d2, d2, a2);
+        a3 = _mm256_fmadd_ps(d3, d3, a3);
+    }
     for (; j + 8 <= n; j += 8) {
         const __m256 d = _mm256_sub_ps(_mm256_loadu_ps(q + j), bf16x8(c + j));
-        acc = _mm256_fmadd_ps(d, d, acc);
+        a0 = _mm256_fmadd_ps(d, d, a0);
     }
-    float sum = hsum(acc);
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) {
         const float d = q[j] - bf16_to_float(c[j]);
         sum += d * d;
@@ -171,10 +213,16 @@ float bf16_l2_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
     return sum;
 }
 float bf16_dot_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m256 acc = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 8 <= n; j += 8) acc = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), bf16x8(c + j), acc);
-    float sum = hsum(acc);
+    for (; j + 32 <= n; j += 32) {
+        a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), bf16x8(c + j), a0);
+        a1 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j + 8), bf16x8(c + j + 8), a1);
+        a2 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j + 16), bf16x8(c + j + 16), a2);
+        a3 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j + 24), bf16x8(c + j + 24), a3);
+    }
+    for (; j + 8 <= n; j += 8) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), bf16x8(c + j), a0);
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) sum += q[j] * bf16_to_float(c[j]);
     return sum;
 }

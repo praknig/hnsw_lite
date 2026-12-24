@@ -77,13 +77,23 @@ inline __m512 bytes16(const std::uint8_t* c) {  // 16 bytes, widened to 16 float
 }  // namespace
 
 float sq8_l2_avx512(const float* t, const float* s, const std::uint8_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 16 <= n; j += 16) {
-        const __m512 diff = _mm512_fnmadd_ps(bytes16(c + j), _mm512_loadu_ps(s + j), _mm512_loadu_ps(t + j));
-        acc = _mm512_fmadd_ps(diff, diff, acc);
+    for (; j + 64 <= n; j += 64) {
+        const __m512 d0 = _mm512_fnmadd_ps(bytes16(c + j), _mm512_loadu_ps(s + j), _mm512_loadu_ps(t + j));
+        const __m512 d1 = _mm512_fnmadd_ps(bytes16(c + j + 16), _mm512_loadu_ps(s + j + 16), _mm512_loadu_ps(t + j + 16));
+        const __m512 d2 = _mm512_fnmadd_ps(bytes16(c + j + 32), _mm512_loadu_ps(s + j + 32), _mm512_loadu_ps(t + j + 32));
+        const __m512 d3 = _mm512_fnmadd_ps(bytes16(c + j + 48), _mm512_loadu_ps(s + j + 48), _mm512_loadu_ps(t + j + 48));
+        a0 = _mm512_fmadd_ps(d0, d0, a0);
+        a1 = _mm512_fmadd_ps(d1, d1, a1);
+        a2 = _mm512_fmadd_ps(d2, d2, a2);
+        a3 = _mm512_fmadd_ps(d3, d3, a3);
     }
-    float sum = _mm512_reduce_add_ps(acc);
+    for (; j + 16 <= n; j += 16) {
+        const __m512 d = _mm512_fnmadd_ps(bytes16(c + j), _mm512_loadu_ps(s + j), _mm512_loadu_ps(t + j));
+        a0 = _mm512_fmadd_ps(d, d, a0);
+    }
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j) {
         const float diff = t[j] - float(c[j]) * s[j];
         sum += diff * diff;
@@ -92,22 +102,39 @@ float sq8_l2_avx512(const float* t, const float* s, const std::uint8_t* c, std::
 }
 
 float sq8_dot_avx512(const float* w, const std::uint8_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 16 <= n; j += 16) acc = _mm512_fmadd_ps(bytes16(c + j), _mm512_loadu_ps(w + j), acc);
-    float sum = _mm512_reduce_add_ps(acc);
+    for (; j + 64 <= n; j += 64) {
+        a0 = _mm512_fmadd_ps(bytes16(c + j), _mm512_loadu_ps(w + j), a0);
+        a1 = _mm512_fmadd_ps(bytes16(c + j + 16), _mm512_loadu_ps(w + j + 16), a1);
+        a2 = _mm512_fmadd_ps(bytes16(c + j + 32), _mm512_loadu_ps(w + j + 32), a2);
+        a3 = _mm512_fmadd_ps(bytes16(c + j + 48), _mm512_loadu_ps(w + j + 48), a3);
+    }
+    for (; j + 16 <= n; j += 16) a0 = _mm512_fmadd_ps(bytes16(c + j), _mm512_loadu_ps(w + j), a0);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j) sum += w[j] * float(c[j]);
     return sum;
 }
 
 float bits_sum_avx512(const float* w, const std::uint8_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
+    for (; j + 64 <= n; j += 64) {
+        const std::size_t b = j / 8;
+        const __mmask16 m0 = static_cast<__mmask16>(c[b] | (c[b + 1] << 8));
+        const __mmask16 m1 = static_cast<__mmask16>(c[b + 2] | (c[b + 3] << 8));
+        const __mmask16 m2 = static_cast<__mmask16>(c[b + 4] | (c[b + 5] << 8));
+        const __mmask16 m3 = static_cast<__mmask16>(c[b + 6] | (c[b + 7] << 8));
+        a0 = _mm512_mask_add_ps(a0, m0, a0, _mm512_loadu_ps(w + j));
+        a1 = _mm512_mask_add_ps(a1, m1, a1, _mm512_loadu_ps(w + j + 16));
+        a2 = _mm512_mask_add_ps(a2, m2, a2, _mm512_loadu_ps(w + j + 32));
+        a3 = _mm512_mask_add_ps(a3, m3, a3, _mm512_loadu_ps(w + j + 48));
+    }
     for (; j + 16 <= n; j += 16) {  // two code bytes are exactly a 16-lane mask
         const __mmask16 m = static_cast<__mmask16>(c[j / 8] | (c[j / 8 + 1] << 8));
-        acc = _mm512_mask_add_ps(acc, m, acc, _mm512_loadu_ps(w + j));
+        a0 = _mm512_mask_add_ps(a0, m, a0, _mm512_loadu_ps(w + j));
     }
-    float sum = _mm512_reduce_add_ps(acc);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j)
         if ((c[j / 8] >> (j % 8)) & 1u) sum += w[j];
     return sum;
@@ -122,13 +149,23 @@ inline __m512 bf16x16(const std::uint16_t* c) {
 }  // namespace
 
 float f16_l2_avx512(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
+    for (; j + 64 <= n; j += 64) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(q + j), f16x16(c + j));
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(q + j + 16), f16x16(c + j + 16));
+        const __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(q + j + 32), f16x16(c + j + 32));
+        const __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(q + j + 48), f16x16(c + j + 48));
+        a0 = _mm512_fmadd_ps(d0, d0, a0);
+        a1 = _mm512_fmadd_ps(d1, d1, a1);
+        a2 = _mm512_fmadd_ps(d2, d2, a2);
+        a3 = _mm512_fmadd_ps(d3, d3, a3);
+    }
     for (; j + 16 <= n; j += 16) {
         const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(q + j), f16x16(c + j));
-        acc = _mm512_fmadd_ps(d, d, acc);
+        a0 = _mm512_fmadd_ps(d, d, a0);
     }
-    float sum = _mm512_reduce_add_ps(acc);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j) {
         const float d = q[j] - f16_to_float(c[j]);
         sum += d * d;
@@ -136,21 +173,37 @@ float f16_l2_avx512(const float* q, const std::uint16_t* c, std::size_t n) {
     return sum;
 }
 float f16_dot_avx512(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 16 <= n; j += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), f16x16(c + j), acc);
-    float sum = _mm512_reduce_add_ps(acc);
+    for (; j + 64 <= n; j += 64) {
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), f16x16(c + j), a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j + 16), f16x16(c + j + 16), a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j + 32), f16x16(c + j + 32), a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j + 48), f16x16(c + j + 48), a3);
+    }
+    for (; j + 16 <= n; j += 16) a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), f16x16(c + j), a0);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j) sum += q[j] * f16_to_float(c[j]);
     return sum;
 }
 float bf16_l2_avx512(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
+    for (; j + 64 <= n; j += 64) {
+        const __m512 d0 = _mm512_sub_ps(_mm512_loadu_ps(q + j), bf16x16(c + j));
+        const __m512 d1 = _mm512_sub_ps(_mm512_loadu_ps(q + j + 16), bf16x16(c + j + 16));
+        const __m512 d2 = _mm512_sub_ps(_mm512_loadu_ps(q + j + 32), bf16x16(c + j + 32));
+        const __m512 d3 = _mm512_sub_ps(_mm512_loadu_ps(q + j + 48), bf16x16(c + j + 48));
+        a0 = _mm512_fmadd_ps(d0, d0, a0);
+        a1 = _mm512_fmadd_ps(d1, d1, a1);
+        a2 = _mm512_fmadd_ps(d2, d2, a2);
+        a3 = _mm512_fmadd_ps(d3, d3, a3);
+    }
     for (; j + 16 <= n; j += 16) {
         const __m512 d = _mm512_sub_ps(_mm512_loadu_ps(q + j), bf16x16(c + j));
-        acc = _mm512_fmadd_ps(d, d, acc);
+        a0 = _mm512_fmadd_ps(d, d, a0);
     }
-    float sum = _mm512_reduce_add_ps(acc);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j) {
         const float d = q[j] - bf16_to_float(c[j]);
         sum += d * d;
@@ -158,10 +211,16 @@ float bf16_l2_avx512(const float* q, const std::uint16_t* c, std::size_t n) {
     return sum;
 }
 float bf16_dot_avx512(const float* q, const std::uint16_t* c, std::size_t n) {
-    __m512 acc = _mm512_setzero_ps();
+    __m512 a0 = _mm512_setzero_ps(), a1 = a0, a2 = a0, a3 = a0;
     std::size_t j = 0;
-    for (; j + 16 <= n; j += 16) acc = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), bf16x16(c + j), acc);
-    float sum = _mm512_reduce_add_ps(acc);
+    for (; j + 64 <= n; j += 64) {
+        a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), bf16x16(c + j), a0);
+        a1 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j + 16), bf16x16(c + j + 16), a1);
+        a2 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j + 32), bf16x16(c + j + 32), a2);
+        a3 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j + 48), bf16x16(c + j + 48), a3);
+    }
+    for (; j + 16 <= n; j += 16) a0 = _mm512_fmadd_ps(_mm512_loadu_ps(q + j), bf16x16(c + j), a0);
+    float sum = _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(a0, a1), _mm512_add_ps(a2, a3)));
     for (; j < n; ++j) sum += q[j] * bf16_to_float(c[j]);
     return sum;
 }
@@ -177,16 +236,22 @@ void bf16_decode_avx512(const std::uint16_t* c, float* out, std::size_t n) {
     for (; j < n; ++j) out[j] = bf16_to_float(c[j]);
 }
 
-// SQ8 in integers, 64 bytes per step (see the AVX2 version for the bounds).
+// SQ8 in integers, 128 bytes per step (2 independent accumulators; exact).
 std::int32_t sq8_dot_i8_avx512(const std::int8_t* w, const std::uint8_t* c, std::size_t n) {
-    __m512i acc = _mm512_setzero_si512();
+    __m512i a0 = _mm512_setzero_si512(), a1 = a0;
     const __m512i ones = _mm512_set1_epi16(1);
     std::size_t j = 0;
+    for (; j + 128 <= n; j += 128) {
+        const __m512i p0 = _mm512_maddubs_epi16(_mm512_loadu_si512(c + j), _mm512_loadu_si512(w + j));
+        const __m512i p1 = _mm512_maddubs_epi16(_mm512_loadu_si512(c + j + 64), _mm512_loadu_si512(w + j + 64));
+        a0 = _mm512_add_epi32(a0, _mm512_madd_epi16(p0, ones));
+        a1 = _mm512_add_epi32(a1, _mm512_madd_epi16(p1, ones));
+    }
     for (; j + 64 <= n; j += 64) {
         const __m512i pairs = _mm512_maddubs_epi16(_mm512_loadu_si512(c + j), _mm512_loadu_si512(w + j));
-        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(pairs, ones));
+        a0 = _mm512_add_epi32(a0, _mm512_madd_epi16(pairs, ones));
     }
-    std::int32_t sum = _mm512_reduce_add_epi32(acc);
+    std::int32_t sum = _mm512_reduce_add_epi32(_mm512_add_epi32(a0, a1));
     for (; j < n; ++j) sum += std::int32_t(c[j]) * std::int32_t(w[j]);
     return sum;
 }
