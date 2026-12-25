@@ -158,8 +158,8 @@ TEST(mapped, mm02_read_only) {
     FlatIndex f(8, Metric::Cosine);
     fill(h, f, data);
     const std::string path = write_file("mm02", mapped_bytes(h)), flat_path = write_file("mm02f", mapped_bytes(f));
-    const auto x = HnswIndex::open_mmap(path);
-    const auto y = FlatIndex::open_mmap(flat_path);
+    auto x = HnswIndex::open_mmap(path);
+    auto y = FlatIndex::open_mmap(flat_path);
     const std::vector<std::uint64_t> ids = {1, 2};
     const auto two = flatten(Vectors(data.begin(), data.begin() + 2));
     auto refuses = [&](auto& index) {
@@ -191,6 +191,8 @@ TEST(mapped, mm02_read_only) {
     CHECK(x->planner_params().sample_size == 77 && x->size() == 60 && y->size() == 60);
     x->set_planner_params(h.planner_params());
     CHECK(save_bytes(*x) == save_bytes(h));
+    x.reset();
+    y.reset();
     std::filesystem::remove(path);
     std::filesystem::remove(flat_path);
 }
@@ -231,11 +233,13 @@ TEST(mapped, mm04_larger_than_one_block_of_every_table) {
     const auto wide = random_vectors(3100, 700, 9305);
     f.add_batch(id_range(0, 3100), flatten(wide));
     const std::string path = write_file("mm04", mapped_bytes(h)), flat_path = write_file("mm04f", mapped_bytes(f));
-    const auto x = HnswIndex::open_mmap(path);
-    const auto y = FlatIndex::open_mmap(flat_path);
+    auto x = HnswIndex::open_mmap(path);
+    auto y = FlatIndex::open_mmap(flat_path);
     CHECK(save_bytes(*x) == save_bytes(h) && save_bytes(*y) == save_bytes(f));
     CHECK(same_results(x->search(data[65999], 10), h.search(data[65999], 10)) && same_results(y->search(wide[3099], 10), f.search(wide[3099], 10)));
     CHECK(save_bytes(*HnswIndex::load(path)) == save_bytes(h) && save_bytes(*FlatIndex::load(flat_path)) == save_bytes(f));
+    x.reset();
+    y.reset();
     std::filesystem::remove(path);
     std::filesystem::remove(flat_path);
 }
@@ -439,7 +443,7 @@ TEST(mapped, mm10_searched_from_many_threads) {
     for (std::uint64_t i = 0; i < 2000; ++i) h.add(i, data[i]);
     const std::string path = temp_path("mm10");
     h.save_mapped(path);
-    const auto x = HnswIndex::open_mmap(path, trusting());
+    auto x = HnswIndex::open_mmap(path, trusting());
     const Vectors queries(data.begin(), data.begin() + 40);
     std::vector<Results> expected;
     for (const auto& q : queries) expected.push_back(h.search(q, 10));
@@ -448,6 +452,7 @@ TEST(mapped, mm10_searched_from_many_threads) {
     bool same = true;
     for (std::size_t i = 0; i < queries.size(); ++i) same = same && same_results(batch[i], expected[i]);
     CHECK(same);
+    x.reset();
     std::filesystem::remove(path);
 }
 
@@ -520,10 +525,11 @@ TEST(mapped, mm13_flat_with_an_inverted_file) {
     for (std::uint64_t i = 0; i < 900; ++i) f.add(i, data[i]);
     const std::string path = temp_path("mm13");
     f.save_mapped(path);
-    const auto x = FlatIndex::open_mmap(path);
+    auto x = FlatIndex::open_mmap(path);
     bool same = true;
     for (std::size_t i = 0; i < 50; ++i) same = same && same_results(x->search(data[i], 10), f.search(data[i], 10));
     CHECK(same && save_bytes(*x) == save_bytes(f) && save_bytes(*FlatIndex::load(path)) == save_bytes(f));
+    x.reset();
     std::filesystem::remove(path);
 }
 

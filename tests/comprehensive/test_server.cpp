@@ -211,10 +211,14 @@ TEST(server, sv02_requests_that_are_refused) {
     CHECK(status(get + host + "Transfer-Encoding: gzip, chunked\r\n\r\n") == 501);
     CHECK(status(get + host + "Content-Length: 11\r\n\r\n") == 413 && status(get + host + "Content-Length: 99999999999999999999999\r\n\r\n") == 413 && status(get + host + "Content-Length: 0010\r\n\r\n0123456789") == 200);
     CHECK(status(get + host + "X: " + std::string(300, 'x') + end + end) == 431 && status(std::string(300, 'x')) == 431);
+    const std::string exact_head = get + host + "X: " + std::string(200 - get.size() - host.size() - 3, 'x');
+    CHECK(status("\r\n" + exact_head + end + end) == 200 && status(exact_head + "x" + end + end) == 431);
     const std::string chunked = get + host + "Transfer-Encoding: chunked\r\n\r\n";
     CHECK(status(chunked + "a\r\n0123456789\r\n0\r\n\r\n") == 200 && status(chunked + "a\r\n0123456789\r\n1\r\nx\r\n0\r\n\r\n") == 413 && status(chunked + "fffffffffffffff\r\n") == 413);
     for (const std::string bad : {"\r\n", "x\r\n", "-1\r\n", "1\r\nab\r\n", "1\r\naXY", "0000000000000001\r\n", ";\r\n"}) CHECK(status(chunked + bad) == 400);
+    CHECK(status(chunked + "0;" + std::string(254, 'x') + "\r\n\r\n") == 200 && status(chunked + "0;" + std::string(255, 'x') + "\r\n\r\n") == 400);
     CHECK(status(chunked + std::string(300, '0')) == 400 && status(chunked + "0\r\n" + std::string(300, 'x')) == 431 && status(chunked + "0\r\nA: " + std::string(150, 'x') + "\r\nB: " + std::string(150, 'x') + "\r\n\r\n") == 431);
+    CHECK(status(chunked + "0\r\nA: " + std::string(197, 'x') + "\r\n\r\n") == 200);
     // Anything at all: never a crash, and never more kept than arrived.
     std::mt19937 rng(8501);
     const std::string pieces[] = {"GET ", "/", " HTTP/1.1\r\n", "Host: h\r\n", "\r\n", "Content-Length: 4\r\n", "Transfer-Encoding: chunked\r\n", "4\r\n", "abcd", "0\r\n", "%", "?", "\n", ":", std::string(1, '\0'), "\xff"};

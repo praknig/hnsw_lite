@@ -110,7 +110,7 @@ jobs:
             os: ubuntu-24.04
             cxx: clang++
             packages: libc++-dev libc++abi-dev
-            cmake_args: '"-DCMAKE_CXX_FLAGS=-stdlib=libc++" "-DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -lc++abi"'
+            cmake_args: '"-DCMAKE_C_COMPILER=clang" "-DCMAKE_CXX_FLAGS=-stdlib=libc++" "-DCMAKE_EXE_LINKER_FLAGS=-stdlib=libc++ -lc++abi"'
           # The oldest compilers the README promises to support.
           - name: Linux / GCC 11 (oldest supported)
             os: ubuntu-22.04
@@ -138,7 +138,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release ${{ matrix.cmake_args }}
 
       - name: Build
-        run: cmake --build build --config Release --parallel
+        run: cmake --build build --config Release --parallel 4
 
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
@@ -215,7 +215,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive
+        run: cmake --build build --parallel 2 --target test_comprehensive
 
       # Emulation is slow, so the two exhaustive file-corruption sweeps and the
       # long-running stress group are left to the native jobs.
@@ -296,7 +296,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DHNSW_LITE_SANITIZE=ON -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli test_c_abi
+        run: cmake --build build --parallel 2 --target test_comprehensive test_adversarial test_races test_cli test_c_abi
 
       - name: Test (shard ${{ matrix.shard }}/2)
         # Half of CTest's entries (strided, so heavy shards spread evenly), four at a time.
@@ -330,7 +330,7 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS=--coverage
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races test_cli test_c_abi
+        run: cmake --build build --parallel 2 --target test_comprehensive test_adversarial test_races test_cli test_c_abi
 
       - name: Test (shard ${{ matrix.shard }}/6)
         # Strided across CTest entries so heavy sharded groups spread evenly across all 6 runners;
@@ -429,7 +429,7 @@ jobs:
           -DCMAKE_EXE_LINKER_FLAGS=-fsanitize=thread
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive test_adversarial test_races
+        run: cmake --build build --parallel 2 --target test_comprehensive test_adversarial test_races
 
       - name: Test threaded groups
         # The threaded groups (33), four at a time.
@@ -572,7 +572,7 @@ jobs:
         run: |
           cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON -DHNSW_LITE_BUILD_TESTS=OFF \
             -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF -DHNSW_LITE_BUILD_TOOLS=OFF
-          cmake --build build --parallel
+          cmake --build build --parallel 4
           cmake --install build --prefix "$PWD/prefix"
           command -v pkg-config || brew install pkgconf
           cd bindings/go

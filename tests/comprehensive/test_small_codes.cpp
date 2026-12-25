@@ -340,15 +340,17 @@ TEST(small_codes, sc08_every_path_and_format) {
             CHECK(save_bytes(*h2) == hb && save_bytes(*f2) == fb && h2->codec()->kind() == k);
             const std::string path = temp_path("sc08");
             h.save_mapped(path);
-            const auto hm = HnswIndex::open_mmap(path);
+            auto hm = HnswIndex::open_mmap(path);
             f.save_mapped(path + "f");
-            const auto fm = FlatIndex::open_mmap(path + "f");
+            auto fm = FlatIndex::open_mmap(path + "f");
             for (std::size_t i = 0; i < 20; ++i) {
                 const auto want = h.search(data[i], 10);
                 const auto fwant = f.search(data[i], 10);
                 CHECK(same_results(h2->search(data[i], 10), want) && same_results(hm->search(data[i], 10), want));
                 CHECK(same_results(f2->search(data[i], 10), fwant) && same_results(fm->search(data[i], 10), fwant));
             }
+            hm.reset();
+            fm.reset();
             std::filesystem::remove(path);
             std::filesystem::remove(path + "f");
         }
@@ -427,7 +429,7 @@ TEST(small_codes, sc11_block_scan_time) {
     f.add_batch(id_range(0, n), flatten(data));
     const std::string path = temp_path("sc11");
     f.save_mapped(path);
-    const auto one = FlatIndex::open_mmap(path);
+    auto one = FlatIndex::open_mmap(path);
     double time[2] = {1e9, 1e9};
     for (int round = 0; round < 5; ++round)
         for (const FlatIndex* x : {static_cast<const FlatIndex*>(&f), static_cast<const FlatIndex*>(one.get())}) {
@@ -438,5 +440,6 @@ TEST(small_codes, sc11_block_scan_time) {
         }
     std::printf("    %zu codes of 16 bytes: %.0f us in blocks, %.0f us one at a time\n", n, time[0], time[1]);
     CHECK(time[0] < 3 * time[1]);  // generous: on an emulated CPU the two are close
+    one.reset();
     std::filesystem::remove(path);
 }

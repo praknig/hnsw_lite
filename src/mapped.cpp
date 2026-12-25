@@ -54,6 +54,16 @@ namespace vecdb {
 
 namespace detail {
 
+#ifdef _WIN32
+std::byte* vm_reserve(std::size_t bytes) noexcept {
+    return static_cast<std::byte*>(VirtualAlloc(nullptr, bytes, MEM_RESERVE, PAGE_READWRITE));
+}
+bool vm_commit(std::byte* base, std::size_t bytes) noexcept {
+    return VirtualAlloc(base, bytes, MEM_COMMIT, PAGE_READWRITE) != nullptr;
+}
+void vm_release(std::byte* base) noexcept { VirtualFree(base, 0, MEM_RELEASE); }
+#endif
+
 /// What to check of a mapped-layout file: only sizes and settings (it is trusted), every
 /// value as well, or checksums too.
 enum class MappedCheck { Sizes, Values, Everything };

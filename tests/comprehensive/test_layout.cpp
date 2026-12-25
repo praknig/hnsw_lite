@@ -115,8 +115,10 @@ TEST(layout, ly04_what_it_does_not_go_with) {
     h.add(1, std::vector<float>(4, 1.0f));
     const std::string path = temp_path("ly04");
     h.save_mapped(path);
-    const auto x = HnswIndex::open_mmap(path);
-    CHECK_THROWS_AS(std::logic_error, x->colocate_links(true));
+    {
+        const auto x = HnswIndex::open_mmap(path);
+        CHECK_THROWS_AS(std::logic_error, x->colocate_links(true));
+    }
     std::filesystem::remove(path);
 }
 

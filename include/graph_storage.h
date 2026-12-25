@@ -55,11 +55,12 @@ public:
         if ((std::size_t(id) >> shelf_bits_) >= base_.size()) {  // new shelf: untouched until nodes are added
             reserve_one_more(base_);
             if (!elsewhere_) {
-                layer0_.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Uninitialized{});
+                layer0_.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Lazy{});
                 shelf = layer0_.back().data();
             }
             base_.push_back(reinterpret_cast<NodeId*>(shelf));
         }
+        if (!elsewhere_) layer0_[std::size_t(id) >> shelf_bits_].commit(((std::size_t(id) & mask_) + 1) * M0_ * sizeof(NodeId));
         reserve_one_more(levels_);
         NodeId* upper = nullptr;
         std::uint8_t cap = 0;
@@ -237,8 +238,10 @@ public:
         std::vector<AlignedBlock> shelves;
         shelves.reserve(layer0_.size());
         for (std::size_t s = 0; s < layer0_.size(); ++s) {
-            shelves.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Uninitialized{});
-            std::memcpy(shelves.back().data(), layer0_[s].data(), std::min(mask_ + 1, levels_.size() - (s << shelf_bits_)) * M0_ * sizeof(NodeId));
+            const std::size_t used = std::min(mask_ + 1, levels_.size() - (s << shelf_bits_)) * M0_ * sizeof(NodeId);
+            shelves.emplace_back((mask_ + 1) * M0_ * sizeof(NodeId), AlignedBlock::Lazy{});
+            shelves.back().commit(used);
+            std::memcpy(shelves.back().data(), layer0_[s].data(), used);
         }
         take_shelves(shelves);
         levels_.own();

@@ -59,7 +59,8 @@ public:
         if (count_ >= kEmpty) throw std::length_error("too many vectors");  // GCOVR_EXCL_BR_LINE: needs 4 billion vectors
         if (!values_) return static_cast<NodeId>(count_++);  // slots only: counted, not stored
         if ((count_ >> shelf_bits_) >= shelves_.size())  // row lies past the last shelf: untouched until rows are written
-            shelves_.emplace_back((mask_ + 1) * pitch_ * sizeof(float), AlignedBlock::Uninitialized{});
+            shelves_.emplace_back((mask_ + 1) * pitch_ * sizeof(float), AlignedBlock::Lazy{});
+        shelves_[count_ >> shelf_bits_].commit(((count_ & mask_) + 1) * row_bytes());
         float* r = row(count_);
         std::copy(v.begin(), v.end(), r);
         std::fill(r + dim_, r + stride_, 0.0f);  // the padding the SIMD kernels read: zero
@@ -108,8 +109,10 @@ public:
         std::vector<AlignedBlock> shelves;
         shelves.reserve(shelves_.size());
         for (std::size_t s = 0; s < shelves_.size(); ++s) {
-            shelves.emplace_back((mask_ + 1) * row_bytes(), AlignedBlock::Uninitialized{});
-            std::memcpy(shelves.back().data(), shelves_[s].data(), std::min(mask_ + 1, count_ - (s << shelf_bits_)) * row_bytes());
+            const std::size_t used = std::min(mask_ + 1, count_ - (s << shelf_bits_)) * row_bytes();
+            shelves.emplace_back((mask_ + 1) * row_bytes(), AlignedBlock::Lazy{});
+            shelves.back().commit(used);
+            std::memcpy(shelves.back().data(), shelves_[s].data(), used);
         }
         shelves_.swap(shelves);
     }

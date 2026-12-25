@@ -59,7 +59,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel
+        run: cmake --build build --parallel 2
 
       - name: Test
         run: |
@@ -95,7 +95,7 @@ jobs:
         run: cmake -B build -DCMAKE_BUILD_TYPE=Debug -DHNSW_LITE_SANITIZE=ON -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive
+        run: cmake --build build --parallel 2 --target test_comprehensive
 
       - name: Test
         run: |
@@ -137,7 +137,7 @@ jobs:
           -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF
 
       - name: Build
-        run: cmake --build build --parallel --target test_comprehensive
+        run: cmake --build build --parallel 2 --target test_comprehensive
 
       - name: Test
         run: |
@@ -235,7 +235,7 @@ jobs:
         run: cmake -B build ${{ matrix.configure }}
 
       - name: Build
-        run: cmake --build build --parallel --target ${{ matrix.targets }}
+        run: cmake --build build --parallel 2 --target ${{ matrix.targets }}
 
       - name: Run
         run: ${{ matrix.run }}

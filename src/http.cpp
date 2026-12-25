@@ -196,9 +196,13 @@ Parser::State Parser::advance() {
             case Stage::Done: return State::Ready;
             case Stage::Head: {
                 while (in_.compare(at_, 2, "\r\n") == 0) at_ += 2;  // blank lines before a request are allowed
-                in_.erase(0, std::exchange(at_, 0));
+                if (at_ > 0) {
+                    in_.erase(0, std::exchange(at_, 0));
+                    scanned_ = 0;
+                }
                 const std::size_t end = in_.find("\r\n\r\n", scanned_ > 3 ? scanned_ - 3 : 0);
-                if (std::min(end, in_.size()) > limits_.head) return fail(431, "the headers are larger than " + std::to_string(limits_.head) + " bytes");
+                if (end == std::string::npos ? in_.size() > limits_.head + 3 : end > limits_.head)
+                    return fail(431, "the headers are larger than " + std::to_string(limits_.head) + " bytes");
                 if (end == std::string::npos) {
                     scanned_ = in_.size();
                     return State::More;
@@ -221,9 +225,10 @@ Parser::State Parser::advance() {
                 break;
             case Stage::ChunkSize: {
                 if (!line(l)) {
-                    if (in_.size() - at_ > 256) return fail(400, "a malformed chunk");
+                    if (in_.size() - at_ > 257) return fail(400, "a malformed chunk");
                     return more();
                 }
+                if (l.size() > 256) return fail(400, "a malformed chunk");
                 l = trimmed(l.substr(0, l.find(';')));  // (extensions are for nobody here)
                 if (l.empty() || l.size() > 15) return fail(400, "a malformed chunk");
                 need_ = 0;
@@ -253,7 +258,7 @@ Parser::State Parser::advance() {
                 break;
             case Stage::Trailers:
                 if (!line(l)) {
-                    if (in_.size() - at_ > limits_.head) return fail(431, "trailers too large");
+                    if (trailers_ + (in_.size() - at_) > limits_.head + 1) return fail(431, "trailers too large");
                     return more();
                 }
                 if ((trailers_ += l.size()) > limits_.head) return fail(431, "trailers too large");
