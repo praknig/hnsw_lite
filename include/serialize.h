@@ -91,10 +91,8 @@ constexpr std::array<std::array<std::uint32_t, 256>, 8> make_crc_tables() {
 inline constexpr auto kCrcTables = make_crc_tables();
 }  // namespace detail
 
-/// Updates a CRC-32 (the IEEE polynomial, as in zlib, PNG and Ethernet) with `n` bytes:
-/// eight bytes per step (slicing-by-8), the same result as one byte at a time. Bytes are
-/// read in little-endian order explicitly, so the result is the same on any machine.
-inline std::uint32_t crc32(std::uint32_t crc, const void* data, std::size_t n) {
+/// Scalar slicing-by-8 IEEE CRC-32 (0xEDB88320): eight bytes per step, identical on every machine.
+inline std::uint32_t crc32_scalar(std::uint32_t crc, const void* data, std::size_t n) noexcept {
     const auto& t = detail::kCrcTables;
     const auto* p = static_cast<const unsigned char*>(data);
     crc = ~crc;
@@ -106,6 +104,15 @@ inline std::uint32_t crc32(std::uint32_t crc, const void* data, std::size_t n) {
     }
     for (; n > 0; --n, ++p) crc = t[0][(crc ^ *p) & 0xFFu] ^ (crc >> 8);
     return ~crc;
+}
+
+/// Hardware-dispatched IEEE CRC-32 for buffers >= 64 bytes (PCLMULQDQ when supported, else crc32_scalar).
+std::uint32_t crc32_hw(std::uint32_t crc, const void* data, std::size_t n) noexcept;
+
+/// Updates a CRC-32 (the IEEE polynomial, as in zlib, PNG and Ethernet) with `n` bytes.
+inline std::uint32_t crc32(std::uint32_t crc, const void* data, std::size_t n) noexcept {
+    if (n < 64) return crc32_scalar(crc, data, n);
+    return crc32_hw(crc, data, n);
 }
 
 /// An integer or floating-point value in little-endian byte order.

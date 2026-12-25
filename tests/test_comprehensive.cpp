@@ -1606,6 +1606,36 @@ TEST(helpers, visited_many_resets) {
     CHECK(ok);
 }
 
+TEST(helpers, visited_bitset_mode) {
+    constexpr std::size_t kBig = VisitedList::kBitsetThreshold + 1024;
+    constexpr NodeId kFar = static_cast<NodeId>(kBig - 500);
+    VisitedList v;
+    v.reset(kBig);
+    CHECK(v.visit(0) && v.visit(1) && !v.visit(1) && v.visit(kFar));
+    CHECK(v.visited(0) && !v.visited(2) && v.visited(kFar));
+    CHECK(v.mark_ptr(0) != nullptr);
+
+    const NodeId raw_big[] = {0, 2, 2, 64, 65, kFar, kFar + 1};
+    NodeId todo[8] = {};
+    const std::size_t n_big = v.compact_unvisited(raw_big, 7, todo);
+    CHECK(n_big == 4 && todo[0] == 2 && todo[1] == 64 && todo[2] == 65 && todo[3] == kFar + 1);
+
+    v.reset(kBig);
+    CHECK(!v.visited(0) && !v.visited(64) && !v.visited(kFar + 1));
+    for (NodeId w = 0; w < 260; ++w) CHECK(v.visit(w * 64));
+    v.reset(kBig);
+    CHECK(!v.visited(0) && !v.visited(259 * 64));
+    CHECK(v.visit(128));
+
+    // Switch back from bitset mode to 1-byte epoch mode.
+    v.reset(20);
+    CHECK(!v.visited(0) && v.mark_ptr(0) != nullptr);
+    const NodeId raw_small[] = {3, 3, 7, 12};
+    const std::size_t n_small = v.compact_unvisited(raw_small, 4, todo);
+    CHECK(n_small == 3 && todo[0] == 3 && todo[1] == 7 && todo[2] == 12);
+    CHECK(v.visited(3) && v.visited(7) && v.visited(12) && !v.visited(4));
+}
+
 TEST(helpers, pool_independent_lists) {
     VisitedListPool pool;
     auto a = pool.acquire(10);
@@ -8361,6 +8391,28 @@ TEST(persistence, p58_crc32_slicing_equals_one_byte_at_a_time) {
             checked += 2;
         }
     CHECK(wrong == 0 && checked == 4816 && persist::crc32(0, "123456789", 9) == 0xCBF43926u);
+}
+
+TEST(persistence, p59_crc32_hardware_matches_scalar) {
+    std::mt19937 rng(59);
+    std::vector<unsigned char> buf(1100);
+    for (auto& b : buf) b = static_cast<unsigned char>(rng());
+    std::size_t wrong = 0;
+    const std::size_t lengths[] = {0,   1,   7,   15,  16,  31,  63,  64,  65,  79,
+                                   80,  95,  96,  111, 112, 127, 128, 129, 143, 144,
+                                   191, 192, 255, 256, 257, 511, 512, 777, 1024, 1025};
+    for (std::size_t off = 0; off < 16; ++off) {
+        for (std::size_t n : lengths) {
+            const unsigned char* p = buf.data() + off;
+            const std::uint32_t s0 = persist::crc32_scalar(0, p, n);
+            wrong += persist::crc32(0, p, n) != s0;
+            const std::uint32_t seed = 0x12345678u ^ static_cast<std::uint32_t>(n + off);
+            wrong += persist::crc32(seed, p, n) != persist::crc32_scalar(seed, p, n);
+            const std::size_t cut = n / 3;
+            wrong += persist::crc32(persist::crc32(0, p, cut), p + cut, n - cut) != s0;
+        }
+    }
+    CHECK(wrong == 0 && persist::crc32_scalar(0, "123456789", 9) == 0xCBF43926u);
 }
 
 TEST(persistence, p56_writing_to_a_failing_stream) {

@@ -175,6 +175,9 @@ public:
         return 0.0f;
     }
 
+    /// Read-only access to the active SIMD code kernels for devirtualized hot loops.
+    const CodeKernels& kernels() const noexcept { return kernels_; }
+
 protected:
     /// The fastest code kernels for this CPU, chosen once (see distance.h).
     CodeKernels kernels_ = get_code_kernels();
@@ -311,12 +314,16 @@ public:
     /// in [0, 1] (up to rounding). The loader refuses files with any other code, which
     /// could make distances NaN.
     bool valid_code(const std::uint8_t* code) const;
+    /// Precomputed 1 / sqrt(dim), used in distance() to avoid per-neighbor sqrtf/divss.
+    float inv_sqrt_d() const noexcept { return inv_sqrt_d_; }
+    /// Number of packed sign-bit bytes per code.
+    std::size_t bit_bytes() const noexcept { return (dim() + 7) / 8; }
 
 private:
-    std::size_t bit_bytes() const { return (dim() + 7) / 8; }
     void rotate(std::vector<float>& x) const;    // dim values, in place
     void unrotate(std::vector<float>& x) const;  // its inverse
     std::size_t block_;  // P: the largest power of two not above dim
+    float inv_sqrt_d_;   // 1 / sqrt(dim)
     std::vector<float> centroid_, signs_;
 };
 
@@ -391,8 +398,8 @@ public:
     std::size_t centroids() const { return centroids_count_; }
 
 private:
-    std::size_t part_begin(std::size_t p) const;  // first dimension of part p
-    std::size_t parts_, centroids_count_ = 0;
+    std::size_t part_begin(std::size_t p) const noexcept { return p * part_base_ + (p < part_extra_ ? p : part_extra_); }
+    std::size_t parts_, part_base_, part_extra_, centroids_count_ = 0;
     std::vector<float> centroids_;  // part by part: centroids_count_ x part dimension
 };
 

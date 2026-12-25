@@ -70,4 +70,7 @@ VECDB_HALF_KERNELS(avx2)
 VECDB_HALF_KERNELS(avx512)
 VECDB_HALF_KERNELS(neon)
 #undef VECDB_HALF_KERNELS
+
+// Hardware IEEE CRC-32 (0xEDB88320) via PCLMULQDQ + SSE4.1 (x86-64 only, n >= 64).
+std::uint32_t crc32_pclmul(std::uint32_t crc, const void* data, std::size_t n) noexcept;
 }  // namespace vecdb::kernels

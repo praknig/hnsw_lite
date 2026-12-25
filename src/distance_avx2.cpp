@@ -127,17 +127,30 @@ float sq8_dot_avx2(const float* w, const std::uint8_t* c, std::size_t n) {
 }
 
 float bits_sum_avx2(const float* w, const std::uint8_t* c, std::size_t n) {
-    const __m256i bit = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
-    __m256 acc = _mm256_setzero_ps();
+    // Shifting each byte left by {31,30,29,28,27,26,25,24} puts bit k in lane k's
+    // sign bit, which vblendvps reads directly — 2 vector ops per 8 dims instead of 4.
+    const __m256i shift = _mm256_setr_epi32(31, 30, 29, 28, 27, 26, 25, 24);
+    const __m256 zero = _mm256_setzero_ps();
+    __m256 a0 = zero, a1 = zero, a2 = zero, a3 = zero;
     std::size_t j = 0;
-    for (; j + 8 <= n; j += 8) {  // one code byte: 8 dimensions
-        const __m256i spread = _mm256_and_si256(_mm256_set1_epi32(c[j / 8]), bit);
-        const __m256 mask = _mm256_castsi256_ps(_mm256_cmpeq_epi32(spread, bit));
-        acc = _mm256_add_ps(acc, _mm256_and_ps(mask, _mm256_loadu_ps(w + j)));
+    for (; j + 32 <= n; j += 32) {
+        const std::size_t b = j >> 3;
+        const __m256 m0 = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(c[b]), shift));
+        const __m256 m1 = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(c[b + 1]), shift));
+        const __m256 m2 = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(c[b + 2]), shift));
+        const __m256 m3 = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(c[b + 3]), shift));
+        a0 = _mm256_add_ps(a0, _mm256_blendv_ps(zero, _mm256_loadu_ps(w + j), m0));
+        a1 = _mm256_add_ps(a1, _mm256_blendv_ps(zero, _mm256_loadu_ps(w + j + 8), m1));
+        a2 = _mm256_add_ps(a2, _mm256_blendv_ps(zero, _mm256_loadu_ps(w + j + 16), m2));
+        a3 = _mm256_add_ps(a3, _mm256_blendv_ps(zero, _mm256_loadu_ps(w + j + 24), m3));
     }
-    float sum = hsum(acc);
+    for (; j + 8 <= n; j += 8) {  // one code byte: 8 dimensions
+        const __m256 m = _mm256_castsi256_ps(_mm256_sllv_epi32(_mm256_set1_epi32(c[j >> 3]), shift));
+        a0 = _mm256_add_ps(a0, _mm256_blendv_ps(zero, _mm256_loadu_ps(w + j), m));
+    }
+    float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j)
-        if ((c[j / 8] >> (j % 8)) & 1u) sum += w[j];
+        if ((c[j >> 3] >> (j & 7u)) & 1u) sum += w[j];
     return sum;
 }
 
@@ -145,6 +158,7 @@ float bits_sum_avx2(const float* w, const std::uint8_t* c, std::size_t n) {
 // is the top half of a float32, so widening is a zero-extension and a 16-bit shift.
 namespace {
 inline __m256 f16x8(const std::uint16_t* c) { return _mm256_cvtph_ps(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c))); }
+inline float f16x1(std::uint16_t h) { return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128(static_cast<int>(h)))); }
 inline __m256 bf16x8(const std::uint16_t* c) {
     return _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(c))), 16));
 }
@@ -169,7 +183,7 @@ float f16_l2_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
     }
     float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
     for (; j < n; ++j) {
-        const float d = q[j] - f16_to_float(c[j]);
+        const float d = q[j] - f16x1(c[j]);
         sum += d * d;
     }
     return sum;
@@ -185,7 +199,7 @@ float f16_dot_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
     }
     for (; j + 8 <= n; j += 8) a0 = _mm256_fmadd_ps(_mm256_loadu_ps(q + j), f16x8(c + j), a0);
     float sum = hsum(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
-    for (; j < n; ++j) sum += q[j] * f16_to_float(c[j]);
+    for (; j < n; ++j) sum += q[j] * f16x1(c[j]);
     return sum;
 }
 float bf16_l2_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
@@ -230,7 +244,7 @@ float bf16_dot_avx2(const float* q, const std::uint16_t* c, std::size_t n) {
 void f16_decode_avx2(const std::uint16_t* c, float* out, std::size_t n) {
     std::size_t j = 0;
     for (; j + 8 <= n; j += 8) _mm256_storeu_ps(out + j, f16x8(c + j));
-    for (; j < n; ++j) out[j] = f16_to_float(c[j]);
+    for (; j < n; ++j) out[j] = f16x1(c[j]);
 }
 void bf16_decode_avx2(const std::uint16_t* c, float* out, std::size_t n) {
     std::size_t j = 0;
@@ -238,18 +252,25 @@ void bf16_decode_avx2(const std::uint16_t* c, float* out, std::size_t n) {
     for (; j < n; ++j) out[j] = bf16_to_float(c[j]);
 }
 
-// SQ8 in integers: 32 code bytes times 32 signed weights per step. vpmaddubsw adds
-// pairs of products into 16 bits: with weights in [-63, 63], at most 2 * 255 * 63 =
-// 32130, so never saturated; vpmaddwd then widens to 32-bit sums.
+// SQ8 in integers: 64 code bytes per step (2 independent accumulators; exact).
 std::int32_t sq8_dot_i8_avx2(const std::int8_t* w, const std::uint8_t* c, std::size_t n) {
-    __m256i acc = _mm256_setzero_si256();
+    __m256i a0 = _mm256_setzero_si256(), a1 = a0;
     const __m256i ones = _mm256_set1_epi16(1);
     std::size_t j = 0;
+    for (; j + 64 <= n; j += 64) {
+        const __m256i p0 = _mm256_maddubs_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + j)),
+                                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + j)));
+        const __m256i p1 = _mm256_maddubs_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + j + 32)),
+                                                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + j + 32)));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(p0, ones));
+        a1 = _mm256_add_epi32(a1, _mm256_madd_epi16(p1, ones));
+    }
     for (; j + 32 <= n; j += 32) {
         const __m256i pairs = _mm256_maddubs_epi16(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(c + j)),
                                                    _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w + j)));
-        acc = _mm256_add_epi32(acc, _mm256_madd_epi16(pairs, ones));
+        a0 = _mm256_add_epi32(a0, _mm256_madd_epi16(pairs, ones));
     }
+    const __m256i acc = _mm256_add_epi32(a0, a1);
     __m128i s = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
     s = _mm_hadd_epi32(s, s);
     s = _mm_hadd_epi32(s, s);
