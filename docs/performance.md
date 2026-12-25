@@ -277,7 +277,7 @@ Profiled with Callgrind (exact instruction counts), 2,000 searches of 20,000 vec
 | Only the order the caller needs: the best `k` sorted, or none when re-ranking (which sorts again) | -2.4% |
 | **Together** | **-8.7%** |
 
-Comparing candidates as single 64-bit keys (the same order) saved 0.5% and was not kept. Beyond this, the cost at scale is memory: links, visited marks and vectors read at random; layout and prefetching are the next levers, to be measured where the index exceeds the cache.
+Comparing candidates as single 64-bit keys (the same order) saved 0.5% here; it came later with a heap written for them, together with a search loop for each kind of code, smaller visited lists, SIMD tails and hardware CRC-32. Beyond this, the cost at scale is memory: links, visited marks and vectors read at random; layout and prefetching are the next levers, to be measured where the index exceeds the cache.
 
 **Batches and thread counts.** `search_batch` hands queries to the pool's threads through one atomic counter. Asking for another thread count than the last call rebuilds the pool, which costs milliseconds on Windows: in a benchmark that varies the count on every short run, that is what scaling looks like it stops at. Keep the count the same across calls (0, the default, is one per hardware thread).
 

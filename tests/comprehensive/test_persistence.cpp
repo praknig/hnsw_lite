@@ -684,6 +684,28 @@ TEST(persistence, p58_crc32_slicing_equals_one_byte_at_a_time) {
     CHECK(wrong == 0 && checked == 4816 && persist::crc32(0, "123456789", 9) == 0xCBF43926u);
 }
 
+TEST(persistence, p59_crc32_hardware_matches_scalar) {
+    std::mt19937 rng(59);
+    std::vector<unsigned char> buf(1100);
+    for (auto& b : buf) b = static_cast<unsigned char>(rng());
+    std::size_t wrong = 0;
+    const std::size_t lengths[] = {0,   1,   7,   15,  16,  31,  63,  64,  65,  79,
+                                   80,  95,  96,  111, 112, 127, 128, 129, 143, 144,
+                                   191, 192, 255, 256, 257, 511, 512, 777, 1024, 1025};
+    for (std::size_t off = 0; off < 16; ++off) {
+        for (std::size_t n : lengths) {
+            const unsigned char* p = buf.data() + off;
+            const std::uint32_t s0 = persist::crc32_scalar(0, p, n);
+            wrong += persist::crc32(0, p, n) != s0;
+            const std::uint32_t seed = 0x12345678u ^ static_cast<std::uint32_t>(n + off);
+            wrong += persist::crc32(seed, p, n) != persist::crc32_scalar(seed, p, n);
+            const std::size_t cut = n / 3;
+            wrong += persist::crc32(persist::crc32(0, p, cut), p + cut, n - cut) != s0;
+        }
+    }
+    CHECK(wrong == 0 && persist::crc32_scalar(0, "123456789", 9) == 0xCBF43926u);
+}
+
 TEST(persistence, p56_writing_to_a_failing_stream) {
     std::ostringstream out;
     out.setstate(std::ios::badbit);

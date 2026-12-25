@@ -76,14 +76,15 @@ add_library(hnsw_lite::hnsw_lite ALIAS hnsw_lite)
 
 # Each SIMD file gets only its own CPU flags; dispatch.cpp checks the CPU at runtime.
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "^(x86_64|AMD64|amd64)$")
-  target_sources(hnsw_lite PRIVATE src/distance_avx2.cpp src/distance_avx512.cpp)
-  target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_AVX2 HNSW_LITE_HAVE_AVX512)
+  target_sources(hnsw_lite PRIVATE src/distance_avx2.cpp src/distance_avx512.cpp src/crc32_pclmul.cpp)
+  target_compile_definitions(hnsw_lite PRIVATE HNSW_LITE_HAVE_AVX2 HNSW_LITE_HAVE_AVX512 HNSW_LITE_HAVE_PCLMUL)
   if(MSVC)
     set_source_files_properties(src/distance_avx2.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX2")
     set_source_files_properties(src/distance_avx512.cpp PROPERTIES COMPILE_OPTIONS "/arch:AVX512")
   else()
     set_source_files_properties(src/distance_avx2.cpp PROPERTIES COMPILE_OPTIONS "-mavx2;-mfma;-mf16c")
-    set_source_files_properties(src/distance_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw")
+    set_source_files_properties(src/distance_avx512.cpp PROPERTIES COMPILE_OPTIONS "-mavx512f;-mavx512bw;-mfma;-mf16c")
+    set_source_files_properties(src/crc32_pclmul.cpp PROPERTIES COMPILE_OPTIONS "-mpclmul;-msse4.1")
   endif()
   # Newer instructions, each only if the compiler (and its assembler) knows them: GCC 12 and
   # Clang 14 for FP16. Without them the library builds and runs the same, with older kernels.

@@ -741,3 +741,69 @@ TEST(hnsw, remove_and_readd_recall) {
     CHECK(recall(h, f, queries, 10, 100) >= 0.95);
     check_graph(h, 0.99);
 }
+
+TEST(hnsw, growing_past_the_visited_lists_other_form) {
+    // Visited lists change form above kBitsetThreshold nodes. An insertion decided ahead marks its
+    // own node, which lies beyond the stored ones: crossing the threshold, the list was prepared in
+    // one form and reset to the other, too small for that mark (a write past its end, seen with
+    // AddressSanitizer). Loaded anew each time: a list used before may have room to spare.
+    constexpr std::size_t kLimit = VisitedList::kBitsetThreshold;
+    HnswParams p;
+    p.M = 2;
+    p.ef_construction = 2;
+    std::vector<float> values(kLimit + 300);
+    for (std::size_t i = 0; i < values.size(); ++i) values[i] = float(i * 7919 % values.size());
+    const auto add = [&](HnswIndex& h, std::size_t from, std::size_t to, std::size_t threads) {
+        h.add_batch(id_range(from, to - from), std::span<const float>(values).subspan(from, to - from), threads);
+    };
+    HnswIndex first(1, Metric::L2, p);
+    add(first, 0, kLimit - 40, 4);
+    std::istringstream below(save_bytes(first));
+    const auto batch = HnswIndex::load(below);
+    add(*batch, kLimit - 40, values.size(), 1);  // one batch across
+    CHECK(batch->size() == values.size());
+    add(first, kLimit - 40, kLimit, 1);
+    std::istringstream at(save_bytes(first));
+    const auto single = HnswIndex::load(at);
+    for (std::size_t i = kLimit; i < kLimit + 3; ++i) single->add(i, std::span(&values[i], 1));  // one by one
+    CHECK(single->size() == kLimit + 3);
+    for (const HnswIndex* h : {batch.get(), single.get()}) CHECK(h->search(std::span(&values[kLimit], 1), 5, 100).size() == 5);
+}
+
+TEST(hnsw, every_metric_and_codec_from_the_codes) {
+    // The graph search has a loop of its own for each kind of code. With a beam as wide as the
+    // index it must return what an exhaustive scan of the same codes does.
+    const std::size_t n = 600, dim = 37;
+    const auto data = clustered(n, dim, 8, 9201);
+    const auto queries = clustered(12, dim, 8, 9202);
+    for (const Metric m : {Metric::L2, Metric::InnerProduct, Metric::Cosine, Metric::L1})
+        for (const CodecKind c : {CodecKind::SQ8, CodecKind::Binary, CodecKind::PQ, CodecKind::PQ4, CodecKind::F16, CodecKind::BF16,
+                                  CodecKind::RaBitQ, CodecKind::RaBitQ2, CodecKind::RaBitQ4}) {
+            if (m == Metric::L1 && is_rabitq(c)) continue;
+            QuantizationParams q;
+            q.codec = c;
+            q.train_after = 300;
+            q.keep_full_vectors = false;
+            HnswParams hp;
+            hp.quantization = q;
+            HnswIndex h(dim, m, hp);
+            FlatIndex f(dim, m, Schema::dynamic(), q);
+            for (std::size_t i = 0; i < n; ++i) {
+                h.add(i, data[i]);
+                f.add(i, data[i]);
+            }
+            std::size_t found = 0;
+            bool distances = true;
+            for (const auto& v : queries) {
+                const auto a = h.search(v, 10, n);
+                const auto b = f.search(v, 10);
+                CHECK(a.size() == 10 && b.size() == 10);
+                for (std::size_t i = 0; i < 10; ++i) {
+                    distances = distances && std::fabs(a[i].distance - b[i].distance) <= 1e-3f * (1.0f + std::fabs(b[i].distance));
+                    for (const auto& r : b) found += r.id == a[i].id;
+                }
+            }
+            CHECK(distances);
+            CHECK(found >= 117);  // of 120: equal distances may order differently
+        }
+}

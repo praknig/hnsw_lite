@@ -23,8 +23,9 @@
 #include "common.h"
 #include "distance.h"
 #include "kernels.h"
+#include "serialize.h"
 
-#if defined(HNSW_LITE_HAVE_AVX2) || defined(HNSW_LITE_HAVE_AVX512)
+#if defined(HNSW_LITE_HAVE_AVX2) || defined(HNSW_LITE_HAVE_AVX512) || defined(HNSW_LITE_HAVE_PCLMUL)
 #define HNSW_LITE_X86 1
 #if defined(_MSC_VER) && !defined(__clang__)
 #include <intrin.h>
@@ -79,6 +80,7 @@ struct X86Features {
     bool avx512f = false;
     bool avx512vnni = false;
     bool avx512fp16 = false;
+    bool pclmul_sse41 = false;
 };
 
 /// Asks the CPU and OS which instruction sets are usable.
@@ -86,6 +88,8 @@ X86Features detect_x86() {
     X86Features f;
     const unsigned max_leaf = cpuid(0, 0).a;
     const CpuidRegs l1 = cpuid(1, 0);
+    // PCLMULQDQ (bit 1) + SSE4.1 (bit 19) need no OS XCR0 state beyond SSE.
+    f.pclmul_sse41 = (l1.c & (1u << 1)) && (l1.c & (1u << 19));  // GCOVR_EXCL_BR_LINE: CPU-dependent
     const bool fma = l1.c & (1u << 12);
     const bool osxsave = l1.c & (1u << 27);  // OS lets us call xgetbv
     const bool avx = l1.c & (1u << 28);
@@ -97,9 +101,9 @@ X86Features detect_x86() {
     const CpuidRegs l7 = cpuid(7, 0);
     const bool f16c = l1.c & (1u << 29);  // float16 conversion: the half-precision kernels need it
     f.avx2_fma = os_saves_ymm && fma && f16c && (l7.b & (1u << 5));  // GCOVR_EXCL_BR_LINE: CPU-dependent
-    // AVX-512F and BW together (bits 16 and 30): the kernels use BW's byte and word
-    // instructions. Every AVX-512 CPU since Skylake-X has both; one with F alone uses AVX2.
-    f.avx512f = os_saves_zmm && (l7.b & (1u << 16)) && (l7.b & (1u << 30));  // GCOVR_EXCL_BR_LINE: CPU-dependent
+    // AVX-512F and BW together (bits 16 and 30), plus AVX2/FMA/F16C for exact-width
+    // sub-512-bit tails. Every AVX-512 CPU since Skylake-X has all of them.
+    f.avx512f = f.avx2_fma && os_saves_zmm && (l7.b & (1u << 16)) && (l7.b & (1u << 30));  // GCOVR_EXCL_BR_LINE: CPU-dependent
     f.avx512vnni = f.avx512f && (l7.c & (1u << 11));  // GCOVR_EXCL_BR_LINE: CPU-dependent
     // The FP16 file is compiled for DQ, VL and VPOPCNTDQ as well: every CPU with FP16 has them.
     f.avx512fp16 = f.avx512vnni && (l7.d & (1u << 23)) && (l7.c & (1u << 14)) && (l7.b & (1u << 17)) && (l7.b & (1u << 31));  // GCOVR_EXCL_BR_LINE: CPU-dependent
@@ -361,5 +365,18 @@ void normalize(std::span<float> v) {
     const double inv_len = 1.0 / std::sqrt(sum);
     for (float& x : v) x = static_cast<float>(x * inv_len);
 }
+
+namespace persist {
+std::uint32_t crc32_hw(std::uint32_t crc, const void* data, std::size_t n) noexcept {
+    using Fn = std::uint32_t (*)(std::uint32_t, const void*, std::size_t) noexcept;
+    static const Fn fn = []() noexcept -> Fn {
+#ifdef HNSW_LITE_HAVE_PCLMUL
+        if (x86_features().pclmul_sse41) return kernels::crc32_pclmul;  // GCOVR_EXCL_BR_LINE: CPU-dependent
+#endif
+        return crc32_scalar;  // GCOVR_EXCL_LINE: fallback on CPUs without PCLMULQDQ
+    }();  // GCOVR_EXCL_BR_LINE: one-time initialization guard
+    return fn(crc, data, n);
+}
+}  // namespace persist
 
 }  // namespace vecdb

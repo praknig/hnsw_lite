@@ -240,6 +240,36 @@ TEST(helpers, visited_many_resets) {
     CHECK(ok);
 }
 
+TEST(helpers, visited_bitset_mode) {
+    constexpr std::size_t kBig = VisitedList::kBitsetThreshold + 1024;
+    constexpr NodeId kFar = static_cast<NodeId>(kBig - 500);
+    VisitedList v;
+    v.reset(kBig);
+    CHECK(v.visit(0) && v.visit(1) && !v.visit(1) && v.visit(kFar));
+    CHECK(v.visited(0) && !v.visited(2) && v.visited(kFar));
+    CHECK(v.mark_ptr(0) != nullptr);
+
+    const NodeId raw_big[] = {0, 2, 2, 64, 65, kFar, kFar + 1};
+    NodeId todo[8] = {};
+    const std::size_t n_big = v.compact_unvisited(raw_big, 7, todo);
+    CHECK(n_big == 4 && todo[0] == 2 && todo[1] == 64 && todo[2] == 65 && todo[3] == kFar + 1);
+
+    v.reset(kBig);
+    CHECK(!v.visited(0) && !v.visited(64) && !v.visited(kFar + 1));
+    for (NodeId w = 0; w < 260; ++w) CHECK(v.visit(w * 64));
+    v.reset(kBig);
+    CHECK(!v.visited(0) && !v.visited(259 * 64));
+    CHECK(v.visit(128));
+
+    // Switch back from bitset mode to 1-byte epoch mode.
+    v.reset(20);
+    CHECK(!v.visited(0) && v.mark_ptr(0) != nullptr);
+    const NodeId raw_small[] = {3, 3, 7, 12};
+    const std::size_t n_small = v.compact_unvisited(raw_small, 4, todo);
+    CHECK(n_small == 3 && todo[0] == 3 && todo[1] == 7 && todo[2] == 12);
+    CHECK(v.visited(3) && v.visited(7) && v.visited(12) && !v.visited(4));
+}
+
 TEST(helpers, pool_independent_lists) {
     VisitedListPool pool;
     auto a = pool.acquire(10);

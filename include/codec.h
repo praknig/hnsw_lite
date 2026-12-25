@@ -221,6 +221,9 @@ public:
         return 0.0f;
     }
 
+    /// Read-only access to the active SIMD code kernels for devirtualized hot loops.
+    const CodeKernels& kernels() const noexcept { return kernels_; }
+
 protected:
     /// The fastest code kernels for this CPU, chosen once (see distance.h).
     CodeKernels kernels_ = get_code_kernels();
@@ -365,9 +368,12 @@ public:
     /// and in range (up to rounding): 0 to 1 with one bit, to the longest grid vector with more. The loader refuses files with any other code, which
     /// could make distances NaN.
     bool valid_code(const std::uint8_t* code) const;
+    /// Precomputed 1 / sqrt(dim), used in distance() to avoid per-neighbor sqrtf/divss.
+    float inv_sqrt_d() const noexcept { return inv_sqrt_d_; }
+    /// Bytes of packed values per code, before its two numbers.
+    std::size_t bit_bytes() const noexcept { return (dim() * bits_ + 7) / 8; }
 
 private:
-    std::size_t bit_bytes() const { return (dim() * bits_ + 7) / 8; }
     std::size_t value(const std::uint8_t* code, std::size_t j) const {  // with 2 or 4 bits: dimension j's, 0 to 2^bits - 1
         const std::size_t per_byte = 8 / bits_;
         return (std::size_t(code[j / per_byte]) >> (bits_ * (j % per_byte))) & ((std::size_t(1) << bits_) - 1);
@@ -380,6 +386,7 @@ private:
     void rotate(std::vector<float>& x) const;    // dim values, in place
     void unrotate(std::vector<float>& x) const;  // its inverse
     std::size_t block_;  // P: the largest power of two not above dim
+    float inv_sqrt_d_;   // 1 / sqrt(dim)
     std::vector<float> centroid_, signs_;
 };
 
@@ -464,7 +471,8 @@ public:
 
     std::size_t parts() const { return parts_; }
     std::size_t centroids() const { return centroids_count_; }
-    std::size_t part_begin(std::size_t p) const;  ///< the first dimension of part p (p up to parts())
+    /// The first dimension of part p (p up to parts()): the first part_extra_ parts have one dimension more.
+    std::size_t part_begin(std::size_t p) const noexcept { return p * part_base_ + (p < part_extra_ ? p : part_extra_); }
     /// Centroid `c` of part `p`: part_begin(p + 1) - part_begin(p) values.
     const float* centroid(std::size_t p, std::size_t c) const {
         const std::size_t b = part_begin(p);
@@ -472,7 +480,7 @@ public:
     }
 
 private:
-    std::size_t parts_, most_, centroids_count_ = 0;
+    std::size_t parts_, most_, part_base_, part_extra_, centroids_count_ = 0;
     std::vector<float> centroids_;  // part by part: centroids_count_ x part dimension
 };
 

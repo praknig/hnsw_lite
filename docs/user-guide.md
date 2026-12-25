@@ -510,7 +510,7 @@ auto all2 = flat.search_batch(queries, /*k=*/10, /*threads=*/4);
 - Every query is checked before any work starts; one invalid query rejects the whole batch.
 - An optional `SearchOptions` (filter, predicate) applies to all queries. Statistics are not filled in for batches.
 - Thread counts are capped at a sensible maximum (64, or 4 per core on larger machines).
-- Each thread holds a visited list of 4 bytes per vector slot, so a batch on 64 threads over 1 million vectors uses about 256 MB extra while it runs. Use fewer threads if memory is tight.
+- Each thread holds a visited list: 1 byte per vector slot up to 262,144 slots, 1 bit beyond (and up to 4 bytes per 64 slots a search touches), so a batch on 64 threads over 1 million vectors uses at most about 16 MB extra while it runs.
 - Keep the thread count the same from call to call: asking for another count rebuilds the thread pool, which costs milliseconds (0, the default, is one per hardware thread).
 
 ## Range search
