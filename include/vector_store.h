@@ -60,7 +60,7 @@ public:
         if (!values_) return static_cast<NodeId>(count_++);  // slots only: counted, not stored
         if ((count_ >> shelf_bits_) >= shelves_.size())  // row lies past the last shelf: untouched until rows are written
             shelves_.emplace_back((mask_ + 1) * pitch_ * sizeof(float), AlignedBlock::Lazy{});
-        shelves_[count_ >> shelf_bits_].commit(((count_ & mask_) + 1) * row_bytes());
+        shelves_[count_ >> shelf_bits_].commit(((count_ & mask_) + 1) * pitch_bytes());
         float* r = row(count_);
         std::copy(v.begin(), v.end(), r);
         std::fill(r + dim_, r + stride_, 0.0f);  // the padding the SIMD kernels read: zero

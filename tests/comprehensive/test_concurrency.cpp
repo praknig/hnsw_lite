@@ -991,6 +991,7 @@ TEST(concurrency, c22_collections_starve_nobody) {
             };
             while (!stop) (void)c.search(q, 5, slow), ++searches;
         });
+    while (searches.load() == 0) std::this_thread::yield();
     const auto start = std::chrono::steady_clock::now();
     for (std::size_t i = 0; i < 200; ++i) {
         Document d;

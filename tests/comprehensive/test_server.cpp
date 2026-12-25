@@ -420,8 +420,9 @@ TEST(server, sv07_impossible_options) {
     o.allow_open_access = false;
     o.api_key = "k";
     Server keyed(o);
+    Server taken(quiet());
     o = quiet();
-    o.port = open.port();
+    o.port = taken.port();
     CHECK_THROWS_AS(std::runtime_error, Server{o});  // taken
     // Collections of the program's own.
     Server s(quiet());

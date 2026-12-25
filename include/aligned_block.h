@@ -35,8 +35,8 @@ class AlignedBlock {
 public:
     explicit AlignedBlock(std::size_t bytes, unsigned char fill = 0)
         : size_(round_up(bytes, kAlign)) {
-        owned_ = static_cast<std::byte*>(::operator new(size_, std::align_val_t{kAlign}));
-        data_ = owned_;
+        owned_ = new Line[size_ / kAlign];
+        data_ = reinterpret_cast<std::byte*>(owned_);
         std::memset(data_, fill, size_);
     }
 
@@ -46,8 +46,8 @@ public:
     /// (a filled 8 MiB block cost 8 MiB at once, even for 100 vectors).
     struct Uninitialized {};
     AlignedBlock(std::size_t bytes, Uninitialized) : size_(round_up(bytes, kAlign)) {
-        owned_ = static_cast<std::byte*>(::operator new(size_, std::align_val_t{kAlign}));
-        data_ = owned_;
+        owned_ = new Line[size_ / kAlign];
+        data_ = reinterpret_cast<std::byte*>(owned_);
     }
 
     /// Like Uninitialized, but callers call commit(used_bytes) before writing past
@@ -64,8 +64,8 @@ public:
             return;
         }
 #endif
-        owned_ = static_cast<std::byte*>(::operator new(size_, std::align_val_t{kAlign}));
-        data_ = owned_;
+        owned_ = new Line[size_ / kAlign];
+        data_ = reinterpret_cast<std::byte*>(owned_);
     }
 
     /// Memory that belongs to someone else (a file mapped into memory), aligned to 64 bytes:
@@ -119,14 +119,17 @@ public:
     std::size_t size() const { return size_; }
 
 private:
+    struct alignas(kAlign) Line {
+        std::byte bytes[kAlign];
+    };
     void release() {
-        if (owned_) ::operator delete(owned_, std::align_val_t{kAlign});
+        delete[] owned_;
 #ifdef _WIN32
         if (reserved_) detail::vm_release(reserved_);
 #endif
     }
     std::byte* data_ = nullptr;
-    std::byte* owned_ = nullptr;
+    Line* owned_ = nullptr;
 #ifdef _WIN32
     std::byte* reserved_ = nullptr;
     std::size_t committed_ = 0;
