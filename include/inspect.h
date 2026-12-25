@@ -11,9 +11,9 @@
 
 namespace vecdb {
 
-enum class StoredKind { Flat, Hnsw, Sparse, Collection, Disk };
+enum class StoredKind { Flat, Hnsw, Sparse, Collection, Disk, MultiVector };
 
-/// "flat", "hnsw", "sparse", "collection" or "disk".
+/// "flat", "hnsw", "sparse", "collection", "disk" or "multivector".
 const char* stored_kind_name(StoredKind kind);
 
 struct StoredInfo {

@@ -10,6 +10,8 @@
  */
 #include <unordered_set>
 #include <mutex>
+#include <numeric>
+#include <random>
 #include "scoring.h"
 #include "hnsw_index.h"
 #include "kmeans.h"
@@ -37,6 +39,7 @@ const HnswParams& validated(const HnswParams& p) {
     if (p.M > kMaxM) throw std::invalid_argument("HnswParams::M must be at most 2048");
     if (p.ef_construction < 1) throw std::invalid_argument("HnswParams::ef_construction must be >= 1");
     validate(p.quantization);
+    if (p.colocate_links && p.quantization.codec != CodecKind::None) throw std::invalid_argument("HnswParams::colocate_links does not work with a codec: its searches read codes, not vectors");
     return p;
 }
 
@@ -52,21 +55,29 @@ HnswIndex::HnswIndex(std::size_t dim, Metric metric, HnswParams params, Schema s
       params_(validated(params)),
       level_factor_(1.0 / std::log(static_cast<double>(params.M))),
       // Cosine and truncation keep the vectors as given (for get_vector).
-      storage_(vecdb::indexed_dim(params.quantization, dim), params.M,
-               keeps_originals(params.quantization, metric, dim), dim),
+      storage_(stored_dim(params.quantization, metric, dim), params.M,
+               keeps_originals(params.quantization, metric, dim), dim, params.quantization.originals, params.colocate_links),
       stride_(storage_.vectors().stride()),
-      scratch_(vecdb::indexed_dim(params.quantization, dim)),
+      scratch_(stored_dim(params.quantization, metric, dim)),
       rng_(params.seed),
-      codec_(make_codec(params.quantization.codec, vecdb::indexed_dim(params.quantization, dim), metric, params.quantization.pq_subspaces)),
+      codec_(make_codec(params.quantization.codec, stored_dim(params.quantization, metric, dim), metric, params.quantization.pq_subspaces)),
       metadata_(std::move(schema)) {
     // A codec that needs no training (half precision) is ready at once: in codes-only
     // mode the float32 vectors are never kept, from the first insert.
     if (codec_ && codec_->trained() && !params_.quantization.keep_full_vectors) storage_.drop_vector_values();
 }
 
+void HnswIndex::colocate_links(bool on) {
+    const auto guard = lock_.write("colocate_links");
+    if (on && codec_) throw std::logic_error("colocate_links: an index with a codec searches codes, not vectors");
+    storage_.colocate(on);
+    params_.colocate_links = on;
+}
+
 void HnswIndex::prepare_checked(std::span<const float> vector) {
     prepare_truncated(scratch_, vector, dim(), metric_);
     if (codec_ && codec_->trained()) codec_->check(scratch_.values());  // before any change: encoding must not fail
+    if (storage_.originals()) storage_.originals()->check(vector);  // likewise
 }
 
 int HnswIndex::random_level() { return random_level(rng_); }
@@ -89,6 +100,9 @@ struct CodeQuery {
     const std::vector<float>* table;
     const std::uint8_t* codes;
     std::size_t code_size;
+    // Set while a graph search chooses candidates in float16 arithmetic (see search_impl).
+    const HalfCodec* half = nullptr;
+    const std::uint16_t* pair = nullptr;
 };
 const CodeQuery*& current_code_query() {
     thread_local const CodeQuery* q = nullptr;
@@ -108,7 +122,8 @@ private:
 
 float HnswIndex::distance_to(const float* query, NodeId node) const {
     if (const CodeQuery* cq = current_code_query(); cq && cq->index == this)
-        return cq->codec->distance(*cq->table, cq->codes + std::size_t(node) * cq->code_size);
+        return cq->pair ? cq->half->distance_pair(cq->pair, cq->codes + std::size_t(node) * cq->code_size)
+                        : cq->codec->distance(*cq->table, cq->codes + std::size_t(node) * cq->code_size);
     if (codes_only() && codec_->direct())  // half precision: straight from the code, no decoding
         return codec_->distance_direct(query, codes_.data() + std::size_t(node) * codec_->code_size());
     thread_local std::vector<float> buffer;  // codes only: the node, decoded
@@ -126,6 +141,8 @@ HnswIndex::NodeDistance HnswIndex::node_distance(const float* query) const {
         d.table = cq->table;
         d.codes = cq->codes;
         d.code_size = cq->code_size;
+        d.half = cq->half;
+        d.pair = cq->pair;
     } else if (codes_only() && codec_->direct()) {  // half precision: the same choice distance_to() makes
         d.path = NodeDistance::Path::Direct;
         d.codec = codec_.get();
@@ -138,6 +155,27 @@ HnswIndex::NodeDistance HnswIndex::node_distance(const float* query) const {
         d.stride = stride_;
     }
     return d;
+}
+
+void HnswIndex::distances(std::span<const float> queries, std::span<const std::uint64_t> ids, std::span<float> out) const {
+    const auto guard = lock_.read();
+    const CodeQueryScope full_precision(nullptr);  // even inside a search of this index that compares codes
+    if (queries.size() % dim() != 0) throw std::invalid_argument("distances: the queries are not whole vectors");
+    const std::size_t nq = queries.size() / dim();
+    if (out.size() != nq * ids.size()) throw std::invalid_argument("distances: out must have room for queries x ids values");
+    std::vector<NodeId> rows(ids.size());
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        const auto slot = storage_.ids().find(ids[i]);
+        if (!slot) throw std::invalid_argument("distances: unknown id " + std::to_string(ids[i]));
+        rows[i] = *slot;
+    }
+    PreparedVector q(indexed_dim());
+    for (std::size_t i = 0; i < nq; ++i) {
+        prepare_truncated(q, queries.subspan(i * dim(), dim()), dim(), metric_);
+        const NodeDistance dist = node_distance(q.data());
+        float* row = out.data() + i * ids.size();
+        for (std::size_t j = 0; j < rows.size(); ++j) row[j] = dist(rows[j]);
+    }
 }
 
 double HnswIndex::norm_of(NodeId a) const { return std::sqrt(std::max(0.0, -double(distance_between(a, a)))); }  // inner product: -dot
@@ -234,11 +272,17 @@ std::vector<float> HnswIndex::stored_copy(NodeId slot) const {
 }
 
 std::vector<float> HnswIndex::read_back(NodeId slot) const {
-    if (storage_.originals()) {
-        const auto v = storage_.original(slot);
-        return std::vector<float>(v.begin(), v.end());
+    if (storage_.originals()) return storage_.originals()->read(slot);
+    if (metric_ == Metric::Hamming) {
+        std::vector<float> bits(dim());
+        unpack_bits(storage_.vectors().get(slot).data(), bits);
+        return bits;
     }
     return stored_copy(slot);
+}
+
+std::vector<float> HnswIndex::original_copy(NodeId slot) const {
+    return storage_.originals() && !storage_.exact_originals() ? storage_.originals()->read(slot) : std::vector<float>{};
 }
 
 bool HnswIndex::same_vector(NodeId a, NodeId b) const {
@@ -367,7 +411,8 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                                                SearchStats* stats, LinkLocks* locks, std::size_t budget, bool* over_budget,
                                                std::size_t sorted) const {
     const NodeDistance dist = node_distance(query);
-    visited.reset(storage_.size());
+    // The excluded node's mark too: a planned or batched insertion's node lies beyond the stored ones.
+    visited.reset(exclude == kEmpty ? storage_.size() : std::max<std::size_t>(storage_.size(), std::size_t(exclude) + 1));
     if (exclude != kEmpty) visited.visit(exclude);  // never step onto the excluded node
     const GraphStorage& graph = storage_.graph();
 
@@ -546,7 +591,11 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
             steps = q_steps;
         };
 
-        if (kind == CodecKind::F16 || kind == CodecKind::BF16) {
+        if (dist.pair) {  // a CPU that computes in float16: the query is float16 too
+            run_quant([half = dist.half, pair = dist.pair](const std::uint8_t* code) { return half->distance_pair(pair, code); });
+        } else if (metric_ == Metric::L1) {  // the kernels below are for L2 and dot products only
+            run_quant([&dist](const std::uint8_t* code) { return dist.code_distance(code); });
+        } else if (kind == CodecKind::F16 || kind == CodecKind::BF16) {
             const bool f16 = kind == CodecKind::F16;
             if (metric_ == Metric::L2) {
                 const auto half_fn = f16 ? k.f16_l2 : k.bf16_l2;
@@ -581,7 +630,7 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                     return static_cast<float>(is_cos ? 1.0 - dot : -dot);
                 });
             }
-        } else if (kind == CodecKind::RaBitQ) {
+        } else if (kind == CodecKind::RaBitQ) {  // one bit; the 2- and 4-bit codes take the last branch
             const auto* const rq = static_cast<const RaBitQCodec*>(codec);
             const auto bits_fn = k.bits_sum;
             const float* const w_ptr = table->data();
@@ -600,7 +649,7 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                 return static_cast<float>(met == Metric::Cosine ? 1.0 - dot : -dot);
             });
         } else {
-            run_quant([=](const std::uint8_t* code) { return codec->distance(*table, code); });
+            run_quant([&dist](const std::uint8_t* code) { return dist.code_distance(code); });  // PQ, PQ4, Binary, RaBitQ2 and RaBitQ4
         }
     } else {
         std::vector<NodeId> copy;  // parallel linking: each list is copied under its lock
@@ -647,7 +696,47 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
     return out;
 }
 
-std::vector<Candidate> HnswIndex::acorn_level0(const float* query, const Candidate& entry, std::size_t ef,
+bool HnswIndex::scarce_around(NodeId node, const Eligibility& eligible, double selectivity, double below) const {
+    if (!(below > 0)) return false;
+    const GraphStorage& graph = storage_.graph();
+    constexpr std::size_t kLook = 256;
+    std::size_t seen = 0, matching = 0;
+    const auto look = [&](NodeId from) {  // (a node seen twice counts twice: only a share is needed)
+        for (const NodeId n : graph.links(from, 0)) {
+            if (n == kEmpty || seen >= kLook) break;
+            ++seen;
+            matching += eligible(n);
+        }
+    };
+    look(node);
+    for (const NodeId n : graph.links(node, 0)) {
+        if (n == kEmpty || seen >= kLook) break;
+        look(n);
+    }
+    const double expected = selectivity * double(seen);
+    return expected >= 4.0 && double(matching) < below * expected;
+}
+
+std::vector<Candidate> HnswIndex::filter_seeds(const float* query, const Eligibility& eligible, std::size_t count,
+                                               double selectivity, SearchStats& stats) const {
+    // Rows in a scattered order that visits each once (a step without a common divisor with
+    // their number), so matches that were added together are not all taken from one place.
+    const std::size_t n = storage_.size();
+    std::size_t step = std::max<std::size_t>(1, static_cast<std::size_t>(double(n) * 0.6180339887498949));
+    while (std::gcd(step, n) != 1) ++step;
+    count = std::min(count, n);
+    const std::size_t most = std::min(n, clamped_count(4.0 * double(count) / std::max(selectivity, 1e-9), n));
+    const NodeDistance dist = node_distance(query);
+    std::vector<Candidate> seeds;
+    for (std::size_t looked = 0, at = 0; looked < most && seeds.size() < count; ++looked, at = (at + step) % n) {
+        const auto node = static_cast<NodeId>(at);
+        if (eligible(node)) seeds.push_back({dist(node), node});
+    }
+    stats.distance_computations += seeds.size();
+    return seeds;  // all of them: those far off are only expanded if nothing nearer is found
+}
+
+std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<const Candidate> entries, std::size_t ef,
                                                VisitedList& visited, const Eligibility& eligible, SearchStats* stats,
                                                std::size_t budget, bool* over_budget) const {
     const NodeDistance dist = node_distance(query);
@@ -682,9 +771,11 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, const Candida
         }
     } give_back{candidates, results, todo};
 
-    visited.visit(entry.id);
-    candidates.push(entry);
-    if (eligible(entry.id)) results.push(entry);
+    for (const Candidate& entry : entries) {
+        visited.visit(entry.id);
+        candidates.push(entry);
+        if (eligible(entry.id)) results.push(entry);
+    }
     std::size_t expanded = 0, computed = 0, steps = 0;
 
     const bool fast_vec = dist.path == NodeDistance::Path::Vectors;
@@ -779,7 +870,7 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
     // full vectors are stored and no repair memo is active (the common build path).
     const bool fast_dist = (t_memo.owner != this && !codes_only());
     const bool fast_code_build = (t_memo.owner != this && codes_only() &&
-                                  (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ));
+                                  (codec_->kind() == CodecKind::SQ8 || is_rabitq(codec_->kind())));
     const bool fast_direct_build = (t_memo.owner != this && codes_only() && codec_->direct());
     const VectorStore& vs = storage_.vectors();
     const DistanceFn fn = distance_;
@@ -925,7 +1016,7 @@ void HnswIndex::link_back(NodeId node, std::span<const NodeId> neighbors, int le
     const std::size_t capacity = level == 0 ? graph.M0() : graph.M();
     const bool fast_dist = (t_memo.owner != this && !codes_only());
     const bool fast_code_build = (t_memo.owner != this && codes_only() &&
-                                  (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ));
+                                  (codec_->kind() == CodecKind::SQ8 || is_rabitq(codec_->kind())));
     const bool fast_direct_build = (t_memo.owner != this && codes_only() && codec_->direct());
     const VectorStore& vs = storage_.vectors();
     const DistanceFn fn = distance_;
@@ -984,6 +1075,7 @@ void HnswIndex::link_back(NodeId node, std::span<const NodeId> neighbors, int le
 }
 
 void HnswIndex::add(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "add");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("add");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kAdd, [&] { return walop::encode_add(id, vector, metadata); }));
@@ -991,7 +1083,7 @@ void HnswIndex::add(std::uint64_t id, std::span<const float> vector, const Metad
 }
 
 void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, const Metadata& metadata, bool prepared,
-                             const InsertPlan* plan) {
+                             const InsertPlan* plan, std::span<const float> original) {
     const RngGuard rng_guard(rng_);  // a failed change draws no level
     note_change(id);  // for a running rebuild(); harmless if nothing changes
     // 1. Validate everything before changing anything (or drawing a random level).
@@ -999,6 +1091,7 @@ void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, co
     else prepare_checked(vector);
     metadata_.validate(metadata);
     if (storage_.ids().find(id)) throw std::invalid_argument("external id already exists");
+    if (original.empty()) original = vector;
     reserve_one_more(free_slots_);  // so a failed insert can always hand its slot back
 
     // 2. Metadata first (into the slot the vector will take), then the vector and
@@ -1006,16 +1099,16 @@ void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, co
     const NodeId slot = free_slots_.empty() ? static_cast<NodeId>(storage_.size()) : free_slots_.back();
     reserve_code(slot);  // may throw: before any change
     const auto undo = metadata_.write(slot, metadata);
-    const bool planned = !prepared && plan_holds(plan, kEmpty, slot);
+    const bool planned = plan_holds(plan, kEmpty, slot);
     const int level = planned ? plan->level : random_level();
     if (planned) rng_ = plan->rng;  // the same draw: the generator is as the plan copied it
     NodeId node;
     try {
         if (!free_slots_.empty()) {
-            node = storage_.insert_into(slot, id, scratch_.values(), level, vector);
+            node = storage_.insert_into(slot, id, scratch_.values(), level, original);
             free_slots_.pop_back();
         } else {
-            node = storage_.insert(id, scratch_.values(), level, vector);
+            node = storage_.insert(id, scratch_.values(), level, original);
         }
     } catch (...) {
         metadata_.undo_write(slot, undo);
@@ -1049,6 +1142,8 @@ void HnswIndex::add_unlocked(std::uint64_t id, std::span<const float> vector, co
 
 void HnswIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors, std::size_t threads,
                           const OperationOptions& options) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     if (!testing::insert_planning()) {  // tests: all of it under the write lock, as before
         const auto guard = lock_.write("add_batch");
         const ChangeLog::Scope logged(log_, log_.begin(walop::kAddBatch, [&] { return walop::encode_add_batch(ids, vectors, {}); }));
@@ -1062,6 +1157,8 @@ void HnswIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const fl
 
 void HnswIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors,
                           std::span<const Metadata> metadata, std::size_t threads, const OperationOptions& options) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     if (metadata.size() != ids.size()) throw std::invalid_argument("add_batch: one metadata entry per vector is required");
     if (!testing::insert_planning()) {  // tests: all of it under the write lock, as before
         const auto guard = lock_.write("add_batch");
@@ -1479,7 +1576,7 @@ std::vector<std::vector<NodeId>> HnswIndex::decide_levels(NodeId node, int level
     // chosen as a neighbor, since it is about to be removed.
     Eligibility eligible{&storage_.ids(), nullptr, nullptr, ignore};
     eligible.include_pending = true;  // a batch's pending nodes are candidates too
-    const bool fast_code_build = codes_only() && (codec_->kind() == CodecKind::SQ8 || codec_->kind() == CodecKind::RaBitQ);
+    const bool fast_code_build = codes_only() && (codec_->kind() == CodecKind::SQ8 || is_rabitq(codec_->kind()));
     thread_local std::vector<float> tl_build_table;
     CodeQuery code_query{this, codec_.get(), &tl_build_table, codes_.data(), fast_code_build ? codec_->code_size() : 0};
     std::optional<CodeQueryScope> code_scope;
@@ -1729,10 +1826,11 @@ void HnswIndex::choose_new_entry() {
 }
 
 bool HnswIndex::remove(std::uint64_t id) {
+    detail::Timed timed(observed_, "remove");
     const auto guard = lock_.write("remove");
     IdMap& ids = storage_.ids();
     const auto node = ids.find(id);
-    if (!node) return false;
+    if (!node) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemove, [&] { return walop::encode_ids(std::span<const std::uint64_t>(&id, 1)); }));
     note_change(id);
     reserve_one_more(free_slots_);  // may throw; nothing changed yet
@@ -1753,21 +1851,23 @@ bool HnswIndex::remove(std::uint64_t id) {
 }
 
 bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) {
+    detail::Timed timed(observed_, "update");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr, plan ? &*plan : nullptr);
+    return replace(id, vector, nullptr, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "update");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata, plan ? &*plan : nullptr);
+    return replace(id, vector, &metadata, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector) { return upsert(id, vector, plan_upsert(id, vector)); }
@@ -1781,12 +1881,13 @@ HnswIndex::UpsertPlan HnswIndex::plan_upsert(std::uint64_t id, std::span<const f
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const UpsertPlan& prepared) {
+    detail::Timed timed(observed_, "upsert");
     // Another index's plan, or another ID's, is not this insertion's: done directly then.
     const InsertPlan* const plan = prepared.owner_ == this && prepared.id_ == id && prepared.plan_ ? &*prepared.plan_ : nullptr;
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = storage_.ids().find(id).has_value();  // logged as what it does: an update or an add
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});
+        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     }));
     if (replace(id, vector, nullptr, plan)) return false;
     add_unlocked(id, vector, {}, false, plan);
@@ -1794,6 +1895,7 @@ bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Up
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "upsert");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = storage_.ids().find(id).has_value();
@@ -1955,7 +2057,9 @@ void HnswIndex::train_codec_unlocked() {
 }
 
 void HnswIndex::train_codec() {
+    detail::Timed timed(observed_, "train_codec");
     const auto guard = lock_.write("train_codec");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kTrainCodec, [] { return std::vector<unsigned char>{}; }));
     train_codec_unlocked();
 }
@@ -2068,18 +2172,20 @@ std::size_t HnswIndex::count_where(const Filter& filter) const {
 }
 
 std::size_t HnswIndex::remove_where(const Filter& filter) {
+    detail::Timed timed(observed_, "remove_where");
     const auto guard = lock_.write("remove_where");
     const std::vector<NodeId> slots = matching_slots(filter);
-    if (slots.empty()) return 0;
+    if (slots.empty()) return timed.items = 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] {  // logged as the IDs it matched
         std::vector<std::uint64_t> ids;
         for (NodeId n : slots) ids.push_back(storage_.ids().external(n));
         return walop::encode_ids(ids);
     }));
-    return remove_slots(slots);
+    return timed.items = remove_slots(slots);
 }
 
 std::size_t HnswIndex::remove_batch(std::span<const std::uint64_t> ids) {
+    detail::Timed timed(observed_, "remove_batch");
     const auto guard = lock_.write("remove_batch");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] { return walop::encode_ids(ids); }));
     std::vector<NodeId> slots;
@@ -2088,7 +2194,7 @@ std::size_t HnswIndex::remove_batch(std::span<const std::uint64_t> ids) {
         if (const auto node = storage_.ids().find(id)) slots.push_back(*node);  // unknown IDs are skipped
     std::sort(slots.begin(), slots.end());
     slots.erase(std::unique(slots.begin(), slots.end()), slots.end());  // repeated IDs count once
-    return remove_slots(slots);
+    return timed.items = remove_slots(slots);
 }
 
 std::size_t HnswIndex::remove_slots(const std::vector<NodeId>& slots) {
@@ -2122,10 +2228,11 @@ std::size_t HnswIndex::remove_slots(const std::vector<NodeId>& slots) {
 }
 
 std::size_t HnswIndex::set_metadata_where(const Filter& filter, const Metadata& changes) {
+    detail::Timed timed(observed_, "set_metadata_where");
     const auto guard = lock_.write("set_metadata_where");
     metadata_.validate(changes);  // rejected even when nothing matches
     const std::vector<NodeId> slots = matching_slots(filter);
-    if (slots.empty()) return 0;
+    if (slots.empty()) return timed.items = 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadataIds, [&] {  // logged as the IDs it matched
         std::vector<std::uint64_t> ids;
         for (NodeId n : slots) ids.push_back(storage_.ids().external(n));
@@ -2135,13 +2242,14 @@ std::size_t HnswIndex::set_metadata_where(const Filter& filter, const Metadata& 
     MetadataStore staged = metadata_;  // all or nothing: change a copy, swap it in when complete
     for (NodeId n : slots) staged.update(n, changes);
     metadata_ = std::move(staged);
-    return slots.size();
+    return timed.items = slots.size();
 }
 
 bool HnswIndex::set_metadata(std::uint64_t id, const Metadata& metadata) {
+    detail::Timed timed(observed_, "set_metadata");
     const auto guard = lock_.write("set_metadata");
     const auto node = storage_.ids().find(id);
-    if (!node) return false;
+    if (!node) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadata, [&] { return walop::encode_set_metadata(std::span<const std::uint64_t>(&id, 1), metadata); }));
     note_change(id);
     metadata_.update(*node, metadata);
@@ -2157,7 +2265,7 @@ std::optional<Metadata> HnswIndex::get_metadata(std::uint64_t id) const {
 
 std::vector<SearchResult> HnswIndex::search(std::span<const float> query, std::size_t k,
                                             std::size_t ef) const {
-    return search(query, k, ef, SearchOptions{});
+    return search(query, k, ef, SearchOptions{});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 Eligibility HnswIndex::eligibility(const SearchOptions& options, std::optional<CompiledFilter>& holder) const {
@@ -2168,6 +2276,11 @@ Eligibility HnswIndex::eligibility(const SearchOptions& options, std::optional<C
 }
 
 std::vector<SearchResult> HnswIndex::search(std::span<const float> query, std::size_t k, std::size_t ef,
+                                            const SearchOptions& options) const {
+    return detail::observed_search(observed_, k, options, [&](const SearchOptions& o) { return search_now(query, k, ef, o); });
+}
+
+std::vector<SearchResult> HnswIndex::search_now(std::span<const float> query, std::size_t k, std::size_t ef,
                                             const SearchOptions& options) const {
     const bool modify = options.modifiers && !options.modifiers->empty();
     if (modify || options.diversity) {  // opt-in: a larger pool, re-scored by metadata and/or diversified
@@ -2226,7 +2339,8 @@ std::vector<SearchResult> HnswIndex::search(std::span<const float> query, std::s
     std::vector<NodeId> rows;
     restrict_to(options, rows, eligible);
     SearchStats stats;
-    auto results = search_impl(q.data(), k, ef, eligible, options.strategy,
+    const auto [beam, strategy] = effort(options, k, ef);
+    auto results = search_impl(q.data(), k, beam, eligible, strategy,
                                options.planner ? *options.planner : planner_, stats);
     if (options.stats) *options.stats = stats;
     return results;
@@ -2306,6 +2420,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     if (k == 0 || live_ == 0) return {};
     k = std::min(k, live_);                          // cannot return more than exists
     ef = std::min(std::max(ef, k), storage_.size());  // at least k, at most every node
+    const std::size_t asked_ef = ef;                  // before a plan widens it
 
     // Plan: no filter means a plain graph search unless exact search is forced.
     Strategy run = strategy == Strategy::ForceExact ? Strategy::ForceExact : Strategy::ForceGraph;
@@ -2338,6 +2453,24 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         code_scope.emplace(&code_query);
     }
     const bool rerank = coded && params_.quantization.rerank && !codes_only();  // nothing to re-rank with otherwise
+    // float16 codes on a CPU that computes in float16: a graph search chooses its candidates
+    // that way (about twice as fast), and their distances are then computed as usual. Exact
+    // scans never do: a slightly different order could cost them a result.
+    thread_local std::vector<std::uint16_t> tl_pair;
+    std::vector<std::uint16_t> pair = std::move(tl_pair);
+    struct ReturnPair {
+        std::vector<std::uint16_t>& p;
+        ~ReturnPair() { tl_pair = std::move(p); }
+    } return_pair{pair};
+    bool paired = false;
+    if (coded && run != Strategy::ForceExact && codec_->kind() == CodecKind::F16) {
+        const auto* half = static_cast<const HalfCodec*>(codec_.get());
+        if (half->has_pair() && half->prepare_pair(std::span<const float>(query, indexed_dim()), pair)) {
+            code_query.half = half;
+            code_query.pair = pair.data();
+            paired = true;
+        }
+    }
 
     // A filtered graph or ACORN search the planner chose gets a budget of distances: past
     // it, an exact scan of the estimated matches is cheaper (PlannerParams::fallback_factor).
@@ -2363,6 +2496,21 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         for (int l = max_level_; l > 0; --l) current = greedy_closest(query, current, l, kEmpty);
         return current;
     };
+    std::optional<Candidate> start;
+    if (run != Strategy::ForceExact) start = descend();
+    std::vector<Candidate> seeds;  // where the matches are, if not around the query
+    if (strategy == Strategy::Auto && eligible.filtered() && run != Strategy::ForceExact &&
+        scarce_around(start->id, eligible, stats.selectivity, params.correlation_below)) {
+        seeds = filter_seeds(query, eligible, params.seeds, stats.selectivity, stats);
+        if (!seeds.empty()) {
+            run = stats.strategy = Strategy::ForceAcorn;
+            stats.reason = PlanReason::Correlated;
+            // A graph search's ef was widened for its non-matching nodes: ACORN's holds matches
+            // only. Twice as wide as usual: from far away, matches differ little in distance,
+            // and more of them must be compared (recall 0.96 with the usual beam, 0.98 and up so).
+            ef = std::min(storage_.size(), clamped_count(double(asked_ef) * 2.0 * params.acorn_ef_multiplier, storage_.size()));
+        }
+    }
     // Pre-evaluate a compact 1-bit/slot bitset for filtered ACORN traversal when its
     // one-time cost beats per-visit filter checks: always for indexed filters (O(matches)
     // posting scatter), and for unindexed filters when selectivity <= 20% (where 2-hop
@@ -2377,15 +2525,14 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
                                      eligible.exclude, tl_filter_bits);
         run_eligible.filter_bits = tl_filter_bits.data();
     }
-    std::optional<Candidate> start;
     if (run == Strategy::ForceAcorn) {
         stats.ef = ef;
-        start = descend();
+        const std::span<const Candidate> starts = seeds.empty() ? std::span<const Candidate>(&*start, 1) : std::span<const Candidate>(seeds);
         if (reused_visited) {
-            found = acorn_level0(query, *start, ef, *reused_visited, run_eligible, &stats, budget, &over_budget);
+            found = acorn_level0(query, starts, ef, *reused_visited, run_eligible, &stats, budget, &over_budget);
         } else {
             auto visited = visited_pool_.acquire(storage_.size());
-            found = acorn_level0(query, *start, ef, *visited, run_eligible, &stats, budget, &over_budget);
+            found = acorn_level0(query, starts, ef, *visited, run_eligible, &stats, budget, &over_budget);
         }
         if (!over_budget && found.size() < k) {
             // The matches are scattered beyond two hops of where the search went:
@@ -2396,9 +2543,9 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     }
     if (run == Strategy::ForceGraph && !over_budget) {
         stats.ef = ef;
-        const Candidate current = start ? *start : descend();
+        const Candidate current = *start;
         // Only the order this needs: the best k, or none when re-ranking (it sorts again).
-        const std::size_t sorted = rerank ? 0 : k;
+        const std::size_t sorted = rerank || paired ? 0 : k;
         auto run_level0 = [&](VisitedList& visited) {
             const Candidate first_entry[1] = {current};
             found = search_level(query, first_entry, ef, 0, visited, kEmpty, run_eligible, &stats, nullptr, budget, &over_budget, sorted);
@@ -2425,12 +2572,17 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         // recall; in cost, at most fallback_factor + 1 times the exact scan.
         stats.strategy = run = Strategy::ForceExact;
         stats.reason = PlanReason::ExactFallback;
+        code_query.pair = nullptr;  // an exact scan
+        paired = false;
         const std::size_t wanted = rerank ? std::min(live_, saturating_mul(k, params_.quantization.rerank_factor)) : k;
         found = exact_scan(query, wanted, eligible, stats);
     }
     code_scope.reset();  // full precision from here on
     if (rerank) {
         for (Candidate& c : found) c.distance = distance_to(query, c.id);
+        std::sort(found.begin(), found.end());
+    } else if (paired) {
+        for (Candidate& c : found) c.distance = codec_->distance(table, codes_.data() + std::size_t(c.id) * codec_->code_size());
         std::sort(found.begin(), found.end());
     }
     if (found.size() > k) found.resize(k);
@@ -2442,11 +2594,126 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     return results;
 }
 
+EfCurve HnswIndex::tune_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const {
+    if (k == 0) throw std::invalid_argument("tune_ef: k must be at least 1");
+    if (options.sample == 0) throw std::invalid_argument("TuneOptions::sample must be at least 1");
+    const auto guard = lock_.read();
+    if (!queries.empty()) (void)validate_batch(queries, dim(), metric_);
+    const std::lock_guard<std::mutex> one_at_a_time(curves_mutex_);
+    EfCurve curve = measure_ef(k, queries, options);
+    if (curve.points.empty()) curves_.erase(k);
+    else curves_[k] = curve;
+    return curve;
+}
+
+std::pair<std::size_t, Strategy> HnswIndex::effort(const SearchOptions& options, std::size_t k, std::size_t ef) const {
+    if (!options.target_recall) return {ef, options.strategy};
+    const double target = *options.target_recall;
+    if (!(target > 0.0 && target <= 1.0)) throw std::invalid_argument("SearchOptions::target_recall must be more than 0 and at most 1");
+    if (target == 1.0 && options.strategy == Strategy::Auto) return {ef, Strategy::ForceExact};
+    if (k == 0 || live_ == 0 || options.strategy == Strategy::ForceExact || options.among) return {ef, options.strategy};
+    k = std::min(k, live_);
+    const std::lock_guard<std::mutex> one_at_a_time(curves_mutex_);
+    auto it = curves_.find(k);
+    const bool stale = it != curves_.end() && (live_ / 2 > it->second.vectors || live_ < it->second.vectors / 2);
+    if (it == curves_.end() || stale) {
+        EfCurve curve = measure_ef(k, {}, TuneOptions{});
+        if (curves_.size() >= 64) curves_.clear();  // a different k with every search: keep only the latest
+        it = curves_.insert_or_assign(k, std::move(curve)).first;
+    }
+    return {it->second.ef_for(target), options.strategy};
+}
+
+EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const {
+    EfCurve curve;
+    curve.k = k;
+    curve.vectors = live_;
+    if (live_ == 0) return curve;
+    k = std::min(k, live_);
+    const detail::SearchStopScope no_limit(SearchOptions{}, nullptr);  // not the deadline of the search that asked
+    const CodeQueryScope own_query(nullptr);                            // nor its query (when called within one)
+    std::vector<PreparedVector> trials;
+    if (!queries.empty()) {
+        for (std::size_t i = 0; i < queries.size() / dim(); ++i) {
+            trials.emplace_back(indexed_dim());
+            prepare_truncated(trials.back(), queries.subspan(i * dim(), dim()), dim(), metric_);
+        }
+    } else {
+        std::vector<NodeId> nodes;
+        nodes.reserve(live_);
+        for (NodeId n = 0; n < storage_.size(); ++n)
+            if (!storage_.ids().is_deleted(n)) nodes.push_back(n);
+        std::mt19937_64 rng(options.seed);  // its raw output: the same on every platform
+        const std::size_t take = std::min(options.sample, nodes.size());
+        for (std::size_t i = 0; i < take; ++i) {
+            std::swap(nodes[i], nodes[i + std::size_t(rng() % (nodes.size() - i))]);  // a partial shuffle
+            std::vector<float> v = stored_copy(nodes[i]);
+            std::vector<NodeId> near;
+            for (const NodeId other : storage_.graph().links(nodes[i], 0)) {
+                if (other == kEmpty) break;
+                if (!storage_.ids().is_deleted(other)) near.push_back(other);
+            }
+            if (!near.empty()) {
+                const std::vector<float> w = stored_copy(near[std::size_t(rng() % near.size())]);
+                for (std::size_t j = 0; j < v.size(); ++j) {
+                    if (metric_ == Metric::Hamming) {  // packed bits: each from one of the two (the exponent is the same in both)
+                        const auto a = std::bit_cast<std::uint32_t>(v[j]), b = std::bit_cast<std::uint32_t>(w[j]);
+                        const auto mask = static_cast<std::uint32_t>(rng());
+                        v[j] = std::bit_cast<float>((a & mask) | (b & ~mask));
+                    } else {
+                        v[j] = 0.5f * v[j] + 0.5f * w[j];
+                    }
+                }
+            }
+            trials.emplace_back(indexed_dim());
+            trials.back().prepare(v, metric_);  // (packed bits are copied as they are)
+        }
+    }
+    curve.queries = trials.size();
+
+    // The true nearest: an exact scan at full precision where that is affordable. An index
+    // that keeps only codes is compared with a scan of those: the same distances.
+    const std::size_t n = storage_.size();
+    const Eligibility live{&storage_.ids(), nullptr, nullptr};
+    curve.exact_truth = trials.size() <= options.max_exact_distances / live_;
+    const std::size_t widest = std::min(n, std::max<std::size_t>(saturating_mul(20, k), 1000));
+    std::vector<std::vector<SearchResult>> truth(trials.size());
+    for (std::size_t t = 0; t < trials.size(); ++t) {
+        const float* q = trials[t].data();
+        SearchStats ignored;
+        if (!curve.exact_truth) {
+            truth[t] = search_impl(q, k, saturating_mul(2, widest), live, Strategy::ForceGraph, planner_, ignored);
+        } else if (codes_only()) {
+            truth[t] = search_impl(q, k, k, live, Strategy::ForceExact, planner_, ignored);
+        } else {
+            for (const Candidate& c : exact_scan(q, k, live, ignored)) truth[t].push_back({storage_.ids().external(c.id), c.distance});
+        }
+    }
+    double reached = 0;
+    for (std::size_t ef = k;;) {
+        std::size_t hits = 0, wanted = 0;
+        for (std::size_t t = 0; t < trials.size(); ++t) {
+            SearchStats ignored;
+            const auto found = search_impl(trials[t].data(), k, ef, live, Strategy::ForceGraph, planner_, ignored);
+            wanted += truth[t].size();
+            for (const SearchResult& r : found)  // as near as the k-th nearest: right, whichever of equals it is
+                hits += r.distance <= truth[t].back().distance;
+        }
+        reached = std::max(reached, std::min(1.0, double(hits) / double(wanted)));
+        curve.points.push_back({ef, reached});
+        if (ef >= widest || reached >= 0.9999) return curve;
+        ef = std::min(widest, ef + std::max<std::size_t>(1, ef / 4));
+    }
+}
+
 std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                std::size_t ef, std::size_t threads,
                                                                const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_batch");
+    timed.event.k = k;
     const auto guard = lock_.read();
-    const std::size_t nq = validate_batch(queries, dim());  // every query checked before any work
+    const std::size_t nq = validate_batch(queries, dim(), metric_);  // every query checked before any work
+    timed.event.queries = nq;
     std::optional<CompiledFilter> compiled;
     Eligibility eligible = eligibility(options, compiled);
     std::vector<NodeId> rows;
@@ -2460,6 +2727,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
                                      eligible.exclude, batch_bits);
         eligible.filter_bits = batch_bits.data();
     }
+    const std::pair<std::size_t, Strategy> how = effort(options, k, ef);  // (a pair: Clang 15 cannot capture structured bindings)
     std::atomic<bool> any_stopped{false};
     std::atomic<std::size_t> next{0};
     auto worker_loop = [&](std::size_t) {
@@ -2475,7 +2743,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
             } note{stop, any_stopped};
             prepare_truncated(q, queries.subspan(i * dim(), dim()), dim(), metric_);
             SearchStats stats;
-            results[i] = search_impl(q.data(), k, ef, eligible, options.strategy, params, stats, &(*visited));
+            results[i] = search_impl(q.data(), k, how.first, eligible, how.second, params, stats, &(*visited));
         }
     };
     if (threads == 1 || nq <= 1) {
@@ -2485,11 +2753,15 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
         pool_.get(workers)->parallel_for(workers, worker_loop);
     }
     if (options.stats) options.stats->stopped_early = any_stopped.load();
+    if (timed)
+        for (const auto& r : results) timed.event.results += r.size();
     return results;
 }
 
 std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, float radius,
                                                   std::size_t max_results, const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_range");
+    timed.event.k = max_results;
     const auto guard = lock_.read();
     // Full precision: shadows the code marker of a search this one may be nested in
     // (from its predicate), which would otherwise compare codes with that search's query.
@@ -2567,17 +2839,22 @@ std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, 
     std::vector<SearchResult> results;
     results.reserve(hits.size());
     for (const Candidate& c : hits) results.push_back({storage_.ids().external(c.id), c.distance});
+    timed.event.results = results.size();
     return results;
 }
 
 CompactStats HnswIndex::compact(const OperationOptions& options) {
+    detail::Timed timed(observed_, "compact");
     const auto guard = lock_.write("compact");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kCompact, [] { return std::vector<unsigned char>{}; }));
     return compact_unlocked(options);
 }
 
 CompactStats HnswIndex::reorder(const OperationOptions& options) {
+    detail::Timed timed(observed_, "reorder");
     const auto guard = lock_.write("reorder");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kReorder, [] { return std::vector<unsigned char>{}; }));
     return reorder_unlocked(options);
 }
@@ -2613,7 +2890,7 @@ CompactStats HnswIndex::reorder_unlocked(const OperationOptions& options) {
     // a node's neighbors are near it in space, so mostly in its group, and so near
     // it in memory. Deterministic (k-means with a fixed seed, any thread count).
     const std::size_t dims = storage_.vectors().dim();
-    if (order.size() >= 1024 && storage_.vectors().has_values()) {
+    if (order.size() >= 1024 && storage_.vectors().has_values() && metric_ != Metric::Hamming) {  // k-means over packed bits means nothing
         // Groups of about 1,024 nodes: near a CPU's L2 cache in size at common dimensions,
         // and assigning n nodes costs n * k distances, so k is kept small.
         const std::size_t k = std::min<std::size_t>(std::max<std::size_t>(2, order.size() / 1024), 4096);
@@ -2649,7 +2926,7 @@ CompactStats HnswIndex::reorder_unlocked(const OperationOptions& options) {
     for (const NodeId n : order) {
         const std::vector<float> decoded = values ? std::vector<float>{} : stored_copy(n);  // codes only: as stored
         const std::span<const float> v = values ? storage_.vectors().get(n) : std::span<const float>(decoded);
-        const std::span<const float> original = storage_.originals() ? storage_.original(n) : std::span<const float>{};
+        const std::vector<float> original = storage_.originals() ? storage_.originals()->read(n) : std::vector<float>{};  // float16 converts back exactly
         const NodeId placed = fresh.storage_.insert(ids.external(n), v, graph.level(n), original);
         (void)fresh.metadata_.write(placed, metadata_.read(n));
         control.advance();
@@ -2699,6 +2976,8 @@ void HnswIndex::maybe_auto_compact() noexcept {
     const std::size_t free = free_slots_.size();
     if (auto_compact_ <= 0 || live_ == 0 || double(free) <= auto_compact_ * double(live_ + free)) return;
     try {
+        detail::Timed timed(observed_, "compact");
+        timed.items = live_;
         (void)compact_unlocked({});
     } catch (...) {  // GCOVR_EXCL_LINE: only out of memory; the index is intact (compact's guarantee), so the next change tries again
     }
@@ -2717,10 +2996,12 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
     // The vector each node is inserted from: the original as given, or, where the stored
     // vector is the original (L2 and inner product, full width, floats kept), the stored
     // one, which preparing again copies exactly. Elsewhere (cosine without originals, whose
-    // normalizing again could move a bit, or codes only), the insertion is as before.
-    const bool batched = storage_.originals() || (!codes_only() && metric_ != Metric::Cosine && indexed_dim() == dim());
+    // normalizing again could move a bit, packed bits, or codes only), the insertion is as before;
+    // but where QuantizationParams::originals says what to keep, stored vectors are copied in batches.
+    const bool copied = storage_.vectors().has_values() && keeps_as_stored(params_.quantization, metric_, dim());
+    const bool batched = copied || storage_.exact_originals() || (!storage_.originals() && !codes_only() && metric_ != Metric::Cosine && metric_ != Metric::Hamming && indexed_dim() == dim());
     auto source = [&](NodeId n) {
-        return storage_.originals() ? storage_.original(n) : storage_.vectors().get(n).first(dim());
+        return storage_.exact_originals() ? storage_.original(n) : copied ? storage_.vectors().get(n) : storage_.vectors().get(n).first(dim());
     };
     if (batched) {
         // In batches: every node of a batch decides its links at once, in parallel, against
@@ -2739,7 +3020,7 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
             const std::size_t batch = fresh.live_ < 1024 ? 1 : std::min<std::size_t>(256, fresh.live_ / 32);
             const std::size_t end = std::min(live.size(), start + batch);
             if (end - start == 1) {
-                fresh.add_unlocked(ids.external(live[start]), source(live[start]), metadata_.read(live[start]));
+                fresh.add_unlocked(ids.external(live[start]), source(live[start]), metadata_.read(live[start]), copied, nullptr, original_copy(live[start]));
                 control.advance();
                 start = end;
                 continue;
@@ -2758,14 +3039,15 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
             const NodeId entry = fresh.entry_;
             pool_.get(options.threads)->parallel_for(end - start, [&](std::size_t j) {  // reading only: the graph as the batch began
                 InsertPlan& plan = plans[j];
-                prepare_truncated(plan.vector, source(live[start + j]), dim(), metric_);
+                if (copied) plan.vector.prepare(source(live[start + j]), Metric::L2);  // copied exactly
+                else prepare_truncated(plan.vector, source(live[start + j]), dim(), metric_);
                 if (plan.level <= top)
                     plan.chosen = fresh.decide_levels(plan.slot, plan.level, kEmpty, plan.vector.data(), entry, top, nullptr, plan.vector.data());
             });
             for (std::size_t j = start; j < end; ++j) {
                 const InsertPlan& plan = plans[j - start];
-                fresh.add_unlocked(ids.external(live[j]), source(live[j]), metadata_.read(live[j]), false,
-                                   plan.level <= top ? &plan : nullptr);
+                fresh.add_unlocked(ids.external(live[j]), source(live[j]), metadata_.read(live[j]), copied,
+                                   plan.level <= top ? &plan : nullptr, original_copy(live[j]));
                 control.advance();
             }
             start = end;
@@ -2773,15 +3055,12 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
     } else
     for (NodeId n = 0; n < storage_.size(); ++n)
         if (!ids.is_deleted(n)) {
-            // Nobody else sees `fresh`. Vectors as given are prepared again exactly as
-            // at their first insert; without them, the stored vectors are copied exactly
-            // (normalizing an already normalized vector again could change its last bits).
-            if (storage_.originals()) fresh.add_unlocked(ids.external(n), storage_.original(n), metadata_.read(n));
-            else {  // codes only: the decoded vector places the node, and its code is kept as it is
-                fresh.code_given_ = codes_only() ? codes_.data() + std::size_t(n) * codec_->code_size() : nullptr;
-                fresh.add_unlocked(ids.external(n), stored_copy(n), metadata_.read(n), true);
-                fresh.code_given_ = nullptr;
-            }
+            // Nobody else sees `fresh`. The stored vectors are copied exactly (normalizing an
+            // already normalized vector again could change its last bits). With codes only, the
+            // decoded vector places the node, and its code is kept as it is.
+            fresh.code_given_ = codes_only() ? codes_.data() + std::size_t(n) * codec_->code_size() : nullptr;
+            fresh.add_unlocked(ids.external(n), stored_copy(n), metadata_.read(n), true, nullptr, original_copy(n));
+            fresh.code_given_ = nullptr;
             control.advance();
         }
 

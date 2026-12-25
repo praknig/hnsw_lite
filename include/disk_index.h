@@ -34,6 +34,7 @@
 #include "filter.h"
 #include "health.h"
 #include "metadata.h"
+#include "observe.h"
 #include "vamana.h"
 
 namespace vecdb {
@@ -236,8 +237,14 @@ public:
     /// Blocks read from disk since opening (each node read counts its blocks).
     std::uint64_t blocks_read() const { return blocks_read_.load(std::memory_order_relaxed); }
 
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
+
 private:
     DiskIndex() = default;
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(std::span<const float> query, std::size_t k, const DiskSearchParams& params, const SearchOptions& options,
+                                         DiskSearchStats* stats) const;
     std::uint64_t node_offset(NodeId node) const;  // file offset of the node's record
     std::uint64_t node_block(NodeId node) const;   // its first node block
 
@@ -255,6 +262,7 @@ private:
     std::unordered_map<std::uint64_t, NodeId> node_of_;
     std::vector<std::pair<std::uint64_t, NodeId>> by_id_;  // sorted by ID, for scan()
     MetadataStore metadata_;
+    detail::Observed observed_{"disk"};
     mutable std::atomic<std::uint64_t> blocks_read_{0};
 };
 

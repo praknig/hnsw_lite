@@ -50,6 +50,13 @@ public:
         if (metric == Metric::Cosine) normalize({dst, dim_});
     }
 
+    /// Packs `v`, each value 0 or 1 (std::invalid_argument otherwise, the contents left
+    /// unchanged), for Metric::Hamming. dim() is packed_bits_dim(v.size()).
+    void prepare_bits(std::span<const float> v) {
+        if (packed_bits_dim(v.size()) != dim_) throw std::invalid_argument("vector has wrong dimension");
+        pack_bits(v, mutable_data());
+    }
+
     /// Start of the padded row; pass this and stride() to a DistanceFn.
     const float* data() const { return reinterpret_cast<const float*>(block_.data()); }
 
@@ -69,12 +76,18 @@ private:
     AlignedBlock block_;
 };
 
-/// Prepares an input vector of `input_dim` values for an index that may use
+/// Prepares an input vector of `input_dim` values for an index. For Metric::Hamming, checks
+/// that every value is 0 or 1 and packs them (pack_bits()). An index may also use
 /// only its first out.dim() values (Matryoshka truncation): checks the whole
 /// vector (its size, and that every value is finite, including the part that is
 /// cut off), then prepares the first out.dim() values (normalizing those for
 /// cosine). Without truncation it is exactly out.prepare(v, metric).
 inline void prepare_truncated(PreparedVector& out, std::span<const float> v, std::size_t input_dim, Metric metric) {
+    if (metric == Metric::Hamming) {
+        if (v.size() != input_dim) throw std::invalid_argument("vector has wrong dimension");
+        out.prepare_bits(v);
+        return;
+    }
     if (out.dim() == input_dim) {
         out.prepare(v, metric);
         return;

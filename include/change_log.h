@@ -15,6 +15,7 @@
 #include <optional>
 #include <stdexcept>
 
+#include "observe.h"
 #include "wal.h"
 #include "wal_ops.h"
 
@@ -22,12 +23,15 @@ namespace vecdb {
 
 class ChangeLog {
 public:
+    /// Flushes are reported to `observed` (which must outlive this).
+    explicit ChangeLog(const detail::Observed* observed) : observed_(observed) {}
     bool attached() const { return log_.has_value(); }
     void attach(WalWriter log) {
         if (log.next_lsn() == 0) throw std::invalid_argument("attach_log: LSN 0 is reserved (means not logged)");
         log_ = std::move(log);
         failed_ = false;
         synced_ = 0;
+        unsynced_.store(0, std::memory_order_relaxed);
     }
     std::optional<WalWriter> detach() {
         std::optional<WalWriter> out = std::move(log_);
@@ -41,6 +45,7 @@ public:
         log_ = std::move(log);
         failed_ = false;
         synced_ = 0;
+        unsynced_.store(0, std::memory_order_relaxed);
     }
     /// Durability::Synced: each record is flushed before its change is applied.
     void set_sync_each(bool on) { sync_each_ = on; }
@@ -58,8 +63,10 @@ public:
     std::uint64_t begin(std::uint8_t type, Encode&& encode) {
         if (!log_) return 0;
         if (failed_) throw std::runtime_error("index changes refused: its write-ahead log failed (checkpoint, or attach a new one)");
+        const std::uint64_t before = log_->size();
         const std::uint64_t lsn = log_->append(type, encode());
-        if (sync_each_) log_->sync();
+        unsynced_.fetch_add(log_->size() - before, std::memory_order_relaxed);
+        if (sync_each_) sync();
         return lsn;
     }
 
@@ -70,11 +77,23 @@ public:
         const std::uint64_t size = log_->size();
         if (size == synced_) return;
         try {
-            log_->sync();
+            sync();
             synced_ = size;
         } catch (...) {  // the writer is now broken: changes are refused until a checkpoint
         }
     }
+
+    /// Makes the log durable. Throws std::runtime_error; the log is then broken.
+    void sync() {
+        detail::Timed timed(*observed_, "log_sync");
+        const std::uint64_t waiting = unsynced_.load(std::memory_order_relaxed);
+        timed.bytes = waiting;
+        writer().sync();
+        unsynced_.fetch_sub(waiting, std::memory_order_relaxed);  // appended meanwhile: may or may not be on disk
+    }
+
+    /// Bytes appended since the last flush.
+    std::uint64_t unsynced() const { return unsynced_.load(std::memory_order_relaxed); }
 
     /// Appends an abort record for `lsn` if the scope is left by an exception.
     class Scope {
@@ -108,6 +127,8 @@ private:
     bool failed_ = false;
     bool sync_each_ = false;
     std::uint64_t synced_ = 0;
+    std::atomic<std::uint64_t> unsynced_{0};  // read without a lock
+    const detail::Observed* observed_;
 };
 
 }  // namespace vecdb

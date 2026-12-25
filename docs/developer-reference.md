@@ -56,6 +56,8 @@ Every search returns `SearchResult { std::uint64_t id; float distance; }`, close
 | `Metric::L2` | The **squared** Euclidean distance (no square root: faster, and it ranks identically) | Coordinates, or data where actual distances matter |
 | `Metric::InnerProduct` | **Minus** the dot product (so a larger dot product is a smaller distance; distances are often negative) | Embeddings trained for dot-product similarity, recommendations |
 | `Metric::Cosine` | 1 − cosine similarity: 0 for the same direction, 1 for perpendicular, 2 for opposite | Most text embeddings; the length of the vectors does not matter |
+| `Metric::L1` | The sum of absolute differences | Data with outliers; histograms |
+| `Metric::Hamming` | The number of values that differ | Binary embeddings: every value must be 0 or 1 (`std::invalid_argument` otherwise); stored in a bit each |
 
 With `Cosine`, vectors and queries are normalized to length 1 automatically; a vector of all zeros stays zero (distance 1 to everything). With `L2`, remember that radii in range searches are squared too: convert an ordinary radius with `l2_radius(r)`, which returns `r * r`.
 
@@ -122,6 +124,8 @@ Settings chosen when a collection is created. Start from [`CollectionOptions::pr
 | `maintenance` | `MaintenancePolicy{}` | When maintenance runs (manual by default). See [Maintenance](#28-maintenance). **Not saved** with the collection: `load()` starts with manual maintenance, and `open()` takes it from the options you pass. |
 | `ttl` | off | **Opt-in expiry** (`TtlOptions { bool enabled; std::int64_t default_ms; }`): documents with an expiry time (`Document::expires_at`, or now + `default_ms` when that is above 0) disappear from searches, counts, `get` and `contains` the moment it passes, and are freed by `remove_expired()` or maintenance. **Saved with the collection** (only when not the defaults, so other files are unchanged): `load()` and `open()` keep it. Passing it at `open()` switches the feature on; leaving it out never switches it off (`set_ttl` and `set_string_ids` do). |
 | `string_ids` | false | **Opt-in string keys** (names, UUIDs): enables the `std::string_view` overloads of `add`, `upsert`, `get`, `contains` and `remove`. **Saved with the collection** (only when not the defaults, so other files are unchanged): `load()` and `open()` keep it. Passing it at `open()` switches the feature on; leaving it out never switches it off (`set_ttl` and `set_string_ids` do). |
+| `vectors` | none | **Named vectors:** more vectors per document, each a `VectorField { name, dim, metric, multi, hnsw }`. `multi`: any number per document, compared by MaxSim. Names must be distinct and not empty. Saved with the collection, and fixed. See the [user guide](user-guide.md#named-vectors-collections). |
+| `tenant_field` | empty | **Tenants:** the keyword field that says whose a document is. Every document then needs it (it cannot be changed later), each tenant has indexes of its own, and searches must name a tenant. Saved with the collection, and fixed. See the [user guide](user-guide.md#tenants-collections). |
 | `ef` | 0 | Default beam width of dense searches (higher: better recall, slower). 0 uses the library default, max(candidates, 64). **Not saved**, like `maintenance`. A search's own `CollectionSearchOptions::ef` overrides it. |
 
 At least one side must exist (`dim > 0`, `text` or `sparse`); otherwise the constructor throws `std::invalid_argument`.
@@ -292,6 +296,7 @@ struct CollectionQuery {
     std::vector<float> vector;   // dense query (empty: none)
     std::string text;            // keyword query, scored with BM25 (empty: none)
     SparseVector sparse;         // learned sparse query (empty: none)
+    std::map<std::string, std::vector<float>> vectors;   // queries of named vectors, by name
 };
 ```
 
@@ -313,6 +318,10 @@ struct CollectionSearchOptions {
     bool* stopped_early = nullptr;
     std::optional<ScoreModifiers> modifiers;   // opt-in re-ranking by metadata
     std::optional<double> diversity;           // opt-in MMR: 1 keeps the ranking, lower = more varied
+    std::map<std::string, double> vector_weights;   // of named vectors (1 each)
+    std::optional<double> target_recall;       // chooses ef
+    std::optional<std::string> tenant;         // with tenants: whose documents
+    bool all_tenants = false;                  // or everyone's
 };
 ```
 
@@ -325,6 +334,9 @@ struct CollectionSearchOptions {
 | `vector_weight`, `text_weight`, `sparse_weight` | How much each side counts in the fusion. 0 ignores a side's ranking (its candidates still appear if another side found them). Finite and non-negative. |
 | `candidates` | How many candidates each side contributes before fusion; 0 means max(4·k, 20). More candidates give fusion more to work with, at the cost of more work per side. |
 | `ef` | Beam width of the dense search. 0 uses `CollectionOptions::ef`, or the library default max(candidates, 64). |
+| `target_recall` | Chooses `ef` for every graph searched: see [`SearchOptions::target_recall`](#46-searching). |
+| `vector_weights` | As `vector_weight`, by named vector. A name the query does not use throws. |
+| `tenant`, `all_tenants` | With `CollectionOptions::tenant_field`, exactly one is needed; without, neither is allowed (`std::invalid_argument`). A tenant without documents gives no hits. With `all_tenants`, text scores count words within each tenant. |
 | `with_metadata`, `with_text` | Fill `metadata` and `text` in each hit (copying them costs time; off by default). |
 | `modifiers` | Opt-in re-scoring by metadata (recency decay, confidence, boosts): see [score modifiers](#46-searching). Hits then carry `base_score`. |
 | `diversity` | Opt-in **maximal marginal relevance** (MMR), λ in [0, 1]: each next hit maximizes λ × relevance − (1 − λ) × its highest cosine similarity to the hits already chosen. 1 keeps the ranking; around 0.3 to 0.7 trades relevance for variety. Works on the fused candidates (each side's `candidates`, default max(4k, 20)): it can only choose among them. Needs a dense side. |
@@ -338,6 +350,7 @@ struct CollectionHit {
     std::optional<std::size_t> vector_rank, text_rank, sparse_rank;   // 1-based, if that side found it
     std::optional<float> vector_distance;               // dense distance (smaller is closer)
     std::optional<float> text_score, sparse_score;      // dot products (larger is better)
+    std::map<std::string, std::pair<std::size_t, float>> vectors;   // named vectors: rank and distance, by name
     std::optional<Metadata> metadata;                   // if with_metadata
     std::optional<std::string> text;                    // if with_text
     std::optional<double> base_score;                   // the fused score before modifiers (when they apply)
@@ -565,6 +578,7 @@ An approximate nearest-neighbor index based on HNSW (Hierarchical Navigable Smal
 | `seed` | 42 | Seed of the random level of each node. The same seed and the same operations give the same graph on the same machine (different CPUs' SIMD instructions round distances slightly differently, so graphs may differ across machines). |
 | `repair_on_remove` | `true` | When a vector is removed, its neighbors re-choose their links so the graph stays well connected. Keeps search quality high under heavy churn; costs some time per removal. Turn it off only for bulk deletions you follow with `compact()` or `upkeep()`. |
 | `quantization` | `QuantizationParams{}` | Compression of the stored vectors: see below. |
+| `colocate_links` | `false` | Keep each vector's bottom-level links right after it in memory, so that a search step touches neighboring cache lines. The same results; no difference in speed was measured on our test machine, so measure on yours. Not with a codec. `HnswIndex::colocate_links(on)` changes it later. |
 
 Invalid values throw `std::invalid_argument` from the constructor.
 
@@ -574,12 +588,13 @@ Compression ("quantization") stores each vector as a compact **code** and search
 
 | Field | Default | What it does |
 |---|---|---|
-| `codec` | `CodecKind::None` | `None`: full precision only. `SQ8`: one byte per dimension (4× smaller than floats), very little recall lost. `Binary`: one bit per dimension (32× smaller), coarse: use with re-ranking. `PQ` (product quantization): one byte per *part* of the vector (with the default of one part per 8 dimensions, 32× smaller than floats); needs training, and re-ranking for good recall. `F16` and `BF16` (half precision): two bytes per dimension (2× smaller), no training; with `keep_full_vectors = false` they replace the float32 vectors from the first insert. Recall@10 within 0.005 of float32 in our tests. `F16` (IEEE float16) keeps about 3.3 significant digits and refuses values beyond ±65504 (`std::invalid_argument`, before any change); `BF16` (bfloat16) keeps float32's range with about 2.4 digits. `RaBitQ`: one bit per dimension plus two numbers per vector (8 bytes), with RaBitQ's estimator, whose error shrinks as 1/sqrt(dimensions); see the user guide for when it beats `Binary`. |
+| `codec` | `CodecKind::None` | `RaBitQ2`, `RaBitQ4`: 2 and 4 bits per dimension. `PQ4`: product quantization with 16 centroids a part, scanned 32 codes at a time by `FlatIndex`. `None`: full precision only. `SQ8`: one byte per dimension (4× smaller than floats), very little recall lost. `Binary`: one bit per dimension (32× smaller), coarse: use with re-ranking. `PQ` (product quantization): one byte per *part* of the vector (with the default of one part per 8 dimensions, 32× smaller than floats); needs training, and re-ranking for good recall. `F16` and `BF16` (half precision): two bytes per dimension (2× smaller), no training; with `keep_full_vectors = false` they replace the float32 vectors from the first insert. Recall@10 within 0.005 of float32 in our tests. `F16` (IEEE float16) keeps about 3.3 significant digits and refuses values beyond ±65504 (`std::invalid_argument`, before any change); `BF16` (bfloat16) keeps float32's range with about 2.4 digits. `RaBitQ`: one bit per dimension plus two numbers per vector (8 bytes), with RaBitQ's estimator, whose error shrinks as 1/sqrt(dimensions); see the user guide for when it beats `Binary`. |
 | `train_after` | 1000 | Train the codec automatically once this many vectors are stored; until then searches use full precision. 0: only when you call `train_codec()`. |
 | `rerank` | `true` | Re-rank the best candidates found with codes at full precision. Better recall for a little more work. Needs the full vectors kept. |
 | `rerank_factor` | 4 | Exact searches with re-ranking compare k × this many candidates by code first (at least 1). |
 | `truncate_to` | 0 | **Matryoshka truncation:** index and search only the first `truncate_to` dimensions (re-normalized for cosine), for embeddings trained to work when shortened (some OpenAI and Nomic models). Vectors and queries are still given in full, and read back in full. 0, or the full dimension: off. |
 | `keep_full_vectors` | `true` | Keep each vector exactly as given. `false` saves memory: reads return the stored form (normalized for cosine, truncated when truncating), and **with a codec the full vectors are dropped once it is trained**, keeping only codes: re-ranking is then off, reads return decoded (approximate) vectors, and the first training is final (training again from decoded vectors could only lose precision). |
+| `originals` | `OriginalsKind::Exact` | What to keep of each vector as given where the index stores a changed copy (cosine, truncation): `Exact`, `F16` (a quarter less vector memory; values up to 65504) or `None` (half; reads return the stored vector). Searches never read these copies. No effect with `keep_full_vectors` off. |
 | `pq_subspaces` | 0 | PQ only: how many parts each vector is split into (one byte each). 0: one part per 8 dimensions. At most the indexed dimension. |
 
 **Limitations:** binary codes suit only data whose signs carry the meaning (many embedding models do; check recall); PQ codes alone (without re-ranking) recall poorly; SQ8's range is learned when training, so values outside it are clipped until the codec is retrained (see [rebuilds](#47-health-upkeep-compaction-and-rebuilds)).
@@ -655,8 +670,13 @@ struct SearchOptions {
     const std::atomic<bool>* cancel = nullptr;
     std::optional<ScoreModifiers> modifiers;        // opt-in re-ranking by metadata (below)
     std::optional<double> diversity;                // opt-in MMR (below)
+    std::optional<double> target_recall;            // HnswIndex: chooses ef (below)
 };
 ```
+
+**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`).
+
+**Filters whose matches lie away from the query** are noticed by the planner: when few of the vectors around the query match, compared with the whole index, the search starts among the matches (`PlanReason::Correlated`). `PlannerParams::correlation_below` (0.25; 0 turns it off) and `seeds` (64) set when and from how many.
 
 | Field | What it does |
 |---|---|
@@ -707,7 +727,7 @@ Advanced: `plan_search(capacity, live, eligible, exact_matches, ef, forced, para
 ```cpp
 struct SearchStats {
     Strategy strategy;              // ForceExact, ForceAcorn or ForceGraph: what actually ran (ForceGraph after an ACORN fallback)
-    PlanReason reason;              // NoFilter, Forced, MatchCount, MatchFraction, Acorn, Graph, FlatIndex or ExactFallback
+    PlanReason reason;              // NoFilter, Forced, MatchCount, MatchFraction, Acorn, Graph, FlatIndex, ExactFallback or Correlated
     double selectivity;             // estimated fraction of vectors matching
     std::size_t estimated_matches;
     bool exact_count;               // the estimate came from a payload index
@@ -802,7 +822,9 @@ Every type of field has values (a document counts once per distinct tag); bounda
 |---|---|
 | `void save(const std::string& path, const OperationOptions& options = {}) const` | Saves everything (vectors, graph, metadata, settings) to one file. Written to a temporary file and renamed into place, so a failure never damages an existing file; concurrent saves to one path each produce a complete file (the last wins). Searches continue meanwhile; changes from other threads wait. Throws `std::runtime_error` if the file cannot be written, `Cancelled` if a deadline or cancellation stops it (no file is left behind). |
 | `void save(std::ostream& out, const OperationOptions& options = {}) const` | The same, to a stream. |
-| `static std::unique_ptr<HnswIndex> load(const std::string& path)`, `load(std::istream& in)` | Loads a saved index. Throws `FormatError` for a damaged or truncated file, an unsupported version, or a file of another kind; `std::runtime_error` if it cannot be opened. A failed load never produces a partly built index. Files from older versions of the library load; saving writes the current version. A stream must be seekable (files and string streams are). |
+| `void save_mapped(path)`, `save_mapped(std::ostream&)` | Saves a file `open_mmap()` can use in place (format version 4). `load()` reads it too. |
+| `static std::unique_ptr<HnswIndex> open_mmap(path, const LoadOptions& = {})`, `bool is_mapped() const` | Opens such a file without reading it into memory, **read-only** (changes throw `std::logic_error`). By default its checksum and values are checked, reading it once; with `LoadOptions::verify_checksum` off it opens at once and is trusted. A file of `save()` throws `FormatError`. |
+| `static std::unique_ptr<HnswIndex> load(const std::string& path, const LoadOptions& = {})`, `load(std::istream& in, ...)` | Loads a saved index. Throws `FormatError` for a damaged or truncated file, an unsupported version, or a file of another kind; `std::runtime_error` if it cannot be opened. A failed load never produces a partly built index. Files from older versions of the library load; saving writes the current version. A stream must be seekable (files and string streams are). |
 | `static std::unique_ptr<HnswIndex> open_durable(dir, dim, metric, params = {}, schema = Schema::dynamic(), options = {}, stats = nullptr)` | Opens a **crash-safe** index in a directory: created, or recovered from its snapshot and log (see [Durability](#8-durability-write-ahead-logs-and-snapshots)). When recovering, `dim` and `metric` must match (`std::invalid_argument`); the stored settings apply. One process per directory (`std::runtime_error`). |
 | `std::uint64_t checkpoint()` | Durable indexes: a new log segment and a snapshot (searches continue; changes wait while it is written). Also heals a failed log. Throws `std::logic_error` for a non-durable index. **Call it from time to time** (a `Collection` with maintenance does it for you), or the log grows without limit. |
 | `bool durable() const` | Whether the index was opened with `open_durable`. |
@@ -1231,7 +1253,8 @@ Searches stopped by a deadline or cancellation do **not** throw: they return the
 | IDs | 64-bit unsigned integers; collections can also take string keys (opt-in `string_ids`), hashed to 64-bit ids with collisions refused |
 | Vectors | Given as `float` (not integers or doubles), finite values only; stored as float32, or with a codec as half precision or compressed codes; one dimension per index, from 1 to 16,777,216 (2²⁴) |
 | Memory | In general about 4 × dim + 8 × M + 45 bytes per vector (2 × dim with half precision and codes only), plus metadata. Measured with M 16: 687 bytes at 128 dimensions (448 with float16 or bfloat16, 35% less) and 3,280 at 768 (1,753 with half precision, 47% less). Storage grows in blocks of up to 65,536 rows, but unused rows cost no resident memory |
-| Metrics | L2 (squared), inner product, cosine; `DiskIndex`: L2 and cosine |
+| Metrics | L2 (squared), inner product, cosine, L1, Hamming (values 0 and 1); `DiskIndex`: L2 and cosine |
+| Multivectors | At most 65,536 vectors per document |
 | Graph | `M` from 2 to 2048; HNSW search is approximate |
 | Metadata | Integer, float, boolean, keyword and tag-set fields; dates as integers (milliseconds since 1970, `parse_date`); no geographic type, but geographic filters over two numeric fields (`geo_radius`, `geo_box`); a field keeps its first type |
 | Vector magnitudes | Any finite float is accepted. A distance that overflows becomes infinity (never NaN), and infinities sort last, ties in insertion order. Consequence: in an L2 or inner-product graph, a vector whose distances to every neighbor overflow (components near 3e38) ties them all at infinity, so graph search may not reach it; exact search (`Strategy::ForceExact`, `FlatIndex`) still finds it. Cosine normalizes, so it is unaffected. Real embeddings are many orders of magnitude below this. |
@@ -1242,7 +1265,7 @@ Searches stopped by a deadline or cancellation do **not** throw: they return the
 | Durability | One process per directory; a checkpoint holds changes while writing; maintenance not logged |
 | Disk index | Read-only; built with the vectors in memory (or partitioned from a file) |
 | Hardware | CPU only (AVX2, AVX-512, NEON or plain code, chosen at run time); no GPU |
-| Distribution | A library, not a server: no replication, sharding or network access |
+| Distribution | A library, with an [optional HTTP server](server.md) for one machine: no replication or sharding |
 
 ---
 
@@ -1325,6 +1348,18 @@ struct TtlOptions {
 };
 ```
 
+**`VectorField`**
+
+```cpp
+struct VectorField {
+    std::string name;
+    std::size_t dim = 0;
+    Metric metric = Metric::Cosine;
+    bool multi = false;
+    HnswParams hnsw;
+};
+```
+
 **`CollectionOptions`**
 
 ```cpp
@@ -1340,6 +1375,8 @@ struct CollectionOptions {
     DurableOptions durability;
     MaintenancePolicy maintenance;
     std::size_t ef = 0;
+    std::vector<VectorField> vectors;
+    std::string tenant_field;
     static CollectionOptions preset(std::size_t dim, Preset preset = Preset::Balanced, std::size_t expected_size = 100000);
     TtlOptions ttl;
     bool string_ids = false;
@@ -1442,6 +1479,7 @@ struct Document {
     std::string text;
     SparseVector sparse;
     Metadata metadata;
+    std::map<std::string, std::vector<float>> vectors;
     std::optional<std::int64_t> expires_at;
 };
 ```
@@ -1455,6 +1493,7 @@ struct DocumentRecord {
     std::string text;
     std::optional<SparseVector> sparse;
     Metadata metadata;
+    std::map<std::string, std::vector<float>> vectors;
     std::optional<std::string> key;
     std::optional<std::int64_t> expires_at;
 };
@@ -1489,6 +1528,7 @@ struct CollectionQuery {
     std::vector<float> vector;
     std::string text;
     SparseVector sparse;
+    std::map<std::string, std::vector<float>> vectors;
 };
 ```
 
@@ -1505,6 +1545,10 @@ struct CollectionSearchOptions {
     double vector_weight = 1.0, text_weight = 1.0, sparse_weight = 1.0;
     std::size_t candidates = 0;
     std::size_t ef = 0;
+    std::map<std::string, double> vector_weights;
+    std::optional<double> target_recall;
+    std::optional<std::string> tenant;
+    bool all_tenants = false;
     bool with_metadata = false;
     bool with_text = false;
     std::optional<std::chrono::steady_clock::time_point> deadline;
@@ -1527,6 +1571,7 @@ struct CollectionHit {
     std::optional<float> vector_distance;
     std::optional<float> text_score;
     std::optional<float> text_score, sparse_score;
+    std::map<std::string, std::pair<std::size_t, float>> vectors;
     std::optional<Metadata> metadata;
     std::optional<std::string> text;
     std::optional<double> base_score;
@@ -1541,6 +1586,8 @@ class Collection {
     explicit Collection(CollectionOptions options);
     static std::unique_ptr<Collection> open(const std::string& dir, CollectionOptions options, RecoveryStats* stats = nullptr);
     std::uint64_t checkpoint();
+    std::uint64_t unsynced_log_bytes() const;
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
     bool durable() const;
     void add(std::uint64_t id, const Document& document);
     bool upsert(std::uint64_t id, const Document& document);
@@ -1579,12 +1626,56 @@ class Collection {
     bool contains(std::string_view key) const;
     std::optional<DocumentRecord> get(std::string_view key) const;
     MaintenanceReport maintain(std::chrono::milliseconds budget = std::chrono::milliseconds(0));
+    RebuildStats rebuild(const RebuildOptions& options = {});
     void set_maintenance(const MaintenancePolicy& policy);
     std::optional<MaintenanceReport> last_maintenance() const;
     MaintenanceStatus maintenance_status() const;
+    CollectionTenant tenant(std::string name);
+    std::vector<TenantInfo> tenants() const;
     const HnswIndex* dense_index() const;
     const SparseIndex* text_index() const;
     const SparseIndex* sparse_index() const;
+    const HnswIndex* dense_index(std::string_view tenant) const;
+    const HnswIndex* vector_index(std::string_view field, std::string_view tenant = {}) const;
+    const MultiVectorIndex* multivector_index(std::string_view field, std::string_view tenant = {}) const;
+};
+```
+
+**`TenantInfo`**
+
+```cpp
+struct TenantInfo {
+    std::string name;
+    std::size_t documents = 0;
+};
+```
+
+**`CollectionTenant`**
+
+```cpp
+class CollectionTenant {
+    const std::string& name() const;
+    void add(std::uint64_t id, const Document& document);
+    bool upsert(std::uint64_t id, const Document& document);
+    bool remove(std::uint64_t id);
+    std::size_t remove_where(const Filter& filter);
+    std::size_t clear();
+    bool set_metadata(std::uint64_t id, const Metadata& metadata);
+    bool contains(std::uint64_t id) const;
+    std::optional<DocumentRecord> get(std::uint64_t id) const;
+    std::size_t size() const;
+    std::size_t count_where(const Filter& filter) const;
+    CollectionPage scan(const CollectionScanOptions& options = {}) const;
+    std::vector<FacetResult> facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter = std::nullopt) const;
+    std::vector<CollectionHit> search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options = {}) const;
+    std::vector<CollectionGroup> search_groups(const CollectionQuery& query, const GroupBy& group_by, const CollectionSearchOptions& options = {}) const;
+    std::vector<CollectionHit> recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options = {}) const;
+    void add(std::string_view key, const Document& document);
+    bool upsert(std::string_view key, const Document& document);
+    bool remove(std::string_view key);
+    bool contains(std::string_view key) const;
+    std::optional<DocumentRecord> get(std::string_view key) const;
+    std::uint64_t id_of(std::string_view key) const;
 };
 ```
 
@@ -1703,7 +1794,7 @@ enum class Strategy { Auto, ForceExact, ForceGraph, ForceAcorn };
 **`PlanReason`** (enumeration)
 
 ```cpp
-enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback };
+enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback, Correlated };
 ```
 
 **`PlannerParams`**
@@ -1717,6 +1808,8 @@ struct PlannerParams {
     double acorn_below = 0.2;
     double acorn_ef_multiplier = 4.0;
     double fallback_factor = 1.0;
+    double correlation_below = 0.25;
+    std::size_t seeds = 64;
 };
 ```
 
@@ -1804,8 +1897,40 @@ struct SearchOptions {
     std::size_t range_expand_outside = 1;
     std::optional<std::chrono::steady_clock::time_point> deadline;
     const std::atomic<bool>* cancel = nullptr;
+    std::optional<double> target_recall;
     std::optional<ScoreModifiers> modifiers;
     std::optional<double> diversity;
+};
+```
+
+**`EfCurve`**
+
+```cpp
+struct EfCurve {
+    std::size_t k = 0;
+    std::size_t vectors = 0;
+    std::size_t queries = 0;
+    bool exact_truth = true;
+    std::vector<Point> points;
+    std::size_t ef_for(double target) const;
+};
+```
+
+**`TuneOptions`**
+
+```cpp
+struct TuneOptions {
+    std::size_t sample = 100;
+    std::uint64_t seed = 1;
+    std::size_t max_exact_distances = 20'000'000;
+};
+```
+
+**`LoadOptions`**
+
+```cpp
+struct LoadOptions {
+    bool verify_checksum = true;
 };
 ```
 
@@ -1869,7 +1994,7 @@ struct PlanDecision {
 **`Metric`** (enumeration)
 
 ```cpp
-enum class Metric { L2, InnerProduct, Cosine };
+enum class Metric { L2, InnerProduct, Cosine, L1, Hamming };
 ```
 
 **`SearchResult`**
@@ -1896,7 +2021,13 @@ struct CompactStats {
 **`CodecKind`** (enumeration)
 
 ```cpp
-enum class CodecKind { None, SQ8, Binary, PQ, F16, BF16, RaBitQ };
+enum class CodecKind { None, SQ8, Binary, PQ, F16, BF16, RaBitQ, RaBitQ2, RaBitQ4, PQ4 };
+```
+
+**`OriginalsKind`** (enumeration)
+
+```cpp
+enum class OriginalsKind { Exact, F16, None };
 ```
 
 **`QuantizationParams`**
@@ -1909,6 +2040,7 @@ struct QuantizationParams {
     std::size_t rerank_factor = 4;
     std::size_t truncate_to = 0;
     bool keep_full_vectors = true;
+    OriginalsKind originals = OriginalsKind::Exact;
     std::size_t pq_subspaces = 0;
 };
 ```
@@ -1922,6 +2054,7 @@ struct HnswParams {
     std::uint64_t seed = 42;
     bool repair_on_remove = true;
     QuantizationParams quantization;
+    bool colocate_links = false;
 };
 ```
 
@@ -1943,9 +2076,12 @@ class HnswIndex {
     bool replay(std::span<const WalRecord> records);
     static std::unique_ptr<HnswIndex> open_durable(const std::string& dir, std::size_t dim, Metric metric, const HnswParams& params = {}, Schema schema = Schema::dynamic(), const DurableOptions& options = {}, RecoveryStats* stats = nullptr);
     std::uint64_t checkpoint();
+    std::uint64_t unsynced_log_bytes() const;
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
     bool durable() const;
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, std::size_t ef = 64, const SearchOptions& options = {}, bool include_self = false) const;
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
+    void distances(std::span<const float> queries, std::span<const std::uint64_t> ids, std::span<float> out) const;
     void train_codec();
     bool codec_trained() const;
     bool has_vector_values() const;
@@ -1977,6 +2113,8 @@ class HnswIndex {
     std::optional<Metadata> get_metadata(std::uint64_t id) const;
     void create_payload_index(std::string_view field);
     void set_planner_params(const PlannerParams& p);
+    EfCurve tune_ef(std::size_t k, std::span<const float> queries = {}, const TuneOptions& options = {}) const;
+    void colocate_links(bool on);
     PlannerParams planner_params() const;
     const MetadataStore& metadata() const;
     std::size_t pooled_visited_lists() const;
@@ -1984,8 +2122,12 @@ class HnswIndex {
     CompactStats reorder(const OperationOptions& options = {});
     void save(const std::string& path, const OperationOptions& options = {}) const;
     void save(std::ostream& out, const OperationOptions& options = {}) const;
-    static std::unique_ptr<HnswIndex> load(const std::string& path);
-    static std::unique_ptr<HnswIndex> load(std::istream& in);
+    static std::unique_ptr<HnswIndex> load(const std::string& path, const LoadOptions& options = {});
+    static std::unique_ptr<HnswIndex> load(std::istream& in, const LoadOptions& options = {});
+    void save_mapped(const std::string& path, const OperationOptions& options = {}) const;
+    void save_mapped(std::ostream& out, const OperationOptions& options = {}) const;
+    static std::unique_ptr<HnswIndex> open_mmap(const std::string& path, const LoadOptions& options = {});
+    bool is_mapped() const;
     std::size_t size() const;
     std::size_t deleted_count() const;
     std::size_t capacity() const;
@@ -1996,6 +2138,46 @@ class HnswIndex {
     int max_level() const;
     NodeId entry_point() const;
     const Storage& storage() const;
+};
+```
+
+### Multivectors (multivector.h)
+
+**`MaxSimOptions`**
+
+```cpp
+struct MaxSimOptions {
+    std::size_t per_vector = 0;
+    std::size_t ef = 0;
+    std::size_t rescore = 0;
+};
+```
+
+**`MultiVectorIndex`**
+
+```cpp
+class MultiVectorIndex {
+    MultiVectorIndex(std::size_t dim, Metric metric, const HnswParams& params = {});
+    void add(std::uint64_t id, std::span<const float> vectors);
+    bool upsert(std::uint64_t id, std::span<const float> vectors);
+    void add_batch(std::span<const std::uint64_t> ids, std::span<const std::size_t> counts, std::span<const float> vectors, std::size_t threads = 0);
+    bool remove(std::uint64_t id);
+    bool contains(std::uint64_t id) const;
+    std::size_t size() const;
+    std::size_t vectors() const;
+    std::optional<std::vector<float>> get(std::uint64_t id) const;
+    std::vector<std::uint64_t> ids() const;
+    std::vector<SearchResult> search(std::span<const float> query, std::size_t k, const SearchOptions& options = {}, const MaxSimOptions& maxsim = {}) const;
+    std::size_t dim() const;
+    Metric metric() const;
+    const HnswIndex& index() const;
+    UpkeepStats upkeep(const UpkeepOptions& upkeep_options = {}, const OperationOptions& options = {});
+    RebuildStats rebuild(const RebuildOptions& rebuild_options = {}, const OperationOptions& options = {});
+    void save(const std::string& path) const;
+    void save(std::ostream& out) const;
+    static std::unique_ptr<MultiVectorIndex> load(const std::string& path);
+    static std::unique_ptr<MultiVectorIndex> load(std::istream& in);
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
 };
 ```
 
@@ -2026,6 +2208,8 @@ class FlatIndex {
     bool replay(std::span<const WalRecord> records);
     static std::unique_ptr<FlatIndex> open_durable(const std::string& dir, std::size_t dim, Metric metric, Schema schema = Schema::dynamic(), const QuantizationParams& quantization = {}, const IvfParams& ivf = {}, const DurableOptions& options = {}, RecoveryStats* stats = nullptr);
     std::uint64_t checkpoint();
+    std::uint64_t unsynced_log_bytes() const;
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
     bool durable() const;
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, const SearchOptions& options = {}, bool include_self = false) const;
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
@@ -2066,8 +2250,12 @@ class FlatIndex {
     CompactStats compact(const OperationOptions& options = {});
     void save(const std::string& path, const OperationOptions& options = {}) const;
     void save(std::ostream& out, const OperationOptions& options = {}) const;
-    static std::unique_ptr<FlatIndex> load(const std::string& path);
-    static std::unique_ptr<FlatIndex> load(std::istream& in);
+    static std::unique_ptr<FlatIndex> load(const std::string& path, const LoadOptions& options = {});
+    static std::unique_ptr<FlatIndex> load(std::istream& in, const LoadOptions& options = {});
+    void save_mapped(const std::string& path, const OperationOptions& options = {}) const;
+    void save_mapped(std::ostream& out, const OperationOptions& options = {}) const;
+    static std::unique_ptr<FlatIndex> open_mmap(const std::string& path, const LoadOptions& options = {});
+    bool is_mapped() const;
     std::size_t size() const;
     std::size_t deleted_count() const;
     std::size_t capacity() const;
@@ -2184,6 +2372,7 @@ class DiskIndex {
     Page scan(const ScanOptions& options = {}) const;
     HealthReport health(const HealthOptions& options = {}) const;
     std::uint64_t blocks_read() const;
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
 };
 ```
 
@@ -2256,6 +2445,8 @@ class SparseIndex {
     static std::unique_ptr<SparseIndex> load(std::istream& in);
     static std::unique_ptr<SparseIndex> open_durable(const std::string& dir, Schema schema = Schema::dynamic(), const DurableOptions& options = {}, RecoveryStats* stats = nullptr);
     std::uint64_t checkpoint();
+    std::uint64_t unsynced_log_bytes() const;
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
     bool replay(std::span<const WalRecord> records);
 };
 ```
@@ -2505,6 +2696,159 @@ class FileLock {
 };
 ```
 
+### Observability (observe.h)
+
+**`SearchEvent`**
+
+```cpp
+struct SearchEvent {
+    std::string_view name;
+    std::string_view kind;
+    std::string_view call;
+    std::chrono::nanoseconds elapsed{0};
+    std::size_t k = 0;
+    std::size_t queries = 1;
+    std::size_t results = 0;
+    bool failed = false;
+    std::optional<SearchStats> stats;
+    std::optional<double> recall;
+};
+```
+
+**`OperationEvent`**
+
+```cpp
+struct OperationEvent {
+    std::string_view name;
+    std::string_view kind;
+    std::string_view operation;
+    std::chrono::nanoseconds elapsed{0};
+    std::size_t items = 1;
+    std::uint64_t bytes = 0;
+    bool failed = false;
+};
+```
+
+**`Observer`**
+
+```cpp
+class Observer {
+    virtual void on_search(const SearchEvent&);
+    virtual void on_operation(const OperationEvent&);
+};
+```
+
+**`ObserveOptions`**
+
+```cpp
+struct ObserveOptions {
+    std::string name;
+    std::size_t recall_every = 0;
+};
+```
+
+**`Metrics`**
+
+```cpp
+class Metrics {
+    void add(std::string_view name, const Labels& labels = {}, double amount = 1.0);
+    void set(std::string_view name, const Labels& labels, double value);
+    void observe(std::string_view name, const Labels& labels, double value);
+    void describe(std::string_view name, std::string help, std::string unit = "", std::vector<double> bounds = {});
+    double value(std::string_view name, const Labels& labels = {}) const;
+    double quantile(std::string_view name, const Labels& labels, double q) const;
+    std::string prometheus() const;
+    std::string otlp_json(const Labels& resource = {}) const;
+    void clear();
+};
+```
+
+**`MetricsObserver`**
+
+```cpp
+class MetricsObserver {
+    explicit MetricsObserver(std::shared_ptr<Metrics> metrics);
+    void on_search(const SearchEvent& event) override;
+    void on_operation(const OperationEvent& event) override;
+};
+```
+
+**`LogObserver`**
+
+```cpp
+class LogObserver {
+    explicit LogObserver(std::function<void(const std::string& line)> line);
+    LogObserver(std::function<void(const std::string& line)> line, Options options);
+    void on_search(const SearchEvent& event) override;
+    void on_operation(const OperationEvent& event) override;
+};
+```
+
+**`ObserverList`**
+
+```cpp
+class ObserverList {
+    explicit ObserverList(std::vector<std::shared_ptr<Observer>> observers);
+    void on_search(const SearchEvent& event) override;
+    void on_operation(const OperationEvent& event) override;
+};
+```
+
+### Files of vectors (vector_files.h)
+
+**`VectorRows`**
+
+```cpp
+struct VectorRows {
+    std::size_t dim = 0;
+    std::vector<T> values;
+    std::size_t size() const;
+    std::span<const T> operator[](std::size_t row) const;
+};
+```
+
+### The server (server.h)
+
+**`ServerOptions`**
+
+```cpp
+struct ServerOptions {
+    std::string data_dir;
+    std::string host = "127.0.0.1";
+    std::uint16_t port = 8080;
+    std::string api_key;
+    std::string read_only_api_key;
+    bool read_only = false;
+    bool allow_open_access = false;
+    std::string cors_origin;
+    std::size_t threads = 0;
+    std::size_t max_connections = 1024;
+    std::size_t max_body_bytes = std::size_t(64) << 20;
+    std::size_t max_buffered_bytes = std::size_t(512) << 20;
+    std::chrono::milliseconds request_timeout{30000};
+    std::chrono::milliseconds idle_timeout{75000};
+    std::function<void(const std::string&)> log;
+};
+```
+
+**`Server`**
+
+```cpp
+class Server {
+    explicit Server(ServerOptions options);
+    void run();
+    void start();
+    void stop();
+    std::uint16_t port() const;
+    std::string url() const;
+    void add(const std::string& name, std::shared_ptr<Collection> collection);
+    std::shared_ptr<Collection> collection(const std::string& name) const;
+    std::vector<std::string> collections() const;
+    std::shared_ptr<Metrics> metrics() const;
+    static std::string openapi();
+};
+```
+
 ### Free functions
 
 ```cpp
@@ -2536,6 +2880,17 @@ const char* stored_kind_name(StoredKind kind);
 std::string stem_english(std::string_view word);
 std::vector<std::string> tokenize_unicode(std::string_view text);
 bool is_english_stop_word(std::string_view token);
+double maxsim(std::span<const float> query, std::span<const float> document, std::size_t dim);
+double maxsim_distance(std::span<const float> query, std::span<const float> document, std::size_t dim, Metric metric);
+const char* metric_name(Metric metric);
+VectorRows<float> read_fvecs(const std::string& path, std::size_t limit = 0, std::size_t first = 0);
+VectorRows<std::int32_t> read_ivecs(const std::string& path, std::size_t limit = 0, std::size_t first = 0);
+VectorRows<float> read_bvecs(const std::string& path, std::size_t limit = 0, std::size_t first = 0);
+VectorRows<float> read_fbin(const std::string& path, std::size_t limit = 0, std::size_t first = 0);
+VectorRows<float> read_vector_file(const std::string& path, std::size_t limit = 0, std::size_t first = 0);
+bool is_vector_file(const std::string& path);
+void write_fvecs(const std::string& path, std::span<const float> values, std::size_t dim);
+void write_ivecs(const std::string& path, std::span<const std::int32_t> values, std::size_t dim);
 ```
 
 <!-- END GENERATED -->

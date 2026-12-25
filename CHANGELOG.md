@@ -4,7 +4,63 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ## Unreleased
 
+### Added
+
+- **L1 and Hamming metrics.** `Metric::L1` (Manhattan distance) works with every index in memory, with SQ8, PQ, binary, float16 and bfloat16 codes, and with inverted files. `Metric::Hamming` is for binary embeddings: vectors of 0s and 1s, stored packed (24 dimensions in 4 bytes, about 21 times smaller than floats) and compared with popcount instructions. `bits_from_bytes()` unpacks embeddings that arrive as bytes.
+- **Kernels for newer CPUs, chosen at run time:** AVX-512 VNNI and ARM DotProd for SQ8 inner product and cosine (the same results), AVX-512 VPOPCNTDQ for Hamming, and AVX-512 FP16 and ARM FHM for graph searches over float16 codes (they choose candidates; the distances reported are computed as before). A compiler without these instructions (GCC 11 has no FP16) builds the library without them.
+- **Cosine indexes can stop keeping two copies of every vector.** `QuantizationParams::originals`: `Exact` (default, as before), `F16` (the copy as given in float16: a quarter less vector memory) or `None` (half: `get_vector()` returns the normalized vector). Searches never read these copies, so results are identical. Applies to truncating (Matryoshka) indexes too, in memory and in files. Files of the default setting are unchanged; older versions refuse the others.
+- **Indexes that stay on disk: `save_mapped()` and `open_mmap()`** (`HnswIndex`, `FlatIndex`). The file is used in place: opening takes microseconds whatever its size (with `LoadOptions::verify_checksum` off; by default the file is read once and every value a search relies on is checked), several processes share one copy, and the index may be larger than memory. An index opened this way is read-only; `load()` reads the same file into memory, as an index that can change. These files have format version 4; `save()` is unchanged.
+- **`load()` without checksums:** `LoadOptions::verify_checksum = false` skips comparing them (sizes and values are still checked).
+- **RaBitQ with 2 and 4 bits per dimension** (`CodecKind::RaBitQ2`, `RaBitQ4`): 16 and 8 times smaller than floats. Recall@10 of 4-bit codes, re-ranked: 0.98 to 1.00. From the codes alone: 0.93 to 0.95 on vectors like embeddings, 0.66 to 0.90 on synthetic ones with noise in every dimension. Their distances are sums of integers, the same on every CPU.
+- **PQ4** (`CodecKind::PQ4`): product quantization with 16 centroids a part, 16 times smaller than floats by default. A `FlatIndex` without lists scans 32 codes at once with shuffle instructions (3 times faster than one at a time, same results), keeping its codes a second time in that order.
+- **`HnswParams::colocate_links`** and `HnswIndex::colocate_links()`: keep each vector's level-0 links right after it in memory. Same results; no difference in speed was measured on our test machine, so it is off by default and there to be measured on yours.
+- **`SearchOptions::target_recall`** (`HnswIndex`): ask for a share of the true nearest neighbors instead of an `ef`. The index measures what each `ef` finds, once per `k`, and again when it has doubled or halved. `HnswIndex::tune_ef()` does it ahead of time and with your own queries, and returns the curve. 1.0 is an exact scan.
+- **Filters that follow the data:** when a filter's matches are scarce around the query (compared with the whole index), the search now starts among them (`PlanReason::Correlated`; `PlannerParams::correlation_below`, `seeds`). Measured on 30,000 clustered vectors, filters matching whole clusters away from the query: 1.2 to 5.3 times fewer distances, recall 0.979 to 0.999 where it was 0.907 to 0.997. Other searches are unchanged.
+- **Sparse searches skip what cannot matter (Block-Max WAND).** `SparseIndex` keeps the largest and smallest weight of every 64 posting entries and skips blocks whose documents cannot reach the best `k` so far. Results are identical, score for score. Chosen by itself for short queries over long lists, and given up early if it does not pay. Measured on 200,000 synthetic documents (Zipf-distributed terms, BM25 weights, k = 10): 2.6 to 2.8 times faster for 2 to 8 terms; queries of many terms are read in full, as before. `Strategy::ForceExact` and `ForceGraph` choose by hand.
+- **Multivectors and ColBERT's MaxSim** (`multivector.h`). `MultiVectorIndex` stores documents of many vectors each (one per token, as late-interaction models give) and finds the ones with the highest MaxSim: for each query vector the document's most similar vector, summed. Candidates come from an HNSW search per query vector; the scores returned are always computed in full. Any metric and codec, predicates, deadlines, all-or-nothing batches, saving and loading. Measured on 5,000 texts of 20 to 39 vectors: recall@10 0.99 in a tenth of the time of comparing everything. Also `maxsim()` and `maxsim_distance()`, and `HnswIndex::distances()` (several queries against given IDs).
+- **Named vectors in a collection** (`CollectionOptions::vectors`). A document can carry any number of vectors under names of their own (a title's beside the body's, an image's beside the text's), each with its own dimension, metric, graph and codec; or many vectors in one field, compared by MaxSim. Queries can use any of them, fused with the main vector, text and sparse vectors (`CollectionQuery::vectors`, `vector_weights`). Saved, logged, recovered and maintained like the rest. Collections that use none are written exactly as before.
+- **Tenants (namespaces)** (`CollectionOptions::tenant_field`). Each tenant of a collection gets indexes of its own, chosen by a metadata field: its searches cost what its own documents cost, return exactly what a separate collection would, and cannot meet another tenant's documents. A search must say whose documents it wants (`tenant`, or `all_tenants`). `Collection::tenant(name)` is a handle that only ever sees and changes one tenant's documents, with string keys of its own; clearing a tenant drops its indexes at once (2,000 documents in 0.4 ms). `Collection::tenants()` lists them.
+- `CollectionSearchOptions::target_recall`, as for `HnswIndex`.
+- **Observability** (`observe.h`, [guide](docs/observability.md)). `observe()` on every index and collection reports each search (time, distances, beam, strategy, whether a deadline stopped it, and the recall of every Nth) and each change, compaction, rebuild, checkpoint and flush of the write-ahead log. `MetricsObserver` counts them for Prometheus and OpenTelemetry (OTLP JSON), `LogObserver` writes slow and failed ones as JSON lines, and an `Observer` of your own gets the events themselves. `unsynced_log_bytes()` tells how far the log on disk is behind.
+- A stable C interface, `hnsw_lite_c.h`, in the library and as a shared library of its own
+  (`-DHNSW_LITE_BUILD_C=ON`, with a pkg-config file): indexes with arrays, collections with JSON
+  in and out, statuses instead of exceptions, and a strict JSON reader that names what is wrong
+  and where. The basis of the Rust, Go and Node.js bindings. See `docs/c-api.md`.
+- Bindings for Rust (`bindings/rust`), Go (`bindings/go`) and Node.js (`bindings/node`, with
+  TypeScript types), built on the C interface: indexes, collections, tenants, metrics; errors
+  of each language's own kind; safe from several threads, and tested in CI on Linux and macOS.
+
+- `hnsw-lite compact` rebuilds any index or collection without what was removed, into a new file
+  or in place. `hnsw-lite convert` makes indexes and collections from `.fvecs`, `.bvecs`,
+  `.ivecs`, `.fbin` and JSON Lines, from each other, and back. `inspect`, `verify`, `health` and
+  `export` know multivector indexes, named vectors and tenants.
+- `vector_files.h`: reading and writing `.fvecs`, `.bvecs`, `.ivecs` and `.fbin` files.
+- `Collection::rebuild()`: builds every graph of a collection again, and compacts its text and
+  sparse sides, while searches and changes continue.
+- An HTTP server for collections, in the library (`server.h`) and as `hnsw-lite serve`: a single
+  program without dependencies. Every collection operation as JSON, durable, with keys (and one
+  that can only read), Prometheus metrics, a request log and a description of itself in
+  OpenAPI 3.1. It listens on this machine only unless a key is set, refuses pages of other
+  sites, and one slow client does not hold up another. See `docs/server.md`.
+- Python: vector stores for LangChain (`hnsw_lite_lib.langchain`) and LlamaIndex
+  (`hnsw_lite_lib.llama_index`), durable, with hybrid search, filters, tenants and variety.
+- Python: everything above, too: `MultiVectorIndex`, `maxsim`, named vectors, tenants,
+  `save_mapped`/`open_mmap`, `target_recall` and `tune_ef`, `colocate_links`, `Collection.rebuild`,
+  `Metrics` and `EventLog`, `Server`, `bits_from_bytes`, files of vectors, and dict filters with
+  operators (`{"year": {"$gte": 2020}}`, `$or`, `$not`, `$exists`, ...). Index searches take
+  `timeout` and `probes`.
+
 ### Fixed
+
+- **Adding vectors past 262,144 could write past the end of a visited list** (one byte, or up to 256 in a batch; most likely just after loading). Introduced after 0.4.1 with the smaller visited lists, so in no release.
+- **A collection's changes could wait forever behind searches.** Under searches overlapping without a pause, `add()`, `upsert()` and the like never got their turn. The collection's lock is now fair both ways: a waiting change goes before the searches that come after it, and the searches waiting for a change go before the next one.
+- **A reloaded collection no longer forgets its codec's maintenance.** After `load()`, or `open()` of an existing directory, `options().hnsw` held default values, so `maintain()` never checked the codec for drift. The graph's settings now come back with it.
+- **Python: lists of IDs on both sides of 2^63 were refused** as "not integers" (NumPy makes floats
+  of them). The IDs of string keys are such numbers, so `facets(ids=...)` often failed with them.
+- **Python: an integer beyond 64 bits in metadata or a filter** raised `RuntimeError` with a message
+  about C++ types; it is now a `ValueError` that says so.
+- **A damaged collection or sparse index is refused with `FormatError`, always.** Stored metadata fields without a name, or two of one name, threw `std::invalid_argument`.
+- **Collections whose vectors take more than 4 GB can be saved.** `save()` and checkpoints threw `std::length_error`. Smaller collections are written exactly as before.
 
 - **A damaged log could silently lose acknowledged changes.** If a log record's length was damaged so that it pointed past the end of the file, recovery took it for a write cut short by a crash and deleted it with every record after it. It is now refused with `FormatError`, and nothing is cut off. The file format is unchanged.
 - **A durable directory whose creation was refused or interrupted could not be opened again** ("no snapshot in ... can be read"), for example after a first `open_durable()` with invalid settings. `DURABLE` is now written last, so the next attempt starts again. A directory left this way by an earlier version holds nothing but `DURABLE` and `LOCK`: delete it.

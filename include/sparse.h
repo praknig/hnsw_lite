@@ -7,7 +7,10 @@
  * product over shared terms. SparseIndex keeps one posting list per term and
  * answers queries exactly: it accumulates the products of the query's terms
  * over their posting lists, then keeps the k best. Search cost is the total
- * length of the query terms' posting lists, not the size of the index.
+ * length of the query terms' posting lists, not the size of the index; for a few
+ * results from long lists it is much less (Block-Max WAND: documents that cannot
+ * reach the best k found so far are skipped, a block of a list at a time). The
+ * results are the same either way, score for score.
  *
  * Results use the library's convention, lower is better: distance = -score.
  *
@@ -30,6 +33,7 @@
 #include <vector>
 
 #include "change_log.h"
+#include "common.h"
 #include "sparse_vector.h"
 #include "durable.h"
 #include "filter.h"
@@ -81,7 +85,9 @@ public:
     /// (distance = -score; ties by ID). Only documents sharing a term with the
     /// query are candidates. Honors options.filter, options.predicate,
     /// options.deadline and options.cancel (best results so far) and
-    /// options.stats; other options do not apply. Throws std::invalid_argument
+    /// options.stats; Strategy::ForceExact reads the posting lists in full, ForceGraph
+    /// skips through them (Auto: whichever should be faster; the results are the same).
+    /// Other options do not apply. Throws std::invalid_argument
     /// for an invalid query.
     std::vector<SearchResult> search(const SparseVector& query, std::size_t k, const SearchOptions& options = {}) const;
 
@@ -117,6 +123,12 @@ public:
     /// Durable indexes: writes a snapshot and drops the log it covers. Returns the
     /// snapshot's LSN. Throws std::logic_error if the index is not durable.
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     /// Re-applies logged changes (durable.h recovery). Returns true if the last one,
     /// unfinished when the process stopped, was dropped. Throws FormatError when the log
     /// does not match the index.
@@ -124,9 +136,34 @@ public:
 
 private:
     struct Posting {
+        static constexpr std::size_t kBlock = 64;
+        struct Bounds {
+            float most, least;
+        };
         std::vector<NodeId> slots;  // ascending
         std::vector<float> weights;
+        std::vector<Bounds> blocks;  // the largest and smallest weight of each kBlock entries (dead ones too)
+        Bounds all{0.0f, 0.0f};      // of the whole list, and 0
+        void reserve_one() {
+            reserve_one_more(slots);
+            reserve_one_more(weights);
+            reserve_one_more(blocks);
+        }
+        void append(NodeId slot, float w) {  // cannot fail after reserve_one()
+            if (slots.size() % kBlock == 0) blocks.push_back({w, w});
+            else blocks.back() = {std::max(blocks.back().most, w), std::min(blocks.back().least, w)};
+            all = {std::max(all.most, w), std::min(all.least, w)};
+            slots.push_back(slot);
+            weights.push_back(w);
+        }
     };
+    struct Cursor;
+    /// Search by Block-Max WAND. `accept`: whether a live document may be returned. With
+    /// `entries` (those of the query's lists), gives up (nothing returned) as soon as it is
+    /// clear that skipping will take longer than reading them all.
+    template <class Accept>
+    std::optional<std::vector<SearchResult>> skip_search(const SparseVector& q, std::size_t k, const Accept& accept,
+                                                         const SearchOptions& options, SearchStats& stats, std::size_t entries) const;
     static SparseVector normalized(const SparseVector& v);  // sorted, zeros dropped; throws if invalid
     void insert_unlocked(std::uint64_t id, SparseVector v, const Metadata* metadata, bool keep_metadata);
     bool remove_unlocked(std::uint64_t id);
@@ -144,8 +181,11 @@ private:
     std::size_t posting_entries_ = 0;
     std::size_t dead_entries_ = 0;
     mutable IndexLock lock_;
-    ChangeLog log_;  // write-ahead log hook (change_log.h)
+    detail::Observed observed_{"sparse"};
+    ChangeLog log_{&observed_};  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(const SparseVector& query, std::size_t k, const SearchOptions& options) const;
     void save_unlocked(std::ostream& out) const;
 };
 

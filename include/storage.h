@@ -2,8 +2,10 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include "graph_storage.h"
 #include "id_map.h"
+#include "original_store.h"
 #include "vector_store.h"
 
 namespace vecdb {
@@ -30,10 +32,13 @@ public:
     /// With `keep_originals` (cosine indexes), each slot also keeps the vector
     /// exactly as given, before normalization, so get_vector() can return it.
     /// `original_dim` (0: `dim`) is the size of the vectors as given, larger than
-    /// `dim` when the index truncates them (Matryoshka).
-    explicit Storage(std::size_t dim, std::size_t M = 16, bool keep_originals = false, std::size_t original_dim = 0)
-        : vectors_(dim), graph_(M) {
-        if (keep_originals) originals_.emplace(original_dim == 0 ? dim : original_dim);
+    /// `dim` when the index truncates them (Matryoshka). `kind`: exactly, or as float16.
+    /// `colocate`: each node's level-0 links right after its vector (HnswParams::colocate_links).
+    explicit Storage(std::size_t dim, std::size_t M = 16, bool keep_originals = false, std::size_t original_dim = 0,
+                     OriginalsKind kind = OriginalsKind::Exact, bool colocate = false)
+        : colocated_(colocate), vectors_(dim, VectorStore::kAutoShelfBits, colocate ? 2 * M * sizeof(NodeId) : 0),
+          graph_(colocate ? GraphStorage(M, vectors_.shelf_bits(), vectors_.pitch_bytes()) : GraphStorage(M)) {
+        if (keep_originals) originals_.emplace(original_dim == 0 ? dim : original_dim, kind);
     }
 
     // `level` will be chosen randomly by the HNSW layer later.
@@ -49,7 +54,7 @@ public:
             throw;
         }
         try {
-            graph_.add_node(level);
+            graph_.add_node(level, links_shelf());
         } catch (...) {
             undo_last_vector();
             ids_.undo_last_add(external);
@@ -88,7 +93,7 @@ public:
             throw;
         }
         try {
-            graph_.add_node(level);
+            graph_.add_node(level, links_shelf());
         } catch (...) {
             undo_last_vector();
             ids_.pop_back_slot();
@@ -109,6 +114,28 @@ public:
         return slot;
     }
 
+    /// Puts every node's level-0 links right after its vector, or back into a table of their
+    /// own. The graph is the same. All-or-nothing; needs stored vector values.
+    void colocate(bool on) {
+        if (on == colocated_) return;
+        if (!vectors_.has_values()) throw std::logic_error("an index that keeps only codes has no vectors to keep links beside");
+        Storage fresh(vectors_.dim(), graph_.M(), false, 0, OriginalsKind::Exact, on);
+        fresh.graph_.reserve(size());
+        for (std::size_t n = 0; n < size(); ++n) {
+            const auto id = static_cast<NodeId>(n);
+            fresh.vectors_.add(vectors_.get(id));
+            fresh.graph_.add_node(graph_.level(id), fresh.links_shelf());
+            for (int l = 0; l <= graph_.level(id); ++l) {
+                const auto from = std::as_const(graph_).links(id, l);
+                std::copy(from.begin(), from.end(), fresh.graph_.links(id, l).begin());
+            }
+        }
+        vectors_ = std::move(fresh.vectors_);
+        graph_ = std::move(fresh.graph_);
+        colocated_ = on;
+    }
+    bool colocated() const { return colocated_; }
+
     const VectorStore& vectors() const { return vectors_; }
 
     /// Keeps only slots, no vector values (see VectorStore::drop_values): for
@@ -116,15 +143,34 @@ public:
     void drop_vector_values() noexcept { vectors_.drop_values(); }
 
     /// The vectors as given, before normalization; null unless kept (cosine).
-    const VectorStore* originals() const { return originals_ ? &*originals_ : nullptr; }
+    const OriginalStore* originals() const { return originals_ ? &*originals_ : nullptr; }
 
-    /// The vector of `slot` as given: the original if kept, else the stored one.
-    std::span<const float> original(NodeId slot) const { return originals_ ? originals_->get(slot) : vectors_.get(slot); }
+    /// Whether every vector is kept exactly as given: preparing one again (compaction,
+    /// rebuild) then gives the stored vector bit for bit.
+    bool exact_originals() const { return originals_ && originals_->exact(); }
+
+    /// The vector of `slot` as given, exactly: with exact_originals(), the original, else the stored one.
+    std::span<const float> original(NodeId slot) const { return exact_originals() ? originals_->view(slot) : vectors_.get(slot); }
     GraphStorage& graph() { return graph_; }
     const GraphStorage& graph() const { return graph_; }
     IdMap& ids() { return ids_; }
     const IdMap& ids() const { return ids_; }
     std::size_t size() const { return vectors_.size(); }
+
+    /// Refers to `count` rows in a mapped file (mapped.cpp): stored vectors (null: codes only,
+    /// slots are only counted) and originals (null: none kept). own() copies everything the
+    /// three parts refer to into memory.
+    void refer(std::size_t count, const std::byte* vectors, const std::byte* originals) {
+        if (!vectors) vectors_.drop_values();
+        vectors_.refer(vectors, count);
+        if (originals_) originals_->refer(originals, count);
+    }
+    void own() {
+        vectors_.own();
+        if (originals_) originals_->own();
+        graph_.own();
+        ids_.own();
+    }
 
 private:
     void check_insert(std::span<const float> v, int level, std::span<const float> original) const {
@@ -154,8 +200,12 @@ private:
         if (originals_) originals_->overwrite(slot, original.empty() ? v : original);
     }
 
+    /// Where the links of the last vector's shelf begin (after its vector was added); null: GraphStorage has its own.
+    std::byte* links_shelf() const { return colocated_ ? vectors_.tail(static_cast<NodeId>((vectors_.size() - 1) & ~(vectors_.rows_per_shelf() - 1))) : nullptr; }
+
+    bool colocated_;
     VectorStore vectors_;
-    std::optional<VectorStore> originals_;  // cosine: the vectors as given
+    std::optional<OriginalStore> originals_;  // cosine: the vectors as given
     GraphStorage graph_;
     IdMap ids_;
 };

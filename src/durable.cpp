@@ -213,7 +213,7 @@ std::uint64_t checkpoint_dir(detail::DurableState& d, ChangeLog& log, Save&& sav
     //    earlier attempt rotated already and then failed to write its snapshot, the
     //    log is still that segment, with nothing in it: retry the snapshot alone.
     if (log.writer().path() != segment) {
-        if (!log.writer().broken()) log.writer().sync();
+        if (!log.writer().broken()) log.sync();
         log.rotate(WalWriter::create(segment, d.identity, lsn));  // heals a failed log: the snapshot holds the true state
         wal::sync_directory(d.dir);
     }
@@ -243,6 +243,7 @@ std::unique_ptr<HnswIndex> HnswIndex::open_durable(const std::string& dir, std::
         [](const std::string& path) { return HnswIndex::load(path); }, options, stats);
     if (o.index->dim() != dim || o.index->metric() != metric)
         throw std::invalid_argument("open_durable: the directory holds an index of another dimension or metric");
+    if (params.colocate_links) o.index->colocate_links(true);  // memory layout: not stored, the caller's choice
     o.index->log_.set_sync_each(options.durability == Durability::Synced);
     o.index->attach_log(std::move(*o.log));
     o.index->durable_ = std::move(o.state);
@@ -253,9 +254,10 @@ std::unique_ptr<HnswIndex> HnswIndex::open_durable(const std::string& dir, std::
 
 std::uint64_t HnswIndex::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.settled_read();  // no change (nor a batch midway) until the snapshot is written
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });
+    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 // ---------------------------------------------------------------- FlatIndex
@@ -278,9 +280,10 @@ std::unique_ptr<FlatIndex> FlatIndex::open_durable(const std::string& dir, std::
 
 std::uint64_t FlatIndex::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.read();
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });
+    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 // ---------------------------------------------------------------- SparseIndex
@@ -303,6 +306,7 @@ std::unique_ptr<SparseIndex> SparseIndex::open_durable(const std::string& dir, S
 
 std::uint64_t SparseIndex::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const auto guard = lock_.read();
     return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out); });
@@ -322,10 +326,24 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
     const CollectionOptions& got = o.index->options_;
     if (got.dim != options.dim || got.metric != options.metric || got.text != options.text || got.sparse != options.sparse)
         throw std::invalid_argument("Collection::open: the directory holds a collection with another dimension, metric or sides");
+    const auto same_field = [](const VectorField& a, const VectorField& b) { return a.name == b.name && a.dim == b.dim && a.metric == b.metric && a.multi == b.multi; };
+    if (!std::equal(got.vectors.begin(), got.vectors.end(), options.vectors.begin(), options.vectors.end(), same_field))
+        throw std::invalid_argument("Collection::open: the directory holds a collection with other named vectors");
+    if (got.tenant_field != options.tenant_field)
+        throw std::invalid_argument("Collection::open: the directory holds a collection with other tenants (tenant_field \"" + got.tenant_field + "\")");
     if (got.bm25.unicode != options.bm25.unicode || got.bm25.stop_words != options.bm25.stop_words || got.bm25.stem != options.bm25.stem)
         throw std::invalid_argument("Collection::open: the directory holds a collection with other text analysis (queries would not match its documents)");
     o.index->options_.durability = durability;
     o.index->options_.ef = options.ef;  // runtime settings come from the caller
+    // Likewise, how memory is laid out: of what is there, and (options_) of tenants to come.
+    if (options.hnsw.colocate_links) o.index->options_.hnsw.colocate_links = true;
+    for (std::size_t f = 0; f < options.vectors.size(); ++f)
+        if (options.vectors[f].hnsw.colocate_links) o.index->options_.vectors[f].hnsw.colocate_links = true;
+    for (const auto& [tenant, sides] : o.index->all_sides()) {
+        if (options.hnsw.colocate_links && sides->dense) sides->dense->colocate_links(true);
+        for (std::size_t f = 0; f < options.vectors.size(); ++f)
+            if (options.vectors[f].hnsw.colocate_links) (sides->named[f]->multi ? *sides->named[f]->multi->tokens_ : *sides->named[f]->single).colocate_links(true);
+    }
     // The settings stored with the collection are kept. The caller can switch a feature
     // on (and set a default lifetime), never off by leaving it out: set_ttl() and
     // set_string_ids() switch them off. Checked before anything is attached.
@@ -353,6 +371,7 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
 std::uint64_t Collection::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable collection (open it with Collection::open)");
     if (searching_here()) throw std::logic_error("checkpoint: refused from inside a search of this collection");
+    detail::Timed timed(observed_, "checkpoint");
     const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
     const std::shared_lock<SharedMutex> lock(mutex_);  // no change can run until the snapshot is written
     const std::uint64_t lsn = checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out); });
@@ -369,6 +388,7 @@ const char* stored_kind_name(StoredKind kind) {
         case StoredKind::Hnsw: return "hnsw";
         case StoredKind::Sparse: return "sparse";
         case StoredKind::Collection: return "collection";
+        case StoredKind::MultiVector: return "multivector";
         default: return "disk";
     }
 }
@@ -389,6 +409,7 @@ StoredInfo identify_file(const std::string& path) {
             case 2: info.kind = StoredKind::Hnsw; return info;
             case 3: info.kind = StoredKind::Sparse; return info;
             case 4: info.kind = StoredKind::Collection; return info;
+            case 5: info.kind = StoredKind::MultiVector; return info;
             default: throw FormatError("an hnsw-lite file of an unknown kind: " + path);
         }
     }

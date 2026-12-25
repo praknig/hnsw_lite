@@ -202,7 +202,7 @@ std::vector<unsigned char> encode_planner(const PlannerParams& p) {
 }
 
 std::vector<unsigned char> encode_document(std::uint64_t id, std::uint8_t parts, std::span<const float> vector, std::string_view text,
-                                           const SparseVector& sparse, const Metadata& metadata) {
+                                           const SparseVector& sparse, const Metadata& metadata, std::span<const NamedVector> named) {
     Out o;
     o.put<std::uint64_t>(id);
     o.put<std::uint8_t>(parts);
@@ -212,6 +212,13 @@ std::vector<unsigned char> encode_document(std::uint64_t id, std::uint8_t parts,
     for (const std::uint32_t t : sparse.indices) o.put<std::uint32_t>(t);
     for (const float w : sparse.values) o.put<float>(w);
     o.put_metadata(metadata);
+    if (parts & 8) {  // only then: other documents are logged as before
+        o.put<std::uint32_t>(static_cast<std::uint32_t>(named.size()));
+        for (const NamedVector& v : named) {
+            o.put_string(v.name);
+            o.put_floats(v.values);
+        }
+    }
     return std::move(o.bytes);
 }
 
@@ -318,7 +325,7 @@ Op decode(std::uint8_t type, std::span<const unsigned char> payload) {
         case kDocument: {
             op.ids.push_back(in.get<std::uint64_t>());
             op.parts = in.get<std::uint8_t>();
-            if (op.parts > 7) throw FormatError("log record: unknown document parts");
+            if (op.parts > 15) throw FormatError("log record: unknown document parts");
             op.vectors = in.get_floats();
             op.text = in.get_string();
             const std::uint64_t n = in.get<std::uint64_t>();
@@ -328,6 +335,16 @@ Op decode(std::uint8_t type, std::span<const unsigned char> payload) {
             for (auto& t : op.sparse.indices) t = in.get<std::uint32_t>();
             for (auto& w : op.sparse.values) w = in.get<float>();
             op.metadata.push_back(in.get_metadata());
+            if (op.parts & 8) {
+                const std::uint32_t count = in.get<std::uint32_t>();
+                if (count == 0 || count > payload.size() / 12) throw FormatError("log record: invalid number of named vectors");
+                for (std::uint32_t i = 0; i < count; ++i) {
+                    NamedVector v;
+                    v.name = in.get_string();
+                    v.values = in.get_floats();
+                    op.named.push_back(std::move(v));
+                }
+            }
             break;
         }
         case kDocumentRemove: op.ids = in.get_ids(); break;

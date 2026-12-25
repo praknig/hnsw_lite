@@ -30,6 +30,7 @@
 #include <cstdint>
 #include <functional>
 #include <iosfwd>
+#include <map>
 #include <memory>
 #include <optional>
 #include <shared_mutex>
@@ -43,6 +44,8 @@
 #include "change_log.h"
 #include "durable.h"
 #include "hnsw_index.h"
+#include "multivector.h"
+#include "observe.h"
 #include "sparse.h"
 
 namespace vecdb {
@@ -111,6 +114,17 @@ struct TtlOptions {
     std::int64_t default_ms = 0;
 };
 
+/// One more vector per document, under a name of its own and in a graph of its own: a
+/// title's embedding beside the body's, an image's beside the text's, or (multi) the many
+/// vectors of a late-interaction model such as ColBERT.
+struct VectorField {
+    std::string name;
+    std::size_t dim = 0;
+    Metric metric = Metric::Cosine;
+    bool multi = false;  ///< any number of vectors per document, compared by MaxSim (see multivector.h)
+    HnswParams hnsw;
+};
+
 struct CollectionOptions {
     std::size_t dim = 0;             ///< dense vector length; 0: no dense side
     Metric metric = Metric::Cosine;
@@ -123,6 +137,16 @@ struct CollectionOptions {
     DurableOptions durability;       ///< for open()
     MaintenancePolicy maintenance;   ///< not stored: load() starts with Manual
     std::size_t ef = 0;              ///< default dense search beam (0: max(candidates, 64)); not stored
+    /// Named vectors, beside or instead of the main one (`dim`). Names must be unique and not
+    /// empty. Saved with the collection.
+    std::vector<VectorField> vectors;
+    /// Tenants (namespaces): the metadata field (a keyword) that says whose a document is.
+    /// Each tenant then has indexes of its own inside the collection: a tenant's search costs
+    /// what its own documents cost, finds them as well as in a collection of their own, and
+    /// cannot meet another tenant's. Every document needs the field; every search names a
+    /// tenant (CollectionSearchOptions::tenant), or says all_tenants. See also
+    /// Collection::tenant(). Saved with the collection. Empty: no tenants.
+    std::string tenant_field;
 
     /// Settings for `dim`-dimensional vectors (0: text or sparse only) and about
     /// `expected_size` documents: graph, compression and search beam as the preset
@@ -145,6 +169,9 @@ struct Document {
     std::string text;
     SparseVector sparse;
     Metadata metadata;
+    /// Named vectors (CollectionOptions::vectors), by name. Of a multi field: any number of
+    /// vectors, one after another.
+    std::map<std::string, std::vector<float>> vectors;
     /// When the document expires, in milliseconds since 1970 (see parse_date, now_ms).
     /// Only with CollectionOptions::ttl enabled; otherwise the default lifetime applies.
     std::optional<std::int64_t> expires_at;
@@ -157,6 +184,7 @@ struct DocumentRecord {
     std::string text;
     std::optional<SparseVector> sparse;
     Metadata metadata;
+    std::map<std::string, std::vector<float>> vectors;  ///< the named vectors it has
     std::optional<std::string> key;          ///< with string ids: the document's key
     std::optional<std::int64_t> expires_at;  ///< with expiry: when it expires
 };
@@ -182,6 +210,8 @@ struct CollectionQuery {
     std::vector<float> vector;  ///< dense query (empty: none)
     std::string text;           ///< BM25 query (empty: none)
     SparseVector sparse;        ///< learned sparse query (empty: none)
+    /// Queries of named vectors, by name. Of a multi field: one or more vectors.
+    std::map<std::string, std::vector<float>> vectors;
 };
 
 struct CollectionSearchOptions {
@@ -192,6 +222,15 @@ struct CollectionSearchOptions {
     double vector_weight = 1.0, text_weight = 1.0, sparse_weight = 1.0;
     std::size_t candidates = 0;  ///< per side; 0: max(4 * k, 20)
     std::size_t ef = 0;          ///< dense beam width; 0: max(candidates, 64)
+    std::map<std::string, double> vector_weights;  ///< of named vectors; 1 where not given
+    /// Choose the dense beam (the main and the single named vectors) for this recall instead
+    /// of `ef`: see SearchOptions::target_recall.
+    std::optional<double> target_recall;
+    /// With CollectionOptions::tenant_field: whose documents to search. A tenant without
+    /// documents gives no results. Without tenants, setting either is an error, as is
+    /// setting neither (or both) with them (std::invalid_argument).
+    std::optional<std::string> tenant;
+    bool all_tenants = false;  ///< search every tenant's documents (text scores: by each tenant's own term statistics)
     bool with_metadata = false;
     bool with_text = false;
     /// Stop every side when this moment passes, or when another thread sets the
@@ -216,6 +255,9 @@ struct CollectionHit {
     std::optional<std::size_t> vector_rank, text_rank, sparse_rank;  ///< 1-based
     std::optional<float> vector_distance;
     std::optional<float> text_score, sparse_score;  ///< dot products
+    /// Named vectors: the 1-based rank and the distance in each list that found it (multi
+    /// fields: the MaxSim distance, see multivector.h).
+    std::map<std::string, std::pair<std::size_t, float>> vectors;
     std::optional<Metadata> metadata;
     std::optional<std::string> text;
     std::optional<double> base_score;                   ///< the fused score before modifiers (when they apply)
@@ -242,6 +284,66 @@ struct CollectionGroup {
     std::vector<CollectionHit> hits;
 };
 
+/// A tenant, and how many documents it has (Collection::tenants).
+struct TenantInfo {
+    std::string name;
+    std::size_t documents = 0;
+};
+
+class Collection;
+
+/**
+ * @brief One tenant's part of a collection (Collection::tenant): the same operations, on its
+ *        own documents only.
+ *
+ * What it adds, it adds as the tenant's; what it reads, changes or removes is the tenant's or
+ * nothing: another tenant's document is as good as absent. IDs are the collection's (adding
+ * under an ID another tenant uses throws std::invalid_argument); string keys are the
+ * tenant's own, so two tenants can use the same key. A light handle: copy it freely, but it
+ * must not outlive the collection. The tenant exists while it has documents.
+ */
+class CollectionTenant {
+public:
+    const std::string& name() const { return name_; }
+
+    /// As Collection's. The tenant field may be left out of the metadata; naming another
+    /// tenant there throws std::invalid_argument.
+    void add(std::uint64_t id, const Document& document);
+    bool upsert(std::uint64_t id, const Document& document);
+    bool remove(std::uint64_t id);
+    std::size_t remove_where(const Filter& filter);
+    /// Removes the tenant's every document: takes no longer than forgetting them.
+    std::size_t clear();
+    bool set_metadata(std::uint64_t id, const Metadata& metadata);
+
+    bool contains(std::uint64_t id) const;
+    std::optional<DocumentRecord> get(std::uint64_t id) const;
+    std::size_t size() const;
+    std::size_t count_where(const Filter& filter) const;
+    CollectionPage scan(const CollectionScanOptions& options = {}) const;
+    std::vector<FacetResult> facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter = std::nullopt) const;
+    std::vector<CollectionHit> search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options = {}) const;
+    std::vector<CollectionGroup> search_groups(const CollectionQuery& query, const GroupBy& group_by, const CollectionSearchOptions& options = {}) const;
+    std::vector<CollectionHit> recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options = {}) const;
+
+    void add(std::string_view key, const Document& document);
+    bool upsert(std::string_view key, const Document& document);
+    bool remove(std::string_view key);
+    bool contains(std::string_view key) const;
+    std::optional<DocumentRecord> get(std::string_view key) const;
+    /// The ID a key of this tenant has.
+    std::uint64_t id_of(std::string_view key) const;
+
+private:
+    friend class Collection;
+    CollectionTenant(Collection& c, std::string name) : c_(&c), name_(std::move(name)) {}
+    Document owned(const Document& document) const;
+    Filter mine() const;
+    CollectionSearchOptions within(const CollectionSearchOptions& options) const;
+    Collection* c_;
+    std::string name_;
+};
+
 class Collection {
 public:
     /// An in-memory collection. Throws std::invalid_argument for invalid options
@@ -257,6 +359,12 @@ public:
     static std::unique_ptr<Collection> open(const std::string& dir, CollectionOptions options, RecoveryStats* stats = nullptr);
     /// A snapshot and a new log segment (durable collections only: std::logic_error).
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
     /// Adds a document (std::invalid_argument for a duplicate ID or invalid parts).
@@ -366,22 +474,84 @@ public:
     /// logged: the next snapshot keeps its effect. Refused from inside a search
     /// (std::logic_error).
     MaintenanceReport maintain(std::chrono::milliseconds budget = std::chrono::milliseconds(0));
+    /// Builds every graph again from its live vectors (retraining codecs, unless told not
+    /// to), and drops removed documents from the text and sparse sides: as small, and as
+    /// good, as if only what is stored now had ever been added. Searches and changes
+    /// continue meanwhile. Not logged, like maintain(). Refused from inside a search.
+    RebuildStats rebuild(const RebuildOptions& options = {});
     /// Changes the policy; starts or stops the background thread as needed.
     /// Throws std::invalid_argument for intervals under 1 ms or negative thresholds.
     void set_maintenance(const MaintenancePolicy& policy);
     std::optional<MaintenanceReport> last_maintenance() const;
     MaintenanceStatus maintenance_status() const;
 
-    /// Read-only access to the sides (null if absent), e.g. for health reports.
-    const HnswIndex* dense_index() const { return dense_.get(); }
-    const SparseIndex* text_index() const { return text_.get(); }
-    const SparseIndex* sparse_index() const { return sparse_.get(); }
+    /// The part of the collection that is `name`'s. Throws std::logic_error without
+    /// CollectionOptions::tenant_field, std::invalid_argument for an empty name.
+    CollectionTenant tenant(std::string name);
+    /// Every tenant that has documents, by name.
+    std::vector<TenantInfo> tenants() const;
+
+    /// Read-only access to the sides (null if absent), e.g. for health reports. With
+    /// tenants, each has its own: see the second form (null for an unknown tenant too),
+    /// whose result lasts only while the tenant has documents.
+    const HnswIndex* dense_index() const { return shared_ ? shared_->dense.get() : nullptr; }
+    const SparseIndex* text_index() const { return shared_ ? shared_->text.get() : nullptr; }
+    const SparseIndex* sparse_index() const { return shared_ ? shared_->sparse.get() : nullptr; }
+    const HnswIndex* dense_index(std::string_view tenant) const;
+    /// A single named vector's index, or a multi one's (null if there is none so named).
+    const HnswIndex* vector_index(std::string_view field, std::string_view tenant = {}) const;
+    const MultiVectorIndex* multivector_index(std::string_view field, std::string_view tenant = {}) const;
 
 private:
-    void check_query(const CollectionQuery& query, const CollectionSearchOptions& options) const;  // search's validation
-    std::vector<CollectionHit> search_unlocked(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options,
-                                               const std::vector<std::uint64_t>* among = nullptr) const;  // among: only these documents, exactly
+    friend class CollectionTenant;
     struct Prepared;  // a checked document (its metadata is checked under the lock)
+    /// Vectors replaced or dropped since a graph was last looked after (maintain()).
+    struct Churn {
+        std::atomic<std::uint64_t> upkeep{0}, rebuild{0};
+    };
+    /// The indexes of a set of documents: all of them, or one tenant's.
+    struct Sides {
+        std::unique_ptr<HnswIndex> dense;
+        std::unique_ptr<SparseIndex> text, sparse;
+        struct Named {  // as CollectionOptions::vectors, in order; one of the two is set
+            std::unique_ptr<HnswIndex> single;
+            std::unique_ptr<MultiVectorIndex> multi;
+            Churn churn;
+        };
+        std::vector<std::unique_ptr<Named>> named;
+        Churn churn;                // of the dense side
+        std::size_t documents = 0;  // under the collection's lock
+    };
+    /// What each side holds of a document.
+    struct Parts {
+        std::optional<std::vector<float>> vector;
+        std::optional<SparseVector> text, sparse;
+        std::vector<std::optional<std::vector<float>>> named;
+    };
+    std::shared_ptr<Sides> make_sides() const;
+    std::size_t side_count() const { return 3 + options_.vectors.size(); }
+    bool has_side(std::size_t side) const;
+    void read_side(const Sides& s, std::size_t side, std::uint64_t id, Parts& out) const;
+    void set_side(Sides& s, std::size_t side, std::uint64_t id, const Parts& parts, const HnswIndex::UpsertPlan* plan) const;
+    Sides& home(NodeId slot) const { return options_.tenant_field.empty() ? *shared_ : *home_[slot]; }
+    /// The tenant a (validated) document is of; empty without tenants.
+    std::string tenant_of(const Metadata& metadata) const;
+    std::shared_ptr<Sides> find_sides(std::string_view tenant) const;  // null: no such tenant
+    std::vector<std::pair<std::string, std::shared_ptr<Sides>>> all_sides() const;
+    std::size_t field_index(std::string_view name) const;  // throws for an unknown one
+    void check_tenant_unchanged(const Metadata& changes, std::span<const NodeId> slots) const;
+    /// add and upsert, by ID or by key; with `only`, refusing to touch another tenant's document.
+    bool write(std::uint64_t id, Prepared& p, bool may_replace, const std::string_view* key, const std::string* only);
+    /// Removes those stored: with `only`, of that tenant's documents; with `key`, of those stored under it.
+    std::size_t remove_some(std::span<const std::uint64_t> ids, const std::string* only, const std::string_view* key = nullptr);
+    std::size_t forget_tenants(std::vector<std::uint64_t>& known);
+    void check_query(const CollectionQuery& query, const CollectionSearchOptions& options) const;  // search's validation
+    void check_scope(const CollectionSearchOptions& options) const;  // tenant and all_tenants, as options_ needs them
+    bool change_metadata(std::uint64_t id, const Metadata& metadata, const std::string* only);
+    void count_churn(Sides& s, const Parts& old) const;  // the vectors of a document replaced or removed
+    void release_slot(NodeId slot);  // of a removed document; free_ has room
+    std::vector<CollectionHit> search_unlocked(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options,
+                                               const std::vector<std::uint64_t>* among = nullptr, SearchStats* work = nullptr) const;  // among: only these documents, exactly
     /// The runtime settings (expiry, string keys), read once under the lock: an operation
     /// uses one consistent snapshot, as if it ran entirely before or after a change.
     struct Runtime {
@@ -401,7 +571,8 @@ private:
     bool replaying_ = false;  // replay(): documents applied exactly as logged (expiry and keys included)
     Prepared prepare(const Document& d) const;
     /// The dense side's new links, decided under the shared lock while searches run (none
-    /// without a vector); apply_upsert uses them if nothing changed the dense side since.
+    /// without a vector, or for a new tenant); apply_upsert uses them if nothing changed
+    /// that side since.
     void plan_dense(std::uint64_t id, Prepared& p) const;
     bool apply_upsert(std::uint64_t id, const Prepared& p);
     bool apply_remove(std::uint64_t id);
@@ -414,8 +585,9 @@ private:
 
     CollectionOptions options_;
     Bm25 bm25_;
-    std::unique_ptr<HnswIndex> dense_;
-    std::unique_ptr<SparseIndex> text_, sparse_;
+    std::shared_ptr<Sides> shared_;  // without tenants: every document's
+    std::map<std::string, std::shared_ptr<Sides>, std::less<>> tenants_;  // with them: each tenant's (only those with documents)
+    std::vector<Sides*> home_;       // with tenants: whose the document in each slot is
     MetadataStore metadata_;
     std::unordered_map<std::uint64_t, NodeId> slot_of_;
     std::vector<std::uint64_t> id_of_;
@@ -424,11 +596,11 @@ private:
     std::vector<NodeId> free_;
     bool failed_ = false;  // a rollback failed: changes refused
     mutable SharedMutex mutex_;  // not std::shared_mutex: see SharedMutex
-    ChangeLog log_;
+    detail::Observed observed_{"collection"};
+    ChangeLog log_{&observed_};
     std::shared_ptr<detail::DurableState> durable_;
     // Maintenance.
     void stop_maintenance();
-    std::atomic<std::uint64_t> changed_since_upkeep_{0}, changed_since_rebuild_{0};
     std::atomic<std::uint64_t> checkpoint_lsn_{1};      // the last snapshot's LSN
     std::atomic<std::int64_t> checkpoint_time_{0};      // and when it was taken (steady clock, ns)
     std::mutex maintenance_mutex_;                      // one round at a time

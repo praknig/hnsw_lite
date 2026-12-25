@@ -8,6 +8,7 @@
 #include "kmeans.h"
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <unordered_set>
 
@@ -17,14 +18,15 @@ FlatIndex::FlatIndex(std::size_t dim, Metric metric, Schema schema, Quantization
     : input_dim_(dim),
       metric_(metric),
       distance_(get_distance(metric)),
-      vectors_(vecdb::indexed_dim(quantization, dim)),  // checks the truncation
+      vectors_(stored_dim(quantization, metric, dim)),  // checks the truncation
       metadata_(std::move(schema)),
-      scratch_(vecdb::indexed_dim(quantization, dim)) {
+      scratch_(stored_dim(quantization, metric, dim)) {
     validate(quantization);
     validate(ivf);
+    if (metric == Metric::Hamming && ivf.lists > 0) throw std::invalid_argument("Metric::Hamming does not support an inverted file");
     quant_ = quantization;
     ivf_ = ivf;
-    if (keeps_originals(quant_, metric, dim)) originals_.emplace(dim);  // keep the vectors as given
+    if (keeps_originals(quant_, metric, dim)) originals_.emplace(dim, quant_.originals);  // keep the vectors as given
     codec_ = make_codec(quant_.codec, vectors_.dim(), metric, quant_.pq_subspaces);
     if (codec_ && codec_->trained() && !quant_.keep_full_vectors) vectors_.drop_values();  // half precision: codes only from the start
 }
@@ -32,9 +34,11 @@ FlatIndex::FlatIndex(std::size_t dim, Metric metric, Schema schema, Quantization
 void FlatIndex::prepare_checked(std::span<const float> vector) {
     prepare_truncated(scratch_, vector, dim(), metric_);
     if (codec_ && codec_->trained()) codec_->check(scratch_.values());  // before any change: encoding must not fail
+    if (originals_) originals_->check(vector);  // likewise
 }
 
 void FlatIndex::add(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "add");
     const auto guard = lock_.write("add");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kAdd, [&] { return walop::encode_add(id, vector, metadata); }));
     add_unlocked(id, vector, metadata);
@@ -83,10 +87,11 @@ void FlatIndex::add_vector(std::span<const float> original) {
             if (codes_.capacity() < needed) codes_.reserve(std::max(needed, codes_.capacity() + codes_.capacity() / 2));
             codes_.resize(needed);
         }
+        if (codec_->kind() == CodecKind::PQ4) blocks_.reserve_row(codec_->code_size());
     }
     vectors_.add(scratch_.values());
     if (!originals_) {
-        if (coded) codec_->encode(scratch_.values(), codes_.data() + (vectors_.size() - 1) * codec_->code_size());
+        if (coded) write_code(static_cast<NodeId>(vectors_.size() - 1), scratch_.values());
         if (ivf_trained()) ivf_append(static_cast<NodeId>(vectors_.size() - 1), list);
         return;
     }
@@ -96,13 +101,14 @@ void FlatIndex::add_vector(std::span<const float> original) {
         vectors_.undo_last_add();
         throw;
     }
-    if (coded) codec_->encode(scratch_.values(), codes_.data() + (vectors_.size() - 1) * codec_->code_size());
+    if (coded) write_code(static_cast<NodeId>(vectors_.size() - 1), scratch_.values());
     if (ivf_trained()) ivf_append(static_cast<NodeId>(vectors_.size() - 1), list);
 }
 
 bool FlatIndex::remove(std::uint64_t id) {
+    detail::Timed timed(observed_, "remove");
     const auto guard = lock_.write("remove");
-    if (!ids_.find(id)) return false;
+    if (!ids_.find(id)) return timed.none();
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemove, [&] { return walop::encode_ids(std::span<const std::uint64_t>(&id, 1)); }));
     return remove_unlocked(id);
 }
@@ -131,12 +137,13 @@ std::optional<std::vector<SearchResult>> FlatIndex::search_by_id(std::uint64_t i
 }
 
 std::size_t FlatIndex::remove_batch(std::span<const std::uint64_t> ids) {
+    detail::Timed timed(observed_, "remove_batch");
     const auto guard = lock_.write("remove_batch");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] { return walop::encode_ids(ids); }));
     std::size_t removed = 0;
     const MetadataStore::BulkRemoval bulk(metadata_, ids.size());
     for (std::uint64_t id : ids) removed += remove_unlocked(id) ? 1 : 0;  // unknown or already removed: skipped
-    return removed;
+    return timed.items = removed;
 }
 
 void FlatIndex::maybe_train() noexcept {
@@ -161,13 +168,18 @@ void FlatIndex::train_codec_unlocked() {
     trained->train(sample);
     std::vector<std::uint8_t> codes(n * trained->code_size());
     for (NodeId r = 0; r < n; ++r) trained->encode(stored_copy(r), codes.data() + std::size_t(r) * trained->code_size());
+    Pq4Blocks blocks;
+    if (trained->kind() == CodecKind::PQ4) blocks.assign(codes.data(), n, trained->code_size());
+    blocks_ = std::move(blocks);
     codec_ = std::move(trained);  // commit: moves only, and freeing memory
     codes_ = std::move(codes);
     if (!quant_.keep_full_vectors) vectors_.drop_values();  // keep only codes from now on
 }
 
 void FlatIndex::train_codec() {
+    detail::Timed timed(observed_, "train_codec");
     const auto guard = lock_.write("train_codec");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kTrainCodec, [] { return std::vector<unsigned char>{}; }));
     train_codec_unlocked();
 }
@@ -196,9 +208,11 @@ std::vector<float> FlatIndex::stored_copy(NodeId slot) const {
 }
 
 std::vector<float> FlatIndex::read_back(NodeId slot) const {
-    if (originals_) {
-        const auto v = originals_->get(slot);
-        return std::vector<float>(v.begin(), v.end());
+    if (originals_) return originals_->read(slot);
+    if (metric_ == Metric::Hamming) {
+        std::vector<float> bits(dim());
+        unpack_bits(vectors_.get(slot).data(), bits);
+        return bits;
     }
     return stored_copy(slot);
 }
@@ -293,7 +307,9 @@ void FlatIndex::train_lists_unlocked() {
 }
 
 void FlatIndex::train_lists() {
+    detail::Timed timed(observed_, "train_lists");
     const auto guard = lock_.write("train_lists");
+    timed.items = live_;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kTrainLists, [] { return std::vector<unsigned char>{}; }));
     train_lists_unlocked();
 }
@@ -401,6 +417,7 @@ std::size_t FlatIndex::count_where(const Filter& filter) const {
 }
 
 std::size_t FlatIndex::remove_where(const Filter& filter) {
+    detail::Timed timed(observed_, "remove_where");
     const auto guard = lock_.write("remove_where");
     // Collect the user IDs first: removing swaps the last vector into the freed
     // slot, so slot numbers change as we go. After this, nothing allocates.
@@ -408,18 +425,19 @@ std::size_t FlatIndex::remove_where(const Filter& filter) {
     std::vector<std::uint64_t> ids;
     ids.reserve(slots.size());
     for (NodeId n : slots) ids.push_back(ids_.external(n));
-    if (ids.empty()) return 0;
+    if (ids.empty()) return timed.items = 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kRemoveBatch, [&] { return walop::encode_ids(ids); }));  // the IDs it matched
     const MetadataStore::BulkRemoval bulk(metadata_, ids.size());
     for (std::uint64_t id : ids) remove_unlocked(id);
-    return ids.size();
+    return timed.items = ids.size();
 }
 
 std::size_t FlatIndex::set_metadata_where(const Filter& filter, const Metadata& changes) {
+    detail::Timed timed(observed_, "set_metadata_where");
     const auto guard = lock_.write("set_metadata_where");
     metadata_.validate(changes);  // rejected even when nothing matches
     const std::vector<NodeId> slots = matching_slots(filter);
-    if (slots.empty()) return 0;
+    if (slots.empty()) return timed.items = 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadataIds, [&] {  // logged as the IDs it matched
         std::vector<std::uint64_t> ids;
         for (NodeId n : slots) ids.push_back(ids_.external(n));
@@ -429,7 +447,7 @@ std::size_t FlatIndex::set_metadata_where(const Filter& filter, const Metadata& 
     MetadataStore staged = metadata_;  // all or nothing: change a copy, swap it in when complete
     for (NodeId n : slots) staged.update(n, changes);
     metadata_ = std::move(staged);
-    return slots.size();
+    return timed.items = slots.size();
 }
 
 bool FlatIndex::remove_unlocked(std::uint64_t id) {
@@ -453,11 +471,13 @@ bool FlatIndex::remove_unlocked(std::uint64_t id) {
         if (codec_ && codec_->trained())
             std::copy_n(codes_.data() + std::size_t(last) * codec_->code_size(), codec_->code_size(),
                         codes_.data() + std::size_t(*node) * codec_->code_size());
+        if (blocks_.rows() > 0) blocks_.set(*node, codes_.data() + std::size_t(last) * codec_->code_size(), codec_->code_size());
         ids_.move_slot(last, *node);
         metadata_.move_row(last, *node);
     } else {
         metadata_.clear(last);
     }
+    if (blocks_.rows() > 0) blocks_.drop_last();
     if (ivf_trained()) {
         if (last == *node) ivf_detach(*node);
         list_of_.pop_back();
@@ -473,6 +493,8 @@ bool FlatIndex::remove_unlocked(std::uint64_t id) {
 
 void FlatIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors, std::size_t threads,
                           const OperationOptions& options) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     (void)threads;  // Flat inserts are copies, done on the calling thread
     const auto guard = lock_.write("add_batch");
     const ChangeLog::Scope logged(log_, log_.begin(walop::kAddBatch, [&] { return walop::encode_add_batch(ids, vectors, {}); }));
@@ -481,6 +503,8 @@ void FlatIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const fl
 
 void FlatIndex::add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors,
                           std::span<const Metadata> metadata, std::size_t threads, const OperationOptions& options) {
+    detail::Timed timed(observed_, "add_batch");
+    timed.items = ids.size();
     (void)threads;
     if (metadata.size() != ids.size()) throw std::invalid_argument("add_batch: one metadata entry per vector is required");
     const auto guard = lock_.write("add_batch");
@@ -555,26 +579,29 @@ void FlatIndex::add_batch_unlocked(std::span<const std::uint64_t> ids, std::span
 }
 
 bool FlatIndex::update(std::uint64_t id, std::span<const float> vector) {
+    detail::Timed timed(observed_, "update");
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr);
+    return replace(id, vector, nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool FlatIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "update");
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
     const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata);
+    return replace(id, vector, &metadata) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector) {
+    detail::Timed timed(observed_, "upsert");
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = ids_.find(id).has_value();  // logged as what it does: an update or an add
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});
+        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
     }));
     if (replace(id, vector, nullptr)) return false;
     add_unlocked(id, vector, {});
@@ -582,6 +609,7 @@ bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector) {
 }
 
 bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+    detail::Timed timed(observed_, "upsert");
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = ids_.find(id).has_value();
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
@@ -612,7 +640,7 @@ bool FlatIndex::replace(std::uint64_t id, std::span<const float> vector, const M
         pos_[*node] = static_cast<std::uint32_t>(lists_[new_list].size() - 1);
     }
     if (originals_) originals_->overwrite(*node, vector);
-    if (codec_ && codec_->trained()) codec_->encode(scratch_.values(), codes_.data() + std::size_t(*node) * codec_->code_size());
+    if (codec_ && codec_->trained()) write_code(*node, scratch_.values());
     ++updates_since_upkeep_;
     return true;
 }
@@ -623,9 +651,10 @@ bool FlatIndex::contains(std::uint64_t id) const {
 }
 
 bool FlatIndex::set_metadata(std::uint64_t id, const Metadata& metadata) {
+    detail::Timed timed(observed_, "set_metadata");
     const auto guard = lock_.write("set_metadata");
     const auto node = ids_.find(id);
-    if (!node) return false;
+    if (!node) return timed.none();
     note_change(id);  // under the lock (it ran before it: a data race with rebuild)
     const ChangeLog::Scope logged(log_, log_.begin(walop::kSetMetadata, [&] { return walop::encode_set_metadata(std::span<const std::uint64_t>(&id, 1), metadata); }));
     metadata_.update(*node, metadata);
@@ -681,7 +710,26 @@ std::vector<SearchResult> FlatIndex::scan(const float* query, std::size_t k, con
                 rest.filter = nullptr;
                 check = &rest;
             }
-            for (NodeId node = 0; node < count && !stop; ++node) {
+            if (coded && codec_->kind() == CodecKind::PQ4 && blocks_.rows() == count) {  // 32 codes at a time, the same distances
+                const auto& pq4 = static_cast<const PQ4Codec&>(*codec_);
+                const std::size_t size = pq4.code_size();
+                float distance[kPq4Block];
+                for (std::size_t first = 0; first < count && !stop; first += kPq4Block) {
+                    const std::size_t rows = std::min(kPq4Block, count - first);
+                    std::uint32_t take = 0;
+                    for (std::size_t i = 0; i < rows; ++i)
+                        if ((match.empty() || match[first + i]) && (!rest.filtered() || rest(static_cast<NodeId>(first + i)))) take |= std::uint32_t(1) << i;
+                    visited += rows;
+                    if ((visited & 255) == 0 && detail::search_should_stop()) stop = true;
+                    if (take == 0) continue;
+                    pq4.distances(table, blocks_.block(first / kPq4Block, size), distance);
+                    for (; take != 0; take &= take - 1) {
+                        const auto i = static_cast<std::size_t>(std::countr_zero(take));
+                        ++matches;
+                        top.push({distance[i], static_cast<NodeId>(first + i)});
+                    }
+                }
+            } else for (NodeId node = 0; node < count && !stop; ++node) {
                 if (!match.empty() && !match[node]) {  // not matching: counted as visited, as before
                     if ((++visited & 255) == 0 && detail::search_should_stop()) stop = true;
                     continue;
@@ -722,12 +770,18 @@ std::vector<SearchResult> FlatIndex::scan(const float* query, std::size_t k, con
 }
 
 std::vector<SearchResult> FlatIndex::search(std::span<const float> query, std::size_t k) const {
-    return search(query, k, SearchOptions{});
+    return search(query, k, SearchOptions{});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 std::vector<SearchResult> FlatIndex::search(std::span<const float> query, std::size_t k,
                                             const SearchOptions& options) const {
+    return detail::observed_search(observed_, k, options, [&](const SearchOptions& o) { return search_now(query, k, o); });
+}
+
+std::vector<SearchResult> FlatIndex::search_now(std::span<const float> query, std::size_t k,
+                                                const SearchOptions& options) const {
     if (options.among) throw std::invalid_argument("SearchOptions::among: HnswIndex and SparseIndex only, not FlatIndex");
+    if (options.target_recall && ivf_.lists > 0) throw std::invalid_argument("SearchOptions::target_recall: not with an inverted file; set SearchOptions::probes");
     const bool modify = options.modifiers && !options.modifiers->empty();
     if (modify || options.diversity) {  // opt-in: a larger pool, re-scored by metadata and/or diversified
         if (options.diversity && !(*options.diversity >= 0.0 && *options.diversity <= 1.0))
@@ -773,8 +827,11 @@ std::vector<SearchResult> FlatIndex::search(std::span<const float> query, std::s
 std::vector<std::vector<SearchResult>> FlatIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                std::size_t threads,
                                                                const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_batch");
+    timed.event.k = k;
     const auto guard = lock_.read();
-    const std::size_t nq = validate_batch(queries, dim());  // every query checked before any work
+    const std::size_t nq = validate_batch(queries, dim(), metric_);  // every query checked before any work
+    timed.event.queries = nq;
     std::optional<CompiledFilter> compiled;
     const Eligibility eligible = eligibility(options, compiled);
     std::vector<std::vector<SearchResult>> results(nq);
@@ -845,11 +902,15 @@ std::vector<std::vector<SearchResult>> FlatIndex::search_batch(std::span<const f
         pool_.get(threads)->parallel_for(chunks, run_chunk);
     }
     if (options.stats) options.stats->stopped_early = any_stopped.load();
+    if (timed)
+        for (const auto& r : results) timed.event.results += r.size();
     return results;
 }
 
 std::vector<SearchResult> FlatIndex::search_range(std::span<const float> query, float radius,
                                                   std::size_t max_results, const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_range");
+    timed.event.k = max_results;
     const auto guard = lock_.read();
     const detail::SearchStopScope stop(options, options.stats);
     PreparedVector q(indexed_dim());
@@ -881,6 +942,7 @@ std::vector<SearchResult> FlatIndex::search_range(std::span<const float> query, 
     std::vector<SearchResult> results;
     results.reserve(hits.size());
     for (const Candidate& c : hits) results.push_back({ids_.external(c.id), c.distance});
+    timed.event.results = results.size();
     return results;
 }
 

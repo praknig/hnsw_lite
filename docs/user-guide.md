@@ -11,10 +11,13 @@ For every method and parameter in detail, with its limits, see the [developer re
 - [Core ideas](#core-ideas)
 - [Collections](#collections)
 - [Expiry and string keys (collections)](#expiry-and-string-keys-collections)
+- [Named vectors (collections)](#named-vectors-collections)
+- [Tenants (collections)](#tenants-collections)
 - [Creating an index](#creating-an-index)
 - [Adding vectors](#adding-vectors)
   - [Adding many vectors at once](#adding-many-vectors-at-once)
 - [Searching](#searching)
+  - [Asking for a recall instead of a beam width](#asking-for-a-recall-instead-of-a-beam-width)
 - [Updating vectors](#updating-vectors)
 - [Removing vectors and compacting](#removing-vectors-and-compacting)
 - [Metadata](#metadata)
@@ -31,6 +34,7 @@ For every method and parameter in detail, with its limits, see the [developer re
 - [Binary quantization](#binary-quantization)
 - [Sparse vectors and hybrid search](#sparse-vectors-and-hybrid-search)
 - [Durability](#durability)
+- [Documents of many vectors (ColBERT)](#documents-of-many-vectors-colbert)
 - [Health reports](#health-reports)
 - [Upkeep](#upkeep)
 - [Reordering for speed](#reordering-for-speed)
@@ -41,8 +45,13 @@ For every method and parameter in detail, with its limits, see the [developer re
 - [Keeping only the stored vectors](#keeping-only-the-stored-vectors)
 - [Keeping only codes (SQ8 without full precision)](#keeping-only-codes-sq8-without-full-precision)
 - [Saving and loading](#saving-and-loading)
+- [Files used in place (memory-mapped)](#files-used-in-place-memory-mapped)
+- [Files of vectors](#files-of-vectors)
+- [Watching it in production](#watching-it-in-production)
 - [Threads](#threads)
 - [Errors and guarantees](#errors-and-guarantees)
+- [Half precision (float16, bfloat16)](#half-precision-float16-bfloat16)
+- [Codes of 2 and 4 bits](#codes-of-2-and-4-bits)
 - [Memory](#memory)
 
 ## Core ideas
@@ -155,6 +164,56 @@ auto record = docs.get("doc-42");   // record->key, record->expires_at
 
 Both are saved with the collection: a reopened or loaded collection keeps them (switch them off with `set_ttl` and `set_string_ids`). See the [developer reference](developer-reference.md#28a-expiry-and-string-keys).
 
+## Named vectors (collections)
+
+A document can have more vectors than its main one: a title's beside the body's, an image's, or one per token. Each name has a dimension, a metric, a graph and a codec of its own.
+
+```cpp
+CollectionOptions options;
+options.dim = 384;                                                    // the main vector; 0: none
+options.vectors = {{"title", 384, Metric::Cosine, false, {}},
+                   {"tokens", 128, Metric::Cosine, true, {}}};        // multi: any number per document
+
+Document d;
+d.vector = body_embedding;
+d.vectors["title"] = title_embedding;
+d.vectors["tokens"] = token_embeddings;                               // one after another
+docs.upsert(1, d);
+
+CollectionQuery q;
+q.vector = query_embedding;
+q.vectors["title"] = query_embedding;
+CollectionSearchOptions how;
+how.vector_weights["title"] = 2.0;                                    // counts twice as much as the others (1)
+for (const CollectionHit& hit : docs.search(q, 10, how))
+    if (auto t = hit.vectors.find("title"); t != hit.vectors.end())
+        std::cout << hit.id << ": title rank " << t->second.first << ", distance " << t->second.second << '\n';
+```
+
+Rankings are fused as those of vectors and text are. A document may lack any of its vectors, a query may use any of them, and a `multi` field is compared by [MaxSim](#documents-of-many-vectors-colbert). The names are fixed when the collection is created.
+
+## Tenants (collections)
+
+For data of many customers, name the metadata field that says whose a document is. Each tenant then has indexes of its own inside the one collection:
+
+```cpp
+CollectionOptions options;
+options.dim = 384;
+options.string_ids = true;
+options.tenant_field = "customer";
+Collection docs(options);
+
+CollectionTenant acme = docs.tenant("acme");       // only ever sees and changes Acme's documents
+acme.upsert("readme", d);                          // keys are the tenant's own: others may have a "readme"
+CollectionQuery q;
+q.text = "invoice";
+auto hits = acme.search(q, 10);
+for (const TenantInfo& t : docs.tenants()) std::cout << t.name << ": " << t.documents << '\n';
+acme.clear();                                      // drops its indexes: 2,000 documents in 0.4 ms
+```
+
+A search costs what that tenant's documents cost, returns exactly what a separate collection would (BM25 counts its words only), and cannot meet another tenant's documents. `Collection::search` works too, but must say whose documents it wants: `CollectionSearchOptions::tenant`, or `all_tenants`. One that says neither throws, so a forgotten filter cannot leak anything. Each tenant's indexes take some memory of their own: for a great many tenants of a few documents each, a filter on an indexed field is leaner.
+
 ## Creating an index
 
 ```cpp
@@ -170,7 +229,20 @@ HnswIndex fast(768, Metric::Cosine);    // default settings
 | `Metric::L2` | Coordinates, or any data where actual distance matters | The **squared** Euclidean distance (no square root, which is faster and ranks identically) |
 | `Metric::InnerProduct` | Embeddings trained for dot-product scoring | The **negative** dot product, so a larger dot product means a smaller distance |
 
+| `Metric::L1` | Vectors with outliers, or histograms: large differences count less than with L2 | The sum of the absolute differences |
+| `Metric::Hamming` | Binary embeddings: vectors of 0s and 1s | How many values differ |
+
 Every metric follows the same rule: **smaller distance means closer**, and cosine distances are never negative. With cosine, vectors are normalized automatically when added and when searched, so you do not need to normalize them yourself. An all-zero vector has no direction: with cosine it is accepted and sits at distance 1 from everything, as in hnswlib and Faiss.
+
+**Binary embeddings** are given as floats of 0 and 1 and stored in one bit each, compared with popcount instructions. If they arrive packed into bytes, `bits_from_bytes()` unpacks them:
+
+```cpp
+HnswIndex index(1024, Metric::Hamming);
+const std::vector<std::uint8_t> packed(128);       // 1024 bits, as a model gives them
+index.add(1, bits_from_bytes(packed, 1024));
+```
+
+`Metric::L1` works with every index in memory and every codec but RaBitQ. Hamming vectors are small already: they take no codec and no inverted file. `DiskIndex` has L2 and cosine.
 
 Inner product is not a true distance. hnsw-lite chooses each node's neighbors by angle with it, so the graph stays connected even when lengths vary widely, as with recommendation models (measured on such data: recall@10 0.960 rising to 0.993 at `ef` 64, and filtered searches finding every right answer where they found half). Searches then do more work than on normalized data, though: if lengths carry no meaning in your data, normalize your vectors and use cosine.
 
@@ -232,6 +304,21 @@ for (const SearchResult& r : approx) use(r.id, r.distance);
 - With equal distances, results are ordered by an internal position, so the order of ties is stable but not by ID.
 
 Useful queries about the index: `size()` (vectors stored), `contains(id)`, `dim()`, `metric()`.
+
+### Asking for a recall instead of a beam width
+
+What `ef` finds depends on your data, its size and `k`. `target_recall` asks for the result instead:
+
+```cpp
+SearchOptions options;
+options.target_recall = 0.95;                      // of the true nearest k, on average; ef is ignored
+auto found = index.search(query, 10, 64, options);
+
+EfCurve curve = index.tune_ef(10, my_queries);     // optional: measured ahead, with queries of your own
+std::cout << "ef " << curve.ef_for(0.95) << " finds 95%\n";
+```
+
+The first such search measures what each `ef` finds (some hundred trial searches, once per `k`, and again when the index has doubled or halved). It makes up queries like the stored vectors. If yours are unlike them, as questions are unlike the passages that answer them, give `tune_ef` a few hundred real ones, or the recall reached may be lower than asked for. 1.0 is an exact scan. Collections take it too (`CollectionSearchOptions::target_recall`).
 
 ## Updating vectors
 
@@ -372,6 +459,8 @@ Where the matches cluster away from the query, ACORN can miss a few (recall 0.98
 
 **Filters that follow the data.** When a filter's matches sit in a few regions ("only this category", where categories group in vector space), a graph search can cross much of the graph before reaching them. The planner gives such a search a budget, the estimated number of matches in distance computations; past it, the search stops and scans the matches exactly (`stats.reason == PlanReason::ExactFallback`). Measured with a filter matching 10% of 30,000 vectors by cluster: 4.3× faster (6.2× on an indexed field), recall unchanged. `PlannerParams::fallback_factor` sets the budget (0 turns it off).
 
+When the matches are scarce around the place the search arrives at (less than `PlannerParams::correlation_below`, 0.25, of what their share of the index would give), it does not cross the graph at all: it scores `seeds` (64) matches spread over the index and goes on from those, over matching vectors only (`stats.reason == PlanReason::Correlated`). Measured on 30,000 vectors in 30 clusters (16 and 64 dimensions), queries away from the matching clusters: 1,240 to 2,040 distances where it took 1,990 to 7,440, with higher recall. 0 turns it off.
+
 You can see and steer the decision:
 
 ```cpp
@@ -421,7 +510,7 @@ auto all2 = flat.search_batch(queries, /*k=*/10, /*threads=*/4);
 - Every query is checked before any work starts; one invalid query rejects the whole batch.
 - An optional `SearchOptions` (filter, predicate) applies to all queries. Statistics are not filled in for batches.
 - Thread counts are capped at a sensible maximum (64, or 4 per core on larger machines).
-- Each thread holds a visited list of 4 bytes per vector slot, so a batch on 64 threads over 1 million vectors uses about 256 MB extra while it runs. Use fewer threads if memory is tight.
+- Each thread holds a visited list: 1 byte per vector slot up to 262,144 slots, 1 bit beyond (and up to 4 bytes per 64 slots a search touches), so a batch on 64 threads over 1 million vectors uses at most about 16 MB extra while it runs.
 - Keep the thread count the same from call to call: asking for another count rebuilds the thread pool, which costs milliseconds (0, the default, is one per hardware thread).
 
 ## Range search
@@ -442,16 +531,38 @@ auto capped = hnsw.search_range(query, 0.2f, /*max_results=*/100);     // at mos
 
 ## The command-line tool
 
-`hnsw-lite` (built with the library; `HNSW_LITE_BUILD_TOOLS`) looks at any file or durable directory without writing code:
+`hnsw-lite` (built with the library; `HNSW_LITE_BUILD_TOOLS`) looks at, compacts and converts any file or durable directory without writing code:
 
 ```bash
 hnsw-lite inspect index.idx            # kind, format version, size, vectors, settings, metadata fields
 hnsw-lite verify  data.db/             # load (or recover) with every check: "OK", or exit status 1
 hnsw-lite health  index.idx --recall-sample 200
 hnsw-lite export  docs.db/ --format csv --output docs.csv   # or JSON Lines; --limit N, --no-vectors
+hnsw-lite compact index.idx smaller.idx          # rebuilt without what was removed; or --in-place
+hnsw-lite convert sift_base.fvecs sift.idx --metric l2 --options '{"M": 24, "quantization": {"codec": "sq8"}}'
 ```
 
-It reads HNSW, flat, sparse and disk index files, collection files, and durable directories of every kind, and never changes them: a durable directory is recovered from a temporary copy. Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error. Exported vectors read back exactly (9 significant digits per float); CSV quotes values with commas, quotes or newlines. In C++, `identify(path)` (`inspect.h`) tells what a file or directory holds from its headers alone.
+It reads HNSW, flat, sparse, multivector and disk index files, collection files, and durable directories of every kind, and never changes them (except for `compact --in-place`): a durable directory is recovered from a temporary copy. Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error. Exported vectors read back exactly (9 significant digits per float); CSV quotes values with commas, quotes or newlines. In C++, `identify(path)` (`inspect.h`) tells what a file or directory holds from its headers alone.
+
+### Converting
+
+`hnsw-lite convert INPUT OUTPUT` makes one kind of file from another:
+
+| INPUT | to an index or collection | to `.fvecs`, `.fbin` | to `.jsonl` | to `.csv` |
+|---|---|---|---|---|
+| `.fvecs`, `.bvecs`, `.ivecs`, `.fbin` | HNSW, flat, disk, collection | yes | yes | |
+| `.jsonl` (one record a line, as `export` writes) | HNSW, flat, disk, sparse, multivector, collection | yes | | |
+| HNSW, flat; collections with vectors | HNSW, flat, disk, collection | yes | yes | yes |
+| sparse, multivector | the same kind | | yes | yes |
+
+- `--to KIND` says what to make: `hnsw` (default), `flat`, `disk`, `sparse`, `multivector` or `collection`; `--metric` how distances are measured (needed unless INPUT is an index, which knows); `--options` the settings, [as JSON](c-api.md).
+- `--mapped` writes the format that `open_mmap()` uses in place (HNSW, flat); `--durable` makes a durable directory instead of a file (HNSW, flat, collection).
+- Vectors files hold no IDs: they are 0, 1, 2, ... unless `--ids FILE` names a text file with one per line. Converting an index to a vectors file writes that file.
+- `--limit N` takes the first N, `--threads N` builds with that many (0: all).
+- An `.fbin` file becomes a disk index without being read into memory.
+- Records, metadata, keys and payload indexes are kept; settings of the index (M, codec) are not, unless the kind stays the same and no option is given: then it is copied as it is. An index made from a collection has its vectors and metadata, not its text.
+
+In C++: `read_fvecs`, `read_bvecs`, `read_ivecs`, `read_fbin`, `read_vector_file`, `write_fvecs` and `write_ivecs` (`vector_files.h`), which check a file against its size before allocating anything, and `Collection::rebuild()`, which compacts every side of a collection while it is in use.
 
 ## Reading records back
 
@@ -660,6 +771,20 @@ index->checkpoint();                          // a snapshot; older log segments 
 - **Recovery refuses what a crash cannot cause:** damage before the end of the log, a missing segment, a segment of another index. A record cut short at the very end is a crash and is discarded. If the final logged operation fails on replay, it was in progress at the crash (logged, failed, and stopped before its abort record): it is dropped, and a checkpoint taken.
 - **One process per directory** (a lock file); attaching or detaching another log is refused. If a flush fails, or an abort record cannot be written, changes are refused until the next `checkpoint()`, which writes the true state. In `Synced` mode a change reported as failed because its flush failed may still appear after a crash (its record may have reached the disk anyway), as with any database.
 
+## Documents of many vectors (ColBERT)
+
+Late-interaction models give a vector per token. A document's score is **MaxSim**: for each query vector, its most similar vector in the document, summed. `MultiVectorIndex` finds the documents with the highest:
+
+```cpp
+#include "multivector.h"
+
+MultiVectorIndex index(128, Metric::Cosine);
+index.add(1, token_vectors);                       // any number of vectors, one after another
+for (const SearchResult& r : index.search(query_token_vectors, 10)) std::cout << r.id << ' ' << r.distance << '\n';
+```
+
+Each query vector looks up its nearest stored vectors; the documents these belong to are then compared in full, so the distances returned are exact (for cosine: the number of query vectors minus the MaxSim). Measured on 5,000 texts of 20 to 39 vectors: recall@10 of 0.99 in a tenth of the time of comparing everything. `MaxSimOptions` trades one for the other. For metadata filters, text and durability, use a `multi` [named vector](#named-vectors-collections) of a collection. To re-rank a few candidates by hand, `maxsim()` alone is enough.
+
 ## Health reports
 
 ```cpp
@@ -837,6 +962,48 @@ auto flat = FlatIndex::load("exact.flat");           // the same for FlatIndex
 - A save reads the index, so searches and other saves run alongside it, and changes wait until it finishes. Several threads may save to the **same path** at once: each writes its own temporary file and the last to finish wins, so the file is always complete. (On Windows, two renames over one file at the very same moment can be refused; that save then throws `std::runtime_error` and the file stays complete.)
 - Files are portable between operating systems and compilers, and stay readable by future versions of hnsw-lite (the format is versioned; this version writes format 3 and reads 1 to 3). A cosine index saved in format 1, before originals were kept, still loads; `get_vector` then returns its normalized vectors.
 
+## Files used in place (memory-mapped)
+
+`load()` reads a file into memory. A file of `save_mapped()` can also be used where it lies:
+
+```cpp
+index.save_mapped("vectors.map");
+LoadOptions trusting;
+trusting.verify_checksum = false;
+auto opened = HnswIndex::open_mmap("vectors.map", trusting);   // microseconds, whatever its size
+auto found = opened->search(query, 10);
+```
+
+Pages are read as searches touch them, several processes share one copy, and the index may be larger than memory. It is **read-only**: `HnswIndex::load()` reads the same file as an index that can change. `FlatIndex` has the same functions.
+
+By default `open_mmap()` reads the file once, comparing its checksum and checking every value a search relies on. `verify_checksum = false` skips that: only for files known to be intact, as a damaged one could then give wrong results or crash the program. `load()` takes `LoadOptions` as well and always checks sizes and values. Replace a mapped file by saving over its name (`save_mapped()` does this by renaming); never write into one that is open.
+
+## Files of vectors
+
+`vector_files.h` reads and writes the formats of public test data (`.fvecs`, `.bvecs`, `.ivecs`, `.fbin`):
+
+```cpp
+#include "vector_files.h"
+
+const VectorRows<float> base = read_vector_file("sift_base.fvecs", 100'000);   // the first 100,000 rows
+HnswIndex sift(base.dim, Metric::L2);
+for (std::size_t i = 0; i < base.size(); ++i) sift.add(i, base[i]);
+```
+
+The command-line tool builds indexes from them without any code: see [converting](#converting).
+
+## Watching it in production
+
+`observe()` on any index or collection reports every search and change to an `Observer`: Prometheus and OpenTelemetry metrics, a log of what was slow, or your own code. Every Nth search can also have its recall measured.
+
+```cpp
+auto metrics = std::make_shared<Metrics>();
+docs.observe(std::make_shared<MetricsObserver>(metrics), {"docs", 1000});   // its name; measure every 1,000th search
+std::string page = metrics->prometheus();                                   // for GET /metrics
+```
+
+See [Observability](observability.md) for what is measured. To use collections from other programs, there are [a server](server.md), [a C interface](c-api.md) and [Python](python.md).
+
 ## Threads
 
 Every index is safe to use from any number of threads at once, with no lock of your own.
@@ -879,6 +1046,19 @@ HnswIndex index(768, Metric::Cosine, p);
 ```
 
 Measured with M 16: 448 instead of 687 bytes per vector at 128 dimensions (35% less), 1,753 instead of 3,280 at 768 (47% less); the links do not shrink, so the saving grows with the dimension. **float16** keeps about 3.3 significant digits and refuses values beyond ±65504; **bfloat16** keeps float32's range with about 2.4 digits. For cosine, vectors are normalized first, so both always fit. `get_vector` returns the stored (rounded) values. Works with flat and IVF indexes and collections (`CollectionOptions::hnsw`) too.
+
+For **cosine** indexes, note that `keep_full_vectors` keeps a second copy of every vector, as it was given, for `get_vector()`. Searches never read it. `QuantizationParams::originals` makes it smaller (`OriginalsKind::F16`: a quarter less vector memory) or drops it (`None`: half; `get_vector()` then returns the normalized vector), with identical results.
+
+## Codes of 2 and 4 bits
+
+Between SQ8's 8 bits and binary's one:
+
+| Codec | Size against floats | Notes |
+|---|---|---|
+| `CodecKind::RaBitQ2`, `RaBitQ4` | 16 and 8 times smaller | Recall@10 of 4-bit codes, re-ranked: 0.98 to 1.00. From the codes alone: 0.93 to 0.95 on vectors like embeddings, 0.66 to 0.90 on synthetic ones with noise in every dimension ([measurements](performance.md)) |
+| `CodecKind::PQ4` | 16 times smaller by default | Product quantization with 16 centroids a part. A `FlatIndex` without lists scans 32 codes at once (3 times faster than one at a time, the same results) |
+
+They are used as the [other codecs](#binary-quantization) are: set `quantization.codec`, and keep re-ranking on unless memory matters more than recall.
 
 ## Memory
 

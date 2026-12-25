@@ -1,0 +1,16 @@
+[package]
+name = "hnsw-lite"
+version = "0.4.1"
+edition = "2021"
+rust-version = "1.70"
+description = "Vector search: HNSW, flat and IVF indexes, metadata filters, hybrid search and durable collections"
+license = "MIT"
+repository = "https://github.com/praknig/hnsw_lite"
+readme = "README.md"
+keywords = ["vector-search", "hnsw", "nearest-neighbor", "embeddings"]
+categories = ["algorithms", "database-implementations"]
+links = "hnsw_lite"
+build = "build.rs"
+
+[lib]
+name = "hnsw_lite"

@@ -14,12 +14,14 @@
 namespace vecdb {
 
 RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const OperationOptions& options) {
+    detail::Timed timed(observed_, "rebuild");
     // 1. Under the lock: a snapshot of every record, and from now on every
     //    changed ID is recorded (note_change).
     struct Snapshot {
         std::uint64_t id;
         std::vector<float> vector;  // as given if kept, otherwise as stored (prepared)
         Metadata metadata;
+        std::vector<float> original;     // float16 originals: the vector as given, besides the stored one
         std::vector<std::uint8_t> code;  // codes only, codec kept: the code, copied as it is
     };
     std::vector<Snapshot> records;
@@ -33,7 +35,7 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
         const auto guard = lock_.write("rebuild");
         if (changed_) throw std::logic_error("rebuild: another rebuild of this index is running");
         const IdMap& ids = storage_.ids();
-        as_given = storage_.originals() != nullptr;
+        as_given = storage_.exact_originals();
         codes_only_now = codes_only();
         schema = metadata_.current_schema();
         fields = metadata_.indexed_fields();
@@ -47,7 +49,7 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
         for (NodeId n = 0; n < storage_.size(); ++n)
             if (!ids.is_deleted(n))
                 records.push_back({ids.external(n), as_given ? std::vector<float>(storage_.original(n).begin(), storage_.original(n).end()) : stored_copy(n),
-                                   metadata_.read(n),
+                                   metadata_.read(n), original_copy(n),
                                    cs ? std::vector<std::uint8_t>(codes_.begin() + std::ptrdiff_t(std::size_t(n) * cs), codes_.begin() + std::ptrdiff_t(std::size_t(n + 1) * cs))
                                       : std::vector<std::uint8_t>{}});
         if (codec_ && codec_->trained()) {
@@ -87,7 +89,7 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
         detail::OperationControl control(options, records.size());
         for (const Snapshot& r : records) {
             fresh.code_given_ = r.code.empty() ? nullptr : r.code.data();
-            fresh.add_unlocked(r.id, r.vector, r.metadata, !as_given);
+            fresh.add_unlocked(r.id, r.vector, r.metadata, !as_given, nullptr, r.original);
             fresh.code_given_ = nullptr;
             control.advance();
         }
@@ -111,10 +113,10 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
             // from inside an index operation are refused.
             if (const auto there = fresh.storage_.ids().find(id)) fresh.remove_slots({*there});
             if (const auto node = ids.find(id)) {
-                if (storage_.originals()) fresh.add_unlocked(id, storage_.original(*node), metadata_.read(*node));
+                if (storage_.exact_originals()) fresh.add_unlocked(id, storage_.original(*node), metadata_.read(*node));
                 else {  // codes only: the current code, carried over as it is
                     fresh.code_given_ = codes_only() ? codes_.data() + std::size_t(*node) * codec_->code_size() : nullptr;  // codes only: a trained codec
-                    fresh.add_unlocked(id, stored_copy(*node), metadata_.read(*node), true);
+                    fresh.add_unlocked(id, stored_copy(*node), metadata_.read(*node), true, nullptr, original_copy(*node));
                     fresh.code_given_ = nullptr;
                 }
             }
@@ -144,10 +146,12 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
     visited_pool_.clear();
     changed_.reset();
     st.kept = live_;
+    timed.items = st.kept;
     return st;
 }
 
 RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const OperationOptions& options) {
+    detail::Timed timed(observed_, "rebuild");
     // 1. Under the lock: the stored (prepared) vectors by ID; tracking starts.
     RebuildStats st;
     std::vector<std::uint64_t> snapshot_ids;
@@ -263,8 +267,11 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
                 new_lists[list].push_back(row);
             }
         }
+        Pq4Blocks new_blocks;
+        if (codec && codec->kind() == CodecKind::PQ4) new_blocks.assign(new_codes.data(), live_, cs);
         // Commit: moves only, nothing can throw.
         if (codec) {
+            blocks_ = std::move(new_blocks);
             codec_ = std::move(codec);
             codes_ = std::move(new_codes);
             st.codec_retrained = true;
@@ -284,6 +291,7 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
     updates_since_upkeep_ = 0;
     changed_.reset();
     st.kept = live_;
+    timed.items = st.kept;
     return st;
 }
 

@@ -918,7 +918,13 @@ DiskIndex::Node DiskIndex::read_node(NodeId node) const {
 
 std::vector<SearchResult> DiskIndex::search(std::span<const float> query, std::size_t k, const DiskSearchParams& params,
                                             const SearchOptions& options, DiskSearchStats* stats) const {
+    return detail::observed_search(observed_, k, options, [&](const SearchOptions& o) { return search_now(query, k, params, o, stats); }, false);
+}
+
+std::vector<SearchResult> DiskIndex::search_now(std::span<const float> query, std::size_t k, const DiskSearchParams& params,
+                                            const SearchOptions& options, DiskSearchStats* stats) const {
     if (options.among) throw std::invalid_argument("SearchOptions::among: HnswIndex and SparseIndex only, not DiskIndex");
+    if (options.target_recall) throw std::invalid_argument("SearchOptions::target_recall: HnswIndex only, not DiskIndex");
     if (params.L < 1 || params.beam_width < 1) throw std::invalid_argument("DiskSearchParams: L and beam_width must be at least 1");
     const detail::SearchStopScope stop(options, options.stats);  // deadline and cancel flag
     PreparedVector q(dim_);
@@ -1040,15 +1046,18 @@ std::vector<SearchResult> DiskIndex::search(std::span<const float> query, std::s
 std::vector<std::vector<SearchResult>> DiskIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                const DiskSearchParams& params, std::size_t threads,
                                                                const SearchOptions& options) const {
+    detail::Timed timed(observed_, "search_batch");
+    timed.event.k = k;
     if (queries.size() % dim_ != 0) throw std::invalid_argument("DiskIndex::search_batch: queries must be whole vectors");
     const std::size_t nq = queries.size() / dim_;
+    timed.event.queries = nq;
     std::vector<std::vector<SearchResult>> results(nq);
     SearchOptions each = options;
     each.stats = nullptr;  // one SearchStats cannot be written from several threads
     std::atomic<bool> stopped{false};
     auto one = [&](std::size_t i) {
         DiskSearchStats st;
-        results[i] = search(queries.subspan(i * dim_, dim_), k, params, each, &st);
+        results[i] = search_now(queries.subspan(i * dim_, dim_), k, params, each, &st);
         if (st.stopped_early) stopped = true;
     };
     const std::size_t workers = std::min(effective_threads(threads), nq);
@@ -1059,6 +1068,8 @@ std::vector<std::vector<SearchResult>> DiskIndex::search_batch(std::span<const f
         pool.parallel_for(nq, one);
     }
     if (options.stats) options.stats->stopped_early = stopped.load();
+    if (timed)
+        for (const auto& r : results) timed.event.results += r.size();
     return results;
 }
 

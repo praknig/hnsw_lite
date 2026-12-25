@@ -26,6 +26,7 @@
 #include <cstring>
 #include <ios>
 #include <istream>
+#include <iterator>
 #include <limits>
 #include <ostream>
 #include <stdexcept>
@@ -62,11 +63,17 @@ inline constexpr char kMagic[8] = {'H', 'N', 'S', 'W', 'L', 'I', 'T', 'E'};
 /// vector as given (before normalization) right after the stored vector;
 /// version 3 added the CODC section (quantization settings, codec, codes).
 inline constexpr std::uint32_t kVersion = 3;
+/// Files used in place, with a layout of their own (save_mapped(), mapped.cpp).
+inline constexpr std::uint32_t kMappedVersion = 4;
 /// The oldest version this library still reads.
 inline constexpr std::uint32_t kOldestVersion = 1;
 inline constexpr std::uint32_t kByteOrderMark = 0x01020304u;
 
-enum class IndexKind : std::uint32_t { Flat = 1, Hnsw = 2, Sparse = 3, Collection = 4 };
+enum class IndexKind : std::uint32_t { Flat = 1, Hnsw = 2, Sparse = 3, Collection = 4, MultiVector = 5 };
+constexpr const char* kIndexKindNames[] = {"", "a Flat index", "an HNSW index", "a sparse index", "a collection", "a multivector index"};
+
+/// In place of a 32-bit length: a 64-bit one follows (Writer::put_blob).
+constexpr std::uint32_t kLongBlob = 0xFFFFFFFFu;
 
 /// Section tag from 4 ASCII characters.
 constexpr std::uint32_t tag(const char (&s)[5]) {
@@ -149,21 +156,12 @@ public:
     explicit Writer(std::ostream* out) : out_(out) {}
 
     void bytes(const void* p, std::size_t n) {
-        if (out_) {
-            if (n <= kBufSize - buf_pos_) {
-                if (n > 0) std::memcpy(buf_ + buf_pos_, p, n);
-                buf_pos_ += n;
-            } else {
-                flush();
-                if (n >= kBufSize) {
-                    write_raw(p, n);
-                } else {
-                    std::memcpy(buf_, p, n);
-                    buf_pos_ = n;
-                }
-            }
-        }
         count_ += n;
+        if (!out_) return;
+        if (n > kBufSize - buf_pos_) flush();
+        if (n > kBufSize) return write_raw(p, n);
+        if (n > 0) std::memcpy(buf_ + buf_pos_, p, n);
+        buf_pos_ += n;
     }
 
     void flush() {
@@ -184,6 +182,19 @@ public:
         if (s.size() > std::numeric_limits<std::uint32_t>::max())  // GCOVR_EXCL_BR_LINE: needs a string over 4 GB
             throw std::length_error("string too long to save");  // GCOVR_EXCL_LINE: needs a string over 4 GB
         put<std::uint32_t>(static_cast<std::uint32_t>(s.size()));
+        bytes(s.data(), s.size());
+    }
+
+    /// A string of any length, such as a whole index. Written as put_string() writes it while
+    /// its length fits below `limit` (32 bits); otherwise the largest 32-bit value, then the
+    /// length in 64 bits. (`limit` is lowered by tests only.)
+    void put_blob(std::string_view s, std::uint64_t limit = kLongBlob) {
+        if (s.size() < limit) {
+            put<std::uint32_t>(static_cast<std::uint32_t>(s.size()));
+        } else {
+            put<std::uint32_t>(kLongBlob);
+            put<std::uint64_t>(s.size());
+        }
         bytes(s.data(), s.size());
     }
 
@@ -257,10 +268,10 @@ private:
 };
 
 /// Writes the file header.
-inline void write_header(std::ostream& out, IndexKind kind) {
+inline void write_header(std::ostream& out, IndexKind kind, std::uint32_t version = kVersion) {
     unsigned char buf[24];
     std::memcpy(buf, kMagic, 8);
-    to_little_endian(kVersion, buf + 8);
+    to_little_endian(version, buf + 8);
     to_little_endian(kByteOrderMark, buf + 12);
     to_little_endian(static_cast<std::uint32_t>(kind), buf + 16);
     to_little_endian(std::uint32_t(0), buf + 20);
@@ -321,7 +332,8 @@ void write_section(std::ostream& out, std::uint32_t section_tag, Body&& body) {
  */
 class Reader {
 public:
-    explicit Reader(std::istream& in) : in_(in), errors_(in) {
+    /// Without `checksums` they are not compared (the reader still checks every size and value).
+    explicit Reader(std::istream& in, bool checksums = true) : checksums_(checksums && kVerifyChecksums), in_(in), errors_(in) {
         const auto start = in_.tellg();
         in_.seekg(0, std::ios::end);
         const auto end = in_.tellg();
@@ -331,25 +343,31 @@ public:
     }
 
     /// Reads and checks the header; throws FormatError for anything unexpected.
-    void read_header(IndexKind expected) {
+    /// `mapped`: kMappedVersion is expected, and no other.
+    void read_header(IndexKind expected, std::uint32_t mapped = 0) {
         unsigned char buf[24];
         raw(buf, sizeof buf, "header");
         if (std::memcmp(buf, kMagic, 8) != 0) throw FormatError("not an hnsw-lite index file");
         const auto version = from_little_endian<std::uint32_t>(buf + 8);
-        if (version < kOldestVersion || version > kVersion)
+        if (mapped != 0 && version != mapped)
+            throw FormatError("not a mapped index file (format version " + std::to_string(version) + "): open_mmap() needs one written by save_mapped()");
+        if (mapped == 0 && (version < kOldestVersion || version > kVersion))
             throw FormatError("unsupported format version " + std::to_string(version) + " (this library reads versions " +
                               std::to_string(kOldestVersion) + " to " + std::to_string(kVersion) + ")");
         version_ = version;
         if (from_little_endian<std::uint32_t>(buf + 12) != kByteOrderMark) throw FormatError("unsupported byte order");
         const auto kind = from_little_endian<std::uint32_t>(buf + 16);
-        if (kind != static_cast<std::uint32_t>(expected))
-            throw FormatError(kind == 1 ? "the file holds a Flat index, not " + std::string(expected == IndexKind::Hnsw ? "an HNSW" : "a sparse") + " index"
-                              : kind == 2 ? "the file holds an HNSW index, not " + std::string(expected == IndexKind::Flat ? "a Flat" : "a sparse") + " index"
-                              : kind == 3 ? std::string("the file holds a sparse index")
-                              : kind == 4 ? std::string("the file holds a collection")
-                                          : std::string("unknown index kind"));
+        if (kind == 0 || kind >= std::size(kIndexKindNames)) throw FormatError("unknown index kind");
+        if (kind != static_cast<std::uint32_t>(expected)) {
+            std::string message = std::string("the file holds ") + kIndexKindNames[kind];
+            if (kind <= 2) message += std::string(", not ") + kIndexKindNames[static_cast<std::uint32_t>(expected)];
+            throw FormatError(message);
+        }
         if (from_little_endian<std::uint32_t>(buf + 20) != 0) throw FormatError("reserved header field is not zero");
     }
+
+    /// For sections without a header of their own (inside a mapped file): written as in `version`.
+    void assume_version(std::uint32_t version) { version_ = version; }
 
     /// Starts the next section, which must have tag `expected`.
     void begin_section(std::uint32_t expected, const char* name) {
@@ -371,7 +389,7 @@ public:
         if (section_left_ != 0) throw FormatError(std::string("unexpected data at the end of section ") + name_);
         unsigned char buf[4];
         raw(buf, sizeof buf, name_);
-        if (kVerifyChecksums && from_little_endian<std::uint32_t>(buf) != crc_)
+        if (checksums_ && from_little_endian<std::uint32_t>(buf) != crc_)
             throw FormatError(std::string("checksum mismatch in section ") + name_ + " (the file is damaged)");
     }
 
@@ -399,13 +417,13 @@ public:
         if (n >= kBufSize) {
             raw(dst, n, name_);
             stream_section_left_ -= n;
-            crc_ = crc32(crc_, dst, n);
+            if (checksums_) crc_ = crc32(crc_, dst, n);
             return;
         }
         const std::size_t chunk = static_cast<std::size_t>(std::min<std::uint64_t>(kBufSize, stream_section_left_));
         raw(buf_, chunk, name_);
         stream_section_left_ -= chunk;
-        crc_ = crc32(crc_, buf_, chunk);
+        if (checksums_) crc_ = crc32(crc_, buf_, chunk);
         std::memcpy(dst, buf_, n);
         buf_pos_ = n;
         buf_len_ = chunk;
@@ -432,6 +450,16 @@ public:
         if (n > section_left_) throw FormatError(std::string("string in section ") + name_ + " is longer than the section");
         std::string s(n, '\0');
         bytes(s.data(), n);
+        return s;
+    }  // GCOVR_EXCL_LINE: gcov counts this brace separately (return value optimization)
+
+    /// A string written by put_blob().
+    std::string get_blob() {
+        std::uint64_t n = get<std::uint32_t>();
+        if (n == kLongBlob) n = get<std::uint64_t>();
+        if (n > section_left_) throw FormatError(std::string("string in section ") + name_ + " is longer than the section");
+        std::string s(static_cast<std::size_t>(n), '\0');
+        bytes(s.data(), s.size());
         return s;
     }  // GCOVR_EXCL_LINE: gcov counts this brace separately (return value optimization)
 
@@ -475,6 +503,7 @@ private:
         file_left_ -= n;
     }
 
+    bool checksums_;
     std::istream& in_;
     StreamErrorsThrow errors_;  // running out of memory while reading is reported as such
     std::uint64_t file_left_ = 0;

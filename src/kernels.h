@@ -37,6 +37,27 @@ float ip_neon(const float* a, const float* b, std::size_t n);
 float cos_neon(const float* a, const float* b, std::size_t n);
 
 
+// L1: the sum of |a[i] - b[i]|. Hamming: the number of bits that differ between two rows,
+// whatever they hold (packed bits: see distance.h).
+#define VECDB_L1_HAMMING_KERNELS(isa)                                 \
+    float l1_##isa(const float* a, const float* b, std::size_t n);    \
+    float hamming_##isa(const float* a, const float* b, std::size_t n);
+VECDB_L1_HAMMING_KERNELS(scalar)
+VECDB_L1_HAMMING_KERNELS(avx2)
+VECDB_L1_HAMMING_KERNELS(avx512)
+VECDB_L1_HAMMING_KERNELS(neon)
+#undef VECDB_L1_HAMMING_KERNELS
+
+// Newer instructions (see Isa): the kernels they replace, with the same results, except the
+// float16 pairs (both sides float16; see CodeKernels).
+std::int32_t sq8_dot_i8_avx512vnni(const std::int8_t* w, const std::uint8_t* c, std::size_t n);
+float hamming_avx512popcnt(const float* a, const float* b, std::size_t n);
+float f16_pair_l2_avx512fp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+float f16_pair_dot_avx512fp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+std::int32_t sq8_dot_i8_neondot(const std::int8_t* w, const std::uint8_t* c, std::size_t n);
+float f16_pair_l2_neonfp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+float f16_pair_dot_neonfp16(const std::uint16_t* a, const std::uint16_t* b, std::size_t n);
+
 // Code distances (codec.h), each with the same four versions:
 //   sq8_l2:   sum over j of (t[j] - c[j] * s[j])^2   (SQ8, L2)
 //   sq8_dot:  sum over j of w[j] * c[j]              (SQ8, inner product and cosine)
@@ -70,6 +91,17 @@ VECDB_HALF_KERNELS(avx2)
 VECDB_HALF_KERNELS(avx512)
 VECDB_HALF_KERNELS(neon)
 #undef VECDB_HALF_KERNELS
+
+// Codes of 4 and 2 bits (see CodeKernels): exact integers, the same on every instruction set.
+#define VECDB_SMALL_CODE_KERNELS(isa)                                                                                          \
+    std::int32_t bits4_dot_i8_##isa(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n);            \
+    std::int32_t bits2_dot_i8_##isa(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n);            \
+    void pq4_block_##isa(const std::uint8_t* lut, const std::uint8_t* block, std::size_t n, std::uint32_t* sums);
+VECDB_SMALL_CODE_KERNELS(scalar)
+VECDB_SMALL_CODE_KERNELS(avx2)
+VECDB_SMALL_CODE_KERNELS(avx512)
+VECDB_SMALL_CODE_KERNELS(neon)
+#undef VECDB_SMALL_CODE_KERNELS
 
 // Hardware IEEE CRC-32 (0xEDB88320) via PCLMULQDQ + SSE4.1 (x86-64 only, n >= 64).
 std::uint32_t crc32_pclmul(std::uint32_t crc, const void* data, std::size_t n) noexcept;

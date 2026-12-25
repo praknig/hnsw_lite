@@ -172,6 +172,18 @@ A whole search gains less, as graph traversal and memory access take the rest of
 - **Matryoshka truncation** (`truncate_to`) cuts the cost of every distance in proportion, for embeddings trained for it; add `keep_full_vectors = false` to save the memory too.
 - With codes only, training is final: train on a representative sample (`train_after`).
 
+**Small codes.** Recall@10 of searches over codes alone (`keep_full_vectors = false`, cosine, 5,000 vectors). "Embedding-like" vectors have 20 to 40 real dimensions plus a little noise, as embeddings do; "unstructured" ones have noise in every dimension, the hardest case:
+
+| Codec | Smaller than floats | Embedding-like, 96 / 384 / 768 dim. | Unstructured, 96 / 384 / 768 dim. |
+|---|---|---|---|
+| SQ8 | 4x | 0.97 / 0.98 / 0.98 | 0.96 / 0.93 / 0.92 |
+| RaBitQ4 (4 bits) | 8x | 0.93 / 0.93 / 0.95 | 0.80 / 0.80 / 0.80 |
+| PQ4, one part per dimension | 8x | 0.80 / 0.86 / 0.89 | 0.62 / 0.64 / 0.65 |
+| RaBitQ2 (2 bits) | 16x | 0.71 / 0.81 / 0.83 | 0.49 / 0.47 / 0.48 |
+| RaBitQ (1 bit) | 32x | 0.53 / 0.66 / 0.71 | 0.27 / 0.28 / 0.30 |
+
+With re-ranking (the default, which keeps the float vectors), RaBitQ4 found 98% to 100% on every kind of data tried. The hardest for codes alone were tight clusters with noise in every dimension: there RaBitQ4 found 66% to 73% (12 datasets of 4,000 vectors, 96 dimensions).
+
 ### Inverted file (IVF)
 
 Measured on noisy synthetic data (5,000 vectors of 32 dimensions in 40 clusters, 64 lists; test `i04`):
@@ -265,11 +277,15 @@ Profiled with Callgrind (exact instruction counts), 2,000 searches of 20,000 vec
 | Only the order the caller needs: the best `k` sorted, or none when re-ranking (which sorts again) | -2.4% |
 | **Together** | **-8.7%** |
 
-Comparing candidates as single 64-bit keys (the same order) saved 0.5% and was not kept. Beyond this, the cost at scale is memory: links, visited marks and vectors read at random; layout and prefetching are the next levers, to be measured where the index exceeds the cache.
+Comparing candidates as single 64-bit keys (the same order) saved 0.5% here; it came later with a heap written for them, together with a search loop for each kind of code, smaller visited lists, SIMD tails and hardware CRC-32. Beyond this, the cost at scale is memory: links, visited marks and vectors read at random; layout and prefetching are the next levers, to be measured where the index exceeds the cache.
 
 **Batches and thread counts.** `search_batch` hands queries to the pool's threads through one atomic counter. Asking for another thread count than the last call rebuilds the pool, which costs milliseconds on Windows: in a benchmark that varies the count on every short run, that is what scaling looks like it stops at. Keep the count the same across calls (0, the default, is one per hardware thread).
 
 On the Intel Core i9-13900H laptop (6 performance and 8 efficiency cores, 20 threads), Windows, GCC 16, single-thread search at `ef` 64 with identical recall and distances per query: 12% faster on 2,000,000 vectors of 96 dimensions and 18% faster on 1,000,000 of 384 (15 to 19% once the machine's own speed, measured by an unchanged exact search, is accounted for). The gain is larger than the instruction count's because the level check skipped on level 0 was also a random memory read.
+
+### Links beside their vectors
+
+`HnswParams::colocate_links` puts each vector's level-0 links right after it. The idea is that a search finds a node's links on the page its vector already brought in. Measured on one machine (k = 10, `ef` 64, one thread), alternating between the two arrangements of the same index: 77.2 against 77.2 us a query at 100,000 vectors of 128 dimensions, and 102 to 137 us either way at 20,000 of 768. The search already prefetches both the links and the vectors, so there is no wait left to save at these sizes. It stays off by default; try it (`HnswIndex::colocate_links(true)` on a loaded index) where an index is far larger than the processor's caches.
 
 ### Compaction
 

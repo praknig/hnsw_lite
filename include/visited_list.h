@@ -17,12 +17,13 @@ namespace vecdb {
  * @brief Remembers which nodes one search has already visited.
  *
  * How it works:
- *  - One 32-bit mark per node, plus a current "search number" (epoch).
- *  - visit(N) writes the epoch into mark N; a node is visited if its mark
- *    equals the current epoch.
- *  - reset() starts a new search by adding 1 to the epoch, so the array never
- *    needs clearing. Only after ~4 billion searches, when the epoch would wrap
- *    to 0, is the array cleared once.
+ *  - Up to kBitsetThreshold nodes: one byte per node, plus a current "search
+ *    number" (epoch). visit(N) writes the epoch into mark N; a node is visited if
+ *    its mark equals the current epoch. reset() starts a new search by adding 1 to
+ *    the epoch; only when it would wrap to 0, every 255 searches, is the array cleared.
+ *  - Beyond: one bit per node, and a list of the 64-bit words a search set, so
+ *    reset() clears only those.
+ * Only the nodes given to the last reset() may be marked or asked about.
  *
  * A hash set would also work, but costs a hash and a memory allocation per
  * insert; this costs one read and one write.
@@ -144,7 +145,7 @@ private:
 /**
  * @brief A thread-safe stock of VisitedLists that searches borrow and return.
  *
- * Why it exists: with a million nodes one VisitedList is 4 MB. Creating one
+ * Why it exists: with a million nodes one VisitedList is 125 KB and more. Creating one
  * per search would cost more than the search itself, so lists are reused.
  *
  * How it works:

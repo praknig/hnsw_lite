@@ -70,6 +70,34 @@ float ip_avx512(const float* a, const float* b, std::size_t n) { return -dot(a, 
 /// Cosine distance for normalized vectors: 1 - (a . b).
 float cos_avx512(const float* a, const float* b, std::size_t n) { return 1.0f - dot(a, b, n); }
 
+/// Sum of |a[i] - b[i]|.
+float l1_avx512(const float* a, const float* b, std::size_t n) {
+    __m512 s0 = _mm512_setzero_ps(), s1 = s0, s2 = s0, s3 = s0;
+    std::size_t i = 0;
+    for (; i + 64 <= n; i += 64) {
+        s0 = _mm512_add_ps(s0, _mm512_abs_ps(_mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i))));
+        s1 = _mm512_add_ps(s1, _mm512_abs_ps(_mm512_sub_ps(_mm512_loadu_ps(a + i + 16), _mm512_loadu_ps(b + i + 16))));
+        s2 = _mm512_add_ps(s2, _mm512_abs_ps(_mm512_sub_ps(_mm512_loadu_ps(a + i + 32), _mm512_loadu_ps(b + i + 32))));
+        s3 = _mm512_add_ps(s3, _mm512_abs_ps(_mm512_sub_ps(_mm512_loadu_ps(a + i + 48), _mm512_loadu_ps(b + i + 48))));
+    }
+    for (; i < n; i += 16) s0 = _mm512_add_ps(s0, _mm512_abs_ps(_mm512_sub_ps(_mm512_loadu_ps(a + i), _mm512_loadu_ps(b + i))));
+    return _mm512_reduce_add_ps(_mm512_add_ps(_mm512_add_ps(s0, s1), _mm512_add_ps(s2, s3)));
+}
+
+/// The number of bits that differ: as the AVX2 version, 64 bytes at a time.
+float hamming_avx512(const float* a, const float* b, std::size_t n) {
+    const __m512i counts = _mm512_broadcast_i32x4(_mm_setr_epi8(0, 1, 1, 2, 1, 2, 2, 3, 1, 2, 2, 3, 2, 3, 3, 4));
+    const __m512i low = _mm512_set1_epi8(0x0F);
+    __m512i acc = _mm512_setzero_si512();
+    for (std::size_t i = 0; i < n; i += 16) {
+        const __m512i x = _mm512_xor_si512(_mm512_loadu_si512(a + i), _mm512_loadu_si512(b + i));
+        const __m512i bytes = _mm512_add_epi8(_mm512_shuffle_epi8(counts, _mm512_and_si512(x, low)),
+                                              _mm512_shuffle_epi8(counts, _mm512_and_si512(_mm512_srli_epi16(x, 4), low)));
+        acc = _mm512_add_epi64(acc, _mm512_sad_epu8(bytes, _mm512_setzero_si512()));
+    }
+    return static_cast<float>(_mm512_reduce_add_epi64(acc));
+}
+
 
 namespace {
 inline __m512 bytes16(const std::uint8_t* c) {  // 16 bytes, widened to 16 floats
@@ -364,6 +392,66 @@ std::int32_t sq8_dot_i8_avx512(const std::int8_t* w, const std::uint8_t* c, std:
     }
     for (; j < n; ++j) sum += std::int32_t(c[j]) * std::int32_t(w[j]);
     return sum;
+}
+
+// Codes of 4 and 2 bits: as the AVX2 kernels, 64 bytes per step.
+std::int32_t bits4_dot_i8_avx512(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n) {
+    __m512i acc = _mm512_setzero_si512();
+    const __m512i ones = _mm512_set1_epi16(1), low = _mm512_set1_epi8(15);
+    std::size_t j = 0;
+    for (; j + 64 <= n; j += 64) {
+        const __m512i code = _mm512_loadu_si512(c + j);
+        const __m512i a = _mm512_maddubs_epi16(_mm512_and_si512(code, low), _mm512_loadu_si512(w + j));
+        const __m512i b = _mm512_maddubs_epi16(_mm512_and_si512(_mm512_srli_epi16(code, 4), low), _mm512_loadu_si512(w + plane + j));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_add_epi16(a, b), ones));
+    }
+    if (j < n) {  // the last 1 to 63 bytes: the lanes beyond them read as zero, and are not read from memory
+        const __mmask64 rest = (__mmask64(1) << (n - j)) - 1;
+        const __m512i code = _mm512_maskz_loadu_epi8(rest, c + j);
+        const __m512i a = _mm512_maddubs_epi16(_mm512_and_si512(code, low), _mm512_maskz_loadu_epi8(rest, w + j));
+        const __m512i b = _mm512_maddubs_epi16(_mm512_and_si512(_mm512_srli_epi16(code, 4), low), _mm512_maskz_loadu_epi8(rest, w + plane + j));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(_mm512_add_epi16(a, b), ones));
+    }
+    return _mm512_reduce_add_epi32(acc);
+}
+std::int32_t bits2_dot_i8_avx512(const std::int8_t* w, std::size_t plane, const std::uint8_t* c, std::size_t n) {
+    __m512i acc = _mm512_setzero_si512();
+    const __m512i ones = _mm512_set1_epi16(1), low = _mm512_set1_epi8(3);
+    for (std::size_t j = 0; j < n; j += 64) {
+        const __mmask64 take = n - j >= 64 ? ~__mmask64(0) : (__mmask64(1) << (n - j)) - 1;
+        const __m512i code = _mm512_maskz_loadu_epi8(take, c + j);
+        __m512i pairs = _mm512_maddubs_epi16(_mm512_and_si512(code, low), _mm512_maskz_loadu_epi8(take, w + j));
+        pairs = _mm512_add_epi16(pairs, _mm512_maddubs_epi16(_mm512_and_si512(_mm512_srli_epi16(code, 2), low), _mm512_maskz_loadu_epi8(take, w + plane + j)));
+        pairs = _mm512_add_epi16(pairs, _mm512_maddubs_epi16(_mm512_and_si512(_mm512_srli_epi16(code, 4), low), _mm512_maskz_loadu_epi8(take, w + 2 * plane + j)));
+        pairs = _mm512_add_epi16(pairs, _mm512_maddubs_epi16(_mm512_and_si512(_mm512_srli_epi16(code, 6), low), _mm512_maskz_loadu_epi8(take, w + 3 * plane + j)));
+        acc = _mm512_add_epi32(acc, _mm512_madd_epi16(pairs, ones));
+    }
+    return _mm512_reduce_add_epi32(acc);
+}
+
+// PQ4 fast scan: two bytes of each of the 32 codes per step, each half of the register with
+// its own two tables. Widened every 256 bytes of code: a 16-bit sum then holds 256 lookups.
+void pq4_block_avx512(const std::uint8_t* lut, const std::uint8_t* block, std::size_t n, std::uint32_t* sums) {
+    const __m512i low = _mm512_set1_epi8(15), bytes = _mm512_set1_epi16(255), zero = _mm512_setzero_si512();
+    __m512i evens = zero, odds = zero;  // the sums of codes 0, 2, ... and of 1, 3, ...
+    for (std::size_t b = 0; b < n;) {
+        __m512i even = zero, odd = zero;
+        for (const std::size_t end = n - b > 256 ? b + 256 : n; b < end; b += 2, lut += 64, block += 64) {
+            const __mmask64 take = end - b >= 2 ? ~__mmask64(0) : __mmask64(0xFFFFFFFFu);  // an odd last byte: half a register
+            const __m512i code = _mm512_maskz_loadu_epi8(take, block), tables = _mm512_maskz_loadu_epi8(take, lut);
+            const __m512i x = _mm512_shuffle_epi8(_mm512_shuffle_i64x2(tables, tables, 0xA0), _mm512_and_si512(code, low));
+            const __m512i y = _mm512_shuffle_epi8(_mm512_shuffle_i64x2(tables, tables, 0xF5), _mm512_and_si512(_mm512_srli_epi16(code, 4), low));
+            even = _mm512_add_epi16(even, _mm512_add_epi16(_mm512_and_si512(x, bytes), _mm512_and_si512(y, bytes)));
+            odd = _mm512_add_epi16(odd, _mm512_add_epi16(_mm512_srli_epi16(x, 8), _mm512_srli_epi16(y, 8)));
+        }
+        evens = _mm512_add_epi32(evens, _mm512_add_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(even)),
+                                                         _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(even, 1))));
+        odds = _mm512_add_epi32(odds, _mm512_add_epi32(_mm512_cvtepu16_epi32(_mm512_castsi512_si256(odd)),
+                                                       _mm512_cvtepu16_epi32(_mm512_extracti64x4_epi64(odd, 1))));
+    }
+    const __m512i first = _mm512_setr_epi32(0, 16, 1, 17, 2, 18, 3, 19, 4, 20, 5, 21, 6, 22, 7, 23);  // even and odd codes in turn
+    _mm512_storeu_si512(sums, _mm512_permutex2var_epi32(evens, first, odds));
+    _mm512_storeu_si512(sums + 16, _mm512_permutex2var_epi32(evens, _mm512_add_epi32(first, _mm512_set1_epi32(8)), odds));
 }
 
 }  // namespace vecdb::kernels

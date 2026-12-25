@@ -7,12 +7,12 @@ A small, fast, in-memory **vector search library** in modern C++20.
 
 Store vectors (for example, text or image embeddings) under your own IDs, optionally with metadata, then find the vectors closest to a query: **exactly** with a Flat index, or **approximately and much faster** with an HNSW graph. Searches can be filtered by metadata, run in batches, or return everything within a distance.
 
-hnsw-lite was built from scratch to show how libraries like hnswlib, Faiss and Qdrant work inside, so the code is meant to be read as well as used. It is tested thoroughly: 978 tests, at least 99% line and 97% branch coverage (enforced in CI), memory and thread checkers, and CI on Linux, Windows and macOS.
+hnsw-lite was built from scratch to show how libraries like hnswlib, Faiss and Qdrant work inside, so the code is meant to be read as well as used. It is tested thoroughly: 1,129 tests, at least 99% line and 97% branch coverage (enforced in CI), memory and thread checkers, and CI on Linux, Windows and macOS.
 
 ## Features
 
 - **Four index types:** `HnswIndex` (approximate graph search: about 14x faster than exact at 99.8% recall on 50,000 vectors), `FlatIndex` (exact, optionally an inverted file), `DiskIndex` (a DiskANN-style graph on disk, for indexes larger than memory) and `SparseIndex` (sparse vectors and BM25, for hybrid search).
-- **Three distance metrics:** squared Euclidean (L2), inner product and cosine; inner-product graphs stay connected even when vector lengths vary widely, as in recommendations.
+- **Five distance metrics:** squared Euclidean (L2), inner product, cosine, Manhattan (L1) and Hamming (binary embeddings, a bit per value); inner-product graphs stay connected even when vector lengths vary widely, as in recommendations.
 - **SIMD speed on any CPU:** AVX2, AVX-512 or ARM NEON versions are chosen automatically at runtime.
 - **Updates and real deletion:** `update` and `upsert` replace a vector without ever losing the old one on failure; removed IDs can be reused immediately, and `compact()` rebuilds a heavily changed index in parallel, with the same result whatever the number of threads.
 - **Metadata and filtered search:** integer, float, boolean, keyword and tag fields; filters like `Filter::eq("topic", "tech") && Filter::ge("year", 2020)`; a query planner that picks the fastest strategy.
@@ -23,14 +23,22 @@ hnsw-lite was built from scratch to show how libraries like hnswlib, Faiss and Q
 - **Opt-in result controls:** recency decay, confidence multipliers and boosts by metadata; MMR diversity; document expiry (TTL); string and UUID keys; dates.
 - **Python bindings:** `pip install .`, with NumPy arrays in and out, pandas DataFrames for loading and results, and searches that release the GIL.
 - **Collections:** one object for documents with any of a dense vector, text (BM25) and a learned sparse vector, plus metadata, searched together, durable as a whole, and maintained automatically (upkeep, rebuilds, checkpoints); presets choose the settings.
+- **Named vectors and tenants:** several vectors per document, each with its own graph; and customers kept apart inside one collection, each with indexes of its own.
+- **ColBERT (late interaction):** documents of a vector per token, found by MaxSim.
 - **Hybrid search:** sparse vectors (BM25, SPLADE) in an exact inverted index, fused with dense results by Reciprocal Rank Fusion.
+- **Ask for a recall:** `target_recall = 0.95` instead of a beam width: the index measures itself and chooses.
+- **Files used in place:** `open_mmap()` opens a saved index in microseconds, shared between processes, larger than memory.
+- **Observability:** Prometheus and OpenTelemetry metrics, a log of slow searches, recall measured on live queries.
+- **An HTTP server** in one dependency-free program, `hnsw-lite serve`, described by OpenAPI.
+- **From other languages:** a stable C interface, and bindings for Rust, Go and Node.js.
+- **LangChain and LlamaIndex** vector stores, with hybrid search and filters.
 - **Durability:** a write-ahead log with snapshots: `open_durable()` recovers every acknowledged change after a crash, with three flush modes.
 - **Health reports and upkeep:** reachability, degrees, estimated recall and drift on every index type; incremental `upkeep()` (like a database's vacuum), `rebuild()` retraining compression and IVF lists while the index stays in use, and optional automatic compaction.
 - **Disk-based index (DiskANN-style):** indexes larger than memory, built within a memory budget and searched with a few disk reads per query (concurrently), with filters.
 - **Inverted file (IVF, and IVF-PQ):** scan only the lists nearest to a query, with filters and every codec.
-- **Compression (SQ8, binary, PQ, half precision) and Matryoshka truncation:** one byte or one bit per dimension, one byte per part of the vector (PQ), or two bytes per dimension (float16 and bfloat16, which halve vector memory with almost no recall lost), searched with codes and re-ranked at full precision; or index only the first dimensions of embeddings trained for it; optionally keep only the codes (about a quarter of the memory) (more codecs and index types are [planned](docs/compression-and-index-types-plan.md)).
+- **Compression (SQ8, binary, PQ, half precision) and Matryoshka truncation:** one byte, four, two or one bits per dimension, one byte per part of the vector (PQ), or two bytes per dimension (float16 and bfloat16, which halve vector memory with almost no recall lost), searched with codes and re-ranked at full precision; or index only the first dimensions of embeddings trained for it; optionally keep only the codes (about a quarter of the memory) (more codecs and index types are [planned](docs/compression-and-index-types-plan.md)).
 - **Faceted search:** counts by field ("120 in English, 40 in French") over everything, a filter's matches or a search's top hits: top values, numeric range buckets, distinct counts. Payload indexes keep posting lists, so selective filters and facets read only matching documents (measured: up to 1,532× faster on 300,000 documents)
-- **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it
+- **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it; `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
 - **Drop-in for hnswlib:** `from hnsw_lite_lib import hnswlib` runs hnswlib code unchanged (identical exact results, the same neighbors, errors and conventions, checked against hnswlib itself)
 - **Data in and out:** Arrow and Parquet (streamed), and importers from hnswlib files, FAISS indexes and Chroma collections
 - **Reranking:** a cross-encoder (or any model) re-scores the best candidates
@@ -213,11 +221,14 @@ See [Benchmarks](docs/benchmarks.md#nightly-benchmark) for running it yourself.
 | [User guide](docs/user-guide.md) | Everything the library does and how to use it: indexes, metrics, metadata, filters, batch and range search, threads, errors |
 | [Developer reference](docs/developer-reference.md) | Every method and parameter in detail: what it does, what it expects, what can go wrong, and its limits |
 | [Python](docs/python.md) | The Python package: installing, collections, indexes, filters, NumPy and pandas, threads and errors |
+| [Observability](docs/observability.md) | Metrics for Prometheus and OpenTelemetry, a log of slow searches, measured recall |
+| [Server](docs/server.md) | Collections over HTTP: `hnsw-lite serve`, or inside your program |
+| [C interface](docs/c-api.md) | The stable C interface, and the [Rust](bindings/rust), [Go](bindings/go) and [Node.js](bindings/node) bindings on it |
 | [Benchmarks](docs/benchmarks.md) | Comparing hnsw-lite with hnswlib, FAISS and USearch on your machine: running the script, fairness, reading results |
 | [API reference](docs/api-reference.md) | Every public class and function |
 | [Performance and tuning](docs/performance.md) | Benchmarks and how to choose settings |
 | [Architecture and design](docs/architecture.md) | How it works inside: memory layout, SIMD kernels, the HNSW graph, filters and the query planner |
-| [Testing](docs/testing.md) | The 978 tests, code coverage, continuous integration, and bugs found by testing |
+| [Testing](docs/testing.md) | The 1,129 tests, code coverage, continuous integration, and bugs found by testing |
 | [Project notes](docs/project-notes.md) | Limitations, the roadmap, and references |
 | [Core capabilities plan](docs/core-capabilities-plan.md) and [its test plan](docs/core-capabilities-test-plan.md) | The original designs and test scenarios for deletion, updates, saving and loading, and thread safety (all implemented) |
 | [Hardening and performance plan](docs/hardening-and-performance-plan.md) | Edge cases, optimizations and their order, with the status of each phase |

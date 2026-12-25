@@ -3,7 +3,7 @@
  * @brief Tries to break hnsw-lite: absurd sizes, memory leaks and unbounded growth,
  * hostile numbers, structural abuse, corrupt files and concurrent misuse.
  *
- * Separate from test_comprehensive.cpp, which checks that the library works; this
+ * Separate from test_comprehensive, which checks that the library works; this
  * checks what a careless caller or an attacker can do to it. Every test asserts a
  * precise outcome: a clear exception, a bounded result, unchanged state, or memory
  * that does not grow. Run it under the sanitizers (CI's address-sanitizer job does,
@@ -493,7 +493,7 @@ ADV_TEST(c1_nan_and_infinity_everywhere) {
 
 ADV_TEST(c2_magnitudes_that_overflow_distances) {
     // The library accepts any finite float, by design (see the robustness group in
-    // test_comprehensive.cpp): a distance that overflows becomes infinity, never NaN,
+    // test_comprehensive): a distance that overflows becomes infinity, never NaN,
     // and infinities sort last. Attacked here with values near the float maximum on
     // every metric and every search path.
     const std::vector<float> huge(4, 3e38f), other{-3e38f, 3e38f, -3e38f, 3e38f};

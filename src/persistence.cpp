@@ -27,6 +27,7 @@
  * on load rather than trusted from the file.
  */
 #include <atomic>
+#include <algorithm>
 #include <cmath>
 #include <chrono>
 #include <cstdint>
@@ -38,6 +39,7 @@
 
 #include "flat_index.h"
 #include "hnsw_index.h"
+#include "index_format.h"
 #include "serialize.h"
 
 namespace vecdb {
@@ -46,190 +48,7 @@ using persist::IndexKind;
 using persist::Reader;
 using persist::Writer;
 
-namespace {
-
-constexpr std::uint32_t kConf = persist::tag("CONF");
-constexpr std::uint32_t kNode = persist::tag("NODE");
-constexpr std::uint32_t kStat = persist::tag("STAT");
-constexpr std::uint32_t kMeta = persist::tag("META");
-constexpr std::uint32_t kCodec = persist::tag("CODC");  // version 3
-constexpr std::uint32_t kIvf = persist::tag("IVFL");    // version 3, Flat: inverted file
-
-/// CODC: quantization settings, then (if trained) the codec's state and every
-/// slot's code. Written for every index in version 3, even without a codec.
-void write_codec(Writer& w, const QuantizationParams& q, const VectorCodec* codec, const std::vector<std::uint8_t>& codes,
-                 std::size_t slots) {
-    w.put<std::uint8_t>(static_cast<std::uint8_t>(q.codec));
-    w.put<std::uint64_t>(q.train_after);
-    w.put<std::uint8_t>(q.rerank ? 1 : 0);
-    w.put<std::uint64_t>(q.rerank_factor);
-    const bool trained = codec && codec->trained();
-    w.put<std::uint8_t>(trained ? 1 : 0);
-    if (trained) {
-        const std::vector<float> state = codec->state();
-        w.put<std::uint64_t>(state.size());
-        w.put_floats(state.data(), state.size());
-        w.put<std::uint64_t>(slots);
-        w.bytes(codes.data(), slots * codec->code_size());
-    }
-    w.put<std::uint64_t>(q.pq_subspaces);  // last: added for PQ, keeping earlier offsets
-}
-
-/// A 0 or 1 byte; anything else is damage.
-bool read_flag(Reader& r, const char* what) {
-    const auto b = r.get<std::uint8_t>();
-    if (b > 1) throw FormatError(std::string("invalid ") + what);
-    return b == 1;
-}
-
-/// Reads what write_codec wrote; every value is checked.
-struct LoadedCodec {
-    QuantizationParams params;
-    std::unique_ptr<VectorCodec> codec;
-    std::vector<std::uint8_t> codes;
-};
-LoadedCodec read_codec(Reader& r, std::size_t dim, Metric metric, std::size_t slots) {
-    LoadedCodec c;
-    const auto kind = r.get<std::uint8_t>();
-    if (kind > static_cast<std::uint8_t>(CodecKind::RaBitQ)) throw FormatError("unknown codec");
-    c.params.codec = static_cast<CodecKind>(kind);
-    c.params.train_after = static_cast<std::size_t>(r.get<std::uint64_t>());
-    const auto rerank = r.get<std::uint8_t>();
-    if (rerank > 1) throw FormatError("invalid re-rank flag");
-    c.params.rerank = rerank == 1;
-    c.params.rerank_factor = static_cast<std::size_t>(r.get<std::uint64_t>());
-    validate(c.params);  // invalid settings become a FormatError (see guarded_load)
-    const auto trained = r.get<std::uint8_t>();
-    if (trained > 1 || (trained == 1 && c.params.codec == CodecKind::None)) throw FormatError("invalid codec training flag");
-    const bool half = c.params.codec == CodecKind::F16 || c.params.codec == CodecKind::BF16;
-    if (half && trained != 1) throw FormatError("a half-precision codec is always trained");
-    std::vector<float> state;
-    std::uint64_t count = 0;
-    std::size_t code_bytes = 0;
-    if (trained == 1) {
-        const auto state_size = r.get_count(4, "codec state values");
-        state.resize(static_cast<std::size_t>(state_size));
-        r.get_floats(state.data(), state.size());
-        count = r.get_count(1, "codes");
-        if (count != slots) throw FormatError("the number of codes does not match the vectors");
-        code_bytes = r.section_left() >= 8 ? static_cast<std::size_t>(r.section_left() - 8) : 0;  // before the last field
-        c.codes.resize(code_bytes);
-        r.bytes(c.codes.data(), c.codes.size());
-    }
-    c.params.pq_subspaces = static_cast<std::size_t>(r.get<std::uint64_t>());
-    c.codec = make_codec(c.params.codec, dim, metric, c.params.pq_subspaces);  // checks the number of parts
-    if (trained == 1) {
-        c.codec->restore(state);  // checks the state
-        if (code_bytes != slots * c.codec->code_size()) throw FormatError("codes have the wrong size");
-        if (c.params.codec == CodecKind::PQ) {  // every code must name an existing centroid
-            const std::size_t k = static_cast<PQCodec&>(*c.codec).centroids();
-            for (std::uint8_t b : c.codes)
-                if (b >= k) throw FormatError("a code refers to a centroid that does not exist");
-        }
-        if (c.params.codec == CodecKind::RaBitQ) {  // its two numbers: NaN, infinity or impossible values would too
-            const auto& q = static_cast<const RaBitQCodec&>(*c.codec);
-            for (std::size_t s = 0; s < slots; ++s)
-                if (!q.valid_code(c.codes.data() + s * q.code_size())) throw FormatError("a RaBitQ code holds an impossible length or alignment");
-        }
-        if (half) {  // infinity and NaN bit patterns would break the no-NaN guarantee
-            const auto& h = static_cast<const HalfCodec&>(*c.codec);
-            for (std::size_t s = 0; s < slots; ++s)
-                if (!h.finite(c.codes.data() + s * h.code_size())) throw FormatError("a half-precision code is infinite or NaN");
-        }
-    }
-    return c;
-}
-constexpr std::uint32_t kEnd = persist::tag("END ");
-
-/// Largest dimension accepted from a file (16 million floats per vector).
-
-/// A temporary file name next to `path`, unique to this save, so several saves
-/// to the same path at once (from threads or processes) never write into one
-/// temporary file: "<path>.tmp-<counter>-<mix>". The counter makes names unique
-/// within this program; the mix of thread, time and a memory address separates
-/// programs.
-std::string temporary_path(const std::string& path) {
-    static std::atomic<std::uint64_t> counter{0};
-    const std::uint64_t n = counter.fetch_add(1);
-    std::uint64_t mix = std::uint64_t(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    mix ^= std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ull;
-    mix ^= std::uint64_t(reinterpret_cast<std::uintptr_t>(&counter)) << 7;
-    char suffix[48];
-    std::snprintf(suffix, sizeof suffix, ".tmp-%llx-%016llx", static_cast<unsigned long long>(n),
-                  static_cast<unsigned long long>(mix));
-    return path + suffix;
-}
-
-/// Writes to a temporary file, then renames it over `path`; removes the
-/// temporary file if anything fails, so an existing file at `path` is never
-/// damaged. Saves to the same path at the same time each write their own
-/// temporary file, and the last rename wins: the result is always one complete file.
-template <class Write>
-void save_to_file(const std::string& path, Write&& write) {
-    const std::string tmp = temporary_path(path);
-    try {
-        {
-            std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-            if (!file) throw std::runtime_error("cannot open " + tmp + " for writing");
-            const persist::StreamErrorsThrow errors(file);
-            write(file);
-            file.close();
-            if (!file) throw std::runtime_error("writing " + tmp + " failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
-        }
-        std::filesystem::rename(tmp, path);
-    } catch (...) {
-        std::error_code ignored;
-        std::filesystem::remove(tmp, ignored);
-        throw;
-    }
-}
-
-std::ifstream open_for_reading(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open " + path + " for reading");
-    return file;
-}
-
-/// Runs a load. Problems with the content become FormatError; running out of
-/// memory passes through unchanged.
-template <class Load>
-auto guarded_load(Load&& load) {
-    try {
-        return load();
-    } catch (const FormatError&) {
-        throw;
-    } catch (const std::bad_alloc&) {
-        throw;
-    } catch (const std::exception& e) {
-        throw FormatError(std::string("invalid index content: ") + e.what());
-    }
-}
-
-Metric read_metric(Reader& r) {
-    const auto m = r.get<std::uint32_t>();
-    if (m > static_cast<std::uint32_t>(Metric::Cosine)) throw FormatError("unknown metric");
-    return static_cast<Metric>(m);
-}
-
-std::size_t read_dim(Reader& r) {
-    const auto dim = r.get<std::uint64_t>();
-    if (dim == 0 || dim > persist::kMaxDim) throw FormatError("invalid dimension");
-    return static_cast<std::size_t>(dim);
-}
-
-void write_end(std::ostream& out) {
-    persist::write_section(out, kEnd, [](Writer&) {});
-    out.flush();
-    if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
-}
-
-void read_end(Reader& r) {
-    r.begin_section(kEnd, "END");
-    r.end_section();
-    r.expect_end_of_file();
-}
-
-}  // namespace
+using namespace format;  // index_format.h
 
 // ---------------------------------------------------------------------------
 // Metadata
@@ -280,7 +99,10 @@ MetadataStore MetadataStore::load(Reader& r, std::size_t slots, const std::funct
         specs.push_back({std::move(name), static_cast<FieldType>(type)});
         indexed.push_back(is_indexed == 1);
     }
-    MetadataStore m(mode == 1 ? Schema::strict(specs) : Schema::dynamic(specs));  // checks names
+    for (std::size_t f = 0; f < specs.size(); ++f)  // (as Schema does, which would throw std::invalid_argument)
+        if (specs[f].name.empty() || std::any_of(specs.begin(), specs.begin() + std::ptrdiff_t(f), [&](const FieldSpec& other) { return other.name == specs[f].name; }))
+            throw FormatError("metadata field names are empty or repeated");
+    MetadataStore m(mode == 1 ? Schema::strict(specs) : Schema::dynamic(specs));
 
     const auto string_count = r.get<std::uint32_t>();
     if (string_count > r.section_left() / 4) throw FormatError("count of strings exceeds the data in the file");
@@ -362,66 +184,122 @@ void FlatIndex::save(std::ostream& out, const OperationOptions& options) const {
     save_unlocked(out, options);
 }
 
+void FlatIndex::write_conf(Writer& w) const {
+    w.put<std::uint64_t>(dim());
+    w.put<std::uint32_t>(static_cast<std::uint32_t>(metric_));
+    w.put<std::uint64_t>(quant_.truncate_to);  // version 3: Matryoshka truncation
+    write_kept(w, quant_);
+    w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
+}
+
+void FlatIndex::write_ivf(Writer& w) const {
+    // Settings; when trained, the centroids (unpadded) and each row's list.
+    w.put<std::uint64_t>(ivf_.lists);
+    w.put<std::uint64_t>(ivf_.probes);
+    w.put<std::uint64_t>(ivf_.train_after);
+    w.put<std::uint8_t>(ivf_trained() ? 1 : 0);
+    if (!ivf_trained()) return;
+    const std::size_t stride = vectors_.stride();
+    w.put<std::uint64_t>(lists_.size());
+    for (std::size_t l = 0; l < lists_.size(); ++l) w.put_floats(centroids_.data() + l * stride, indexed_dim());
+    for (std::uint32_t l : list_of_) w.put<std::uint32_t>(l);
+}
+
 void FlatIndex::save_unlocked(std::ostream& out, const OperationOptions& options) const {
     const persist::StreamErrorsThrow errors(out);
     detail::OperationControl control(options, vectors_.size());  // progress counts records written
     persist::write_header(out, IndexKind::Flat);
     persist::write_section(out, kConf, [&](Writer& w) {
-        w.put<std::uint64_t>(dim());
-        w.put<std::uint32_t>(static_cast<std::uint32_t>(metric_));
-        w.put<std::uint64_t>(quant_.truncate_to);  // version 3: Matryoshka truncation
-        w.put<std::uint8_t>(quant_.keep_full_vectors ? 1 : 0);
-        w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
+        write_conf(w);
     });
     persist::write_section(out, kNode, [&](Writer& w) {
         w.put<std::uint64_t>(vectors_.size());
         for (NodeId n = 0; n < vectors_.size(); ++n) {
             w.put<std::uint64_t>(ids_.external(n));
             if (!codes_only()) w.put_floats(vectors_.get(n).data(), indexed_dim());
-            if (originals_) w.put_floats(originals_->get(n).data(), dim());  // version 2: cosine originals (3: and truncation)
+            if (originals_) w.put_floats(originals_->view(n).data(), originals_->row_values());  // version 2: cosine originals (3: and truncation)
             if (!w.counting()) control.advance();
         }
     });
-    persist::write_section(out, kCodec, [&](Writer& w) { write_codec(w, quant_, codec_.get(), codes_, vectors_.size()); });
+    persist::write_section(out, kCodec, [&](Writer& w) { write_codec(w, quant_, codec_.get(), codes_.data(), vectors_.size()); });
     persist::write_section(out, kIvf, [&](Writer& w) {
-        // Settings; when trained, the centroids (unpadded) and each row's list.
-        w.put<std::uint64_t>(ivf_.lists);
-        w.put<std::uint64_t>(ivf_.probes);
-        w.put<std::uint64_t>(ivf_.train_after);
-        w.put<std::uint8_t>(ivf_trained() ? 1 : 0);
-        if (!ivf_trained()) return;
-        const std::size_t stride = vectors_.stride();
-        w.put<std::uint64_t>(lists_.size());
-        for (std::size_t l = 0; l < lists_.size(); ++l) w.put_floats(centroids_.data() + l * stride, indexed_dim());
-        for (std::uint32_t l : list_of_) w.put<std::uint32_t>(l);
+        write_ivf(w);
     });
     persist::write_section(out, kMeta, [&](Writer& w) { metadata_.save(w); });
     write_end(out);
     control.finish();
 }
 
-std::unique_ptr<FlatIndex> FlatIndex::load(const std::string& path) {
-    std::ifstream file = open_for_reading(path);
-    return load(file);
+std::pair<std::unique_ptr<FlatIndex>, bool> FlatIndex::read_conf(Reader& r) {
+    const std::size_t dim = read_dim(r);
+    const Metric metric = read_metric(r);
+    QuantizationParams truncation;
+    bool values = true;  // versions 1 and 2 always hold vector values
+    if (r.version() >= 3) {
+        truncation.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
+        read_kept(r, truncation);
+        values = read_flag(r, "vector-values flag");
+    }
+    auto index = std::make_unique<FlatIndex>(dim, metric, Schema::dynamic(), truncation);  // checks the truncation
+    return {std::move(index), values};
 }
 
-std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
+void FlatIndex::read_ivf(Reader& r) {
+    const std::size_t stored = indexed_dim();
+    IvfParams ivf;
+    ivf.lists = static_cast<std::size_t>(r.get<std::uint64_t>());
+    ivf.probes = static_cast<std::size_t>(r.get<std::uint64_t>());
+    ivf.train_after = static_cast<std::size_t>(r.get<std::uint64_t>());
+    validate(ivf);  // invalid settings become a FormatError (see guarded_load)
+    if (metric_ == Metric::Hamming && ivf.lists > 0) throw FormatError("a Hamming index cannot have an inverted file");
+    ivf_ = ivf;
+    const auto trained = r.get<std::uint8_t>();
+    if (trained > 1 || (trained == 1 && ivf.lists == 0)) throw FormatError("invalid inverted-file training flag");
+    if (trained == 1) {
+        const std::size_t stride = vectors_.stride(), rows = vectors_.size();
+        const auto lists = r.get_count(4 * std::uint64_t(stored), "lists");
+        if (lists == 0 || lists > ivf.lists) throw FormatError("invalid number of trained lists");
+        std::vector<float> centroids(static_cast<std::size_t>(lists) * stride, 0.0f);
+        for (std::size_t l = 0; l < lists; ++l) {
+            r.get_floats(centroids.data() + l * stride, stored);
+            for (std::size_t j = 0; j < stored; ++j)
+                // GCOVR_EXCL_BR_LINE: unreachable today, the reader rejects every non-finite float;
+                // kept in case that ever changes (a centroid must be finite)
+                if (!std::isfinite(centroids[l * stride + j])) throw FormatError("a list centroid is not finite");  // GCOVR_EXCL_BR_LINE
+        }
+        if (r.section_left() != 4 * std::uint64_t(rows)) throw FormatError("list numbers do not match the vectors");
+        std::vector<std::vector<NodeId>> members(static_cast<std::size_t>(lists));
+        std::vector<std::uint32_t> list_of(rows), pos(rows);
+        for (std::size_t row = 0; row < rows; ++row) {
+            const auto l = r.get<std::uint32_t>();
+            if (l >= lists) throw FormatError("a vector is in a list that does not exist");
+            list_of[row] = l;
+            pos[row] = static_cast<std::uint32_t>(members[l].size());
+            members[l].push_back(static_cast<NodeId>(row));
+        }
+        centroids_ = std::move(centroids);  // derived data (members, positions) rebuilt, not read
+        lists_ = std::move(members);
+        list_of_ = std::move(list_of);
+        pos_ = std::move(pos);
+    }
+}
+
+std::unique_ptr<FlatIndex> FlatIndex::load(const std::string& path, const LoadOptions& options) {
+    std::ifstream file = open_for_reading(path);
+    return load(file, options);
+}
+
+std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in, const LoadOptions& options) {
     return guarded_load([&] {
-        Reader r(in);
+        if (is_mapped_layout(in)) return load_mapped_layout(in, options.verify_checksum);
+        Reader r(in, options.verify_checksum);
         r.read_header(IndexKind::Flat);
 
         r.begin_section(kConf, "CONF");
-        const std::size_t dim = read_dim(r);
-        const Metric metric = read_metric(r);
-        QuantizationParams truncation;
-        bool values = true;  // versions 1 and 2 always hold vector values
-        if (r.version() >= 3) {
-            truncation.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
-            truncation.keep_full_vectors = read_flag(r, "keep-full-vectors flag");
-            values = read_flag(r, "vector-values flag");
-        }
+        auto [index, values] = read_conf(r);
         r.end_section();
-        auto index = std::make_unique<FlatIndex>(dim, metric, Schema::dynamic(), truncation);  // checks the truncation
+        const std::size_t dim = index->dim();
+        const Metric metric = index->metric();
         const std::size_t stored = index->indexed_dim();
         if (!values) index->vectors_.drop_values();  // codes only: checked against CODC below
 
@@ -432,12 +310,14 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
         // Version 2 and later hold each vector as given exactly when the index keeps
         // them (version 1 never did: the stored vector stands in, for cosine).
         const bool has_original = r.version() >= 2 && index->originals_.has_value();
-        const auto n = r.get_count(8 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(dim) : 0), "vectors");
+        const auto n = r.get_count(8 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(index->originals_->row_values()) : 0), "vectors");
         std::vector<float> v(stored), original(dim);
+        std::vector<std::uint32_t> row;
         for (std::uint64_t i = 0; i < n; ++i) {
             const auto id = r.get<std::uint64_t>();
             if (values) r.get_floats(v.data(), stored);  // codes only: v stays zero, and is not stored
-            if (has_original) r.get_floats(original.data(), dim);
+            if (metric == Metric::Hamming && !valid_packed_bits(v.data(), dim)) throw FormatError("a stored vector does not hold packed bits");
+            if (has_original) read_original(r, *index->originals_, row, original);
             index->ids_.add(id);  // a repeated user ID throws (and becomes a FormatError)
             index->vectors_.add(v);
             if (index->originals_) index->originals_->add(has_original ? original : v);
@@ -450,58 +330,26 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in) {
             LoadedCodec c = read_codec(r, stored, metric, index->vectors_.size());
             c.params.truncate_to = index->quant_.truncate_to;  // set by CONF, like the next one
             c.params.keep_full_vectors = index->quant_.keep_full_vectors;
+            c.params.originals = index->quant_.originals;
             r.end_section();
             index->quant_ = c.params;
             index->codec_ = std::move(c.codec);
             index->codes_ = std::move(c.codes);
+            index->make_blocks();
         }
         // Codes only: there must be codes, and only when full vectors are not kept.
         if (!values && (!index->codec_ || !index->codec_->trained() || index->quant_.keep_full_vectors))
             throw FormatError("an index without vector values needs a trained codec and keep_full_vectors off");
         if (r.version() >= 3) {
             r.begin_section(kIvf, "IVFL");
-            IvfParams ivf;
-            ivf.lists = static_cast<std::size_t>(r.get<std::uint64_t>());
-            ivf.probes = static_cast<std::size_t>(r.get<std::uint64_t>());
-            ivf.train_after = static_cast<std::size_t>(r.get<std::uint64_t>());
-            validate(ivf);  // invalid settings become a FormatError (see guarded_load)
-            index->ivf_ = ivf;
-            const auto trained = r.get<std::uint8_t>();
-            if (trained > 1 || (trained == 1 && ivf.lists == 0)) throw FormatError("invalid inverted-file training flag");
-            if (trained == 1) {
-                const std::size_t stride = index->vectors_.stride(), rows = index->vectors_.size();
-                const auto lists = r.get_count(4 * std::uint64_t(stored), "lists");
-                if (lists == 0 || lists > ivf.lists) throw FormatError("invalid number of trained lists");
-                std::vector<float> centroids(static_cast<std::size_t>(lists) * stride, 0.0f);
-                for (std::size_t l = 0; l < lists; ++l) {
-                    r.get_floats(centroids.data() + l * stride, stored);
-                    for (std::size_t j = 0; j < stored; ++j)
-                        // GCOVR_EXCL_BR_LINE: unreachable today, the reader rejects every non-finite float;
-                        // kept in case that ever changes (a centroid must be finite)
-                        if (!std::isfinite(centroids[l * stride + j])) throw FormatError("a list centroid is not finite");  // GCOVR_EXCL_BR_LINE
-                }
-                if (r.section_left() != 4 * std::uint64_t(rows)) throw FormatError("list numbers do not match the vectors");
-                std::vector<std::vector<NodeId>> members(static_cast<std::size_t>(lists));
-                std::vector<std::uint32_t> list_of(rows), pos(rows);
-                for (std::size_t row = 0; row < rows; ++row) {
-                    const auto l = r.get<std::uint32_t>();
-                    if (l >= lists) throw FormatError("a vector is in a list that does not exist");
-                    list_of[row] = l;
-                    pos[row] = static_cast<std::uint32_t>(members[l].size());
-                    members[l].push_back(static_cast<NodeId>(row));
-                }
-                index->centroids_ = std::move(centroids);  // derived data (members, positions) rebuilt, not read
-                index->lists_ = std::move(members);
-                index->list_of_ = std::move(list_of);
-                index->pos_ = std::move(pos);
-            }
+            index->read_ivf(r);
             r.end_section();
         }
         r.begin_section(kMeta, "META");
         index->metadata_ = MetadataStore::load(r, index->vectors_.size(), [](NodeId) { return true; });
         r.end_section();
         read_end(r);
-        return index;
+        return std::move(index);  // a structured binding is not moved by itself
     });
 }
 
@@ -518,6 +366,22 @@ void HnswIndex::save(std::ostream& out, const OperationOptions& options) const {
     save_unlocked(out, options);
 }
 
+void HnswIndex::write_conf(Writer& w) const {
+    w.put<std::uint64_t>(dim());
+    w.put<std::uint32_t>(static_cast<std::uint32_t>(metric_));
+    w.put<std::uint64_t>(params_.M);
+    w.put<std::uint64_t>(params_.ef_construction);
+    w.put<std::uint64_t>(params_.seed);
+    w.put<std::uint8_t>(params_.repair_on_remove ? 1 : 0);
+    w.put<std::uint64_t>(planner_.max_exact_matches);
+    w.put<double>(planner_.max_exact_fraction);
+    w.put<std::uint64_t>(planner_.sample_size);
+    w.put<double>(planner_.max_ef_multiplier);
+    w.put<std::uint64_t>(params_.quantization.truncate_to);  // version 3: Matryoshka truncation
+    write_kept(w, params_.quantization);
+    w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
+}
+
 void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options) const {
     const persist::StreamErrorsThrow errors(out);
     detail::OperationControl control(options, storage_.size());  // progress counts records written
@@ -525,19 +389,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
     const GraphStorage& graph = storage_.graph();
     persist::write_header(out, IndexKind::Hnsw);
     persist::write_section(out, kConf, [&](Writer& w) {
-        w.put<std::uint64_t>(dim());
-        w.put<std::uint32_t>(static_cast<std::uint32_t>(metric_));
-        w.put<std::uint64_t>(params_.M);
-        w.put<std::uint64_t>(params_.ef_construction);
-        w.put<std::uint64_t>(params_.seed);
-        w.put<std::uint8_t>(params_.repair_on_remove ? 1 : 0);
-        w.put<std::uint64_t>(planner_.max_exact_matches);
-        w.put<double>(planner_.max_exact_fraction);
-        w.put<std::uint64_t>(planner_.sample_size);
-        w.put<double>(planner_.max_ef_multiplier);
-        w.put<std::uint64_t>(params_.quantization.truncate_to);  // version 3: Matryoshka truncation
-        w.put<std::uint8_t>(params_.quantization.keep_full_vectors ? 1 : 0);
-        w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
+        write_conf(w);
     });
     persist::write_section(out, kNode, [&](Writer& w) {
         w.put<std::uint64_t>(storage_.size());
@@ -547,7 +399,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
             w.put<std::uint8_t>(ids.is_deleted(n) ? 1 : 0);
             w.put<std::uint8_t>(static_cast<std::uint8_t>(level));
             if (!codes_only()) w.put_floats(storage_.vectors().get(n).data(), indexed_dim());
-            if (storage_.originals()) w.put_floats(storage_.originals()->get(n).data(), dim());  // version 2: cosine originals (3: and truncation)
+            if (storage_.originals()) w.put_floats(storage_.originals()->view(n).data(), storage_.originals()->row_values());  // version 2: cosine originals (3: and truncation)
             if (!w.counting()) control.advance();
             for (int l = 0; l <= level; ++l) {
                 const auto links = graph.links(n, l);
@@ -558,7 +410,7 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
         }
     });
     persist::write_section(out, kCodec, [&](Writer& w) {
-        write_codec(w, params_.quantization, codec_.get(), codes_, storage_.size());
+        write_codec(w, params_.quantization, codec_.get(), codes_.data(), storage_.size());
     });
     persist::write_section(out, kStat, [&](Writer& w) {
         w.put<std::uint32_t>(entry_);
@@ -572,51 +424,61 @@ void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options
     control.finish();
 }
 
-std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path) {
-    std::ifstream file = open_for_reading(path);
-    return load(file);
+std::pair<std::unique_ptr<HnswIndex>, bool> HnswIndex::read_conf(Reader& r) {
+    const std::size_t dim = read_dim(r);
+    const Metric metric = read_metric(r);
+    HnswParams params;
+    params.M = static_cast<std::size_t>(r.get<std::uint64_t>());
+    params.ef_construction = static_cast<std::size_t>(r.get<std::uint64_t>());
+    params.seed = r.get<std::uint64_t>();
+    const auto repair = r.get<std::uint8_t>();
+    if (repair > 1) throw FormatError("invalid repair flag");
+    params.repair_on_remove = repair == 1;
+    PlannerParams planner;
+    planner.max_exact_matches = static_cast<std::size_t>(r.get<std::uint64_t>());
+    planner.max_exact_fraction = r.get<double>();
+    planner.sample_size = static_cast<std::size_t>(r.get<std::uint64_t>());
+    planner.max_ef_multiplier = r.get<double>();
+    bool values = true;  // versions 1 and 2 always hold vector values
+    if (r.version() >= 3) {
+        params.quantization.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
+        read_kept(r, params.quantization);
+        values = read_flag(r, "vector-values flag");
+    }
+    validate(planner);
+    auto index = std::make_unique<HnswIndex>(dim, metric, params);  // checks the settings, including the truncation
+    index->planner_ = planner;
+    return {std::move(index), values};
 }
 
-std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
+std::unique_ptr<HnswIndex> HnswIndex::load(const std::string& path, const LoadOptions& options) {
+    std::ifstream file = open_for_reading(path);
+    return load(file, options);
+}
+
+std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in, const LoadOptions& options) {
     return guarded_load([&] {
-        Reader r(in);
+        if (is_mapped_layout(in)) return load_mapped_layout(in, options.verify_checksum);
+        Reader r(in, options.verify_checksum);
         r.read_header(IndexKind::Hnsw);
 
         r.begin_section(kConf, "CONF");
-        const std::size_t dim = read_dim(r);
-        const Metric metric = read_metric(r);
-        HnswParams params;
-        params.M = static_cast<std::size_t>(r.get<std::uint64_t>());
-        params.ef_construction = static_cast<std::size_t>(r.get<std::uint64_t>());
-        params.seed = r.get<std::uint64_t>();
-        const auto repair = r.get<std::uint8_t>();
-        if (repair > 1) throw FormatError("invalid repair flag");
-        params.repair_on_remove = repair == 1;
-        PlannerParams planner;
-        planner.max_exact_matches = static_cast<std::size_t>(r.get<std::uint64_t>());
-        planner.max_exact_fraction = r.get<double>();
-        planner.sample_size = static_cast<std::size_t>(r.get<std::uint64_t>());
-        planner.max_ef_multiplier = r.get<double>();
-        bool values = true;  // versions 1 and 2 always hold vector values
-        if (r.version() >= 3) {
-            params.quantization.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
-            params.quantization.keep_full_vectors = read_flag(r, "keep-full-vectors flag");
-            values = read_flag(r, "vector-values flag");
-        }
+        auto [index, values] = read_conf(r);
         r.end_section();
-        validate(planner);
-        auto index = std::make_unique<HnswIndex>(dim, metric, params);  // checks the settings, including the truncation
+        const std::size_t dim = index->dim();
+        const Metric metric = index->metric();
+        const HnswParams params = index->params();
         const std::size_t stored = index->indexed_dim();
         if (!values) index->storage_.drop_vector_values();  // codes only: checked against CODC below
-        index->planner_ = planner;
 
         // Every slot, live or removed, with its level, vector and links.
         r.begin_section(kNode, "NODE");
         const bool has_original = r.version() >= 2 && index->storage_.originals() != nullptr;  // see FlatIndex::load
-        const auto n = r.get_count(8 + 1 + 1 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(dim) : 0) + 4, "vectors");
+        const auto n = r.get_count(8 + 1 + 1 + (values ? 4 * std::uint64_t(stored) : 0) + (has_original ? 4 * std::uint64_t(index->storage_.originals()->row_values()) : 0) + 4, "vectors");
         if (n >= kEmpty) throw FormatError("too many vectors");  // GCOVR_EXCL_BR_LINE: needs a file over 100 GB
         const std::size_t M0 = 2 * params.M;
         std::vector<float> v(stored), original(dim);
+        std::vector<std::uint32_t> row;
         std::vector<NodeId> links;
         std::vector<std::uint8_t> removed(static_cast<std::size_t>(n));
         std::vector<int> levels(static_cast<std::size_t>(n));
@@ -630,7 +492,8 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
             if (is_removed > 1) throw FormatError("invalid removed flag");
             const int level = r.get<std::uint8_t>();
             if (values) r.get_floats(v.data(), stored);  // codes only: v stays zero, and is not stored
-            if (has_original) r.get_floats(original.data(), dim);
+            if (metric == Metric::Hamming && !valid_packed_bits(v.data(), dim)) throw FormatError("a stored vector does not hold packed bits");
+            if (has_original) read_original(r, *index->storage_.originals(), row, original);
             const std::span<const float> as_given = has_original ? std::span<const float>(original) : std::span<const float>(v);
             if (is_removed) {
                 st.insert_unmapped(id, v, level, as_given);  // holds its old user ID, not findable
@@ -662,6 +525,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
             LoadedCodec c = read_codec(r, stored, metric, static_cast<std::size_t>(n));
             c.params.truncate_to = index->params_.quantization.truncate_to;  // set by CONF, like the next one
             c.params.keep_full_vectors = index->params_.quantization.keep_full_vectors;
+            c.params.originals = index->params_.quantization.originals;
             r.end_section();
             index->params_.quantization = c.params;
             index->codec_ = std::move(c.codec);
@@ -711,7 +575,7 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in) {
         index->metadata_ = MetadataStore::load(r, static_cast<std::size_t>(n), [&](NodeId s) { return !removed[s]; });
         r.end_section();
         read_end(r);
-        return index;
+        return std::move(index);  // a structured binding is not moved by itself
     });
 }
 

@@ -7,6 +7,8 @@
 #include <cstdint>
 #include <iosfwd>
 #include <memory>
+#include <utility>
+#include <map>
 #include <mutex>
 #include <string>
 #include <random>
@@ -74,6 +76,12 @@ struct HnswParams {
     bool repair_on_remove = true;
     /// Compact storage of vectors (codecs), with re-ranking at full precision.
     QuantizationParams quantization;
+    /// Keep each vector's level-0 links right after it in memory, instead of in a table of
+    /// their own: a search that has read a vector and goes on to its links finds them on the
+    /// same page. The results are the same; whether it is faster depends on the vectors and
+    /// the machine (see docs/performance.md). Only how memory is laid out: not saved with the index
+    /// (see HnswIndex::colocate_links()). Not with a codec, whose searches read codes.
+    bool colocate_links = false;
 };
 
 namespace testing {
@@ -244,12 +252,23 @@ public:
     /// failed log (the snapshot holds the true state). Only for durable indexes
     /// (std::logic_error).
     std::uint64_t checkpoint();
+    /// Of a durable one: bytes of the write-ahead log not flushed to disk yet, which a power
+    /// failure now would lose. 0 with Durability::Synced.
+    std::uint64_t unsynced_log_bytes() const { return log_.unsynced(); }
+
+    /// Reports searches and changes to `observer` from now on (null: to nobody); see observe.h.
+    void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, std::size_t ef = 64,
                                                          const SearchOptions& options = {}, bool include_self = false) const;
 
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
+    /// The distance of each of one or more queries (one after another) to each of the
+    /// vectors stored under `ids`, computed in full (from the codes if the index keeps
+    /// nothing else): out[q * ids.size() + i]. Throws std::invalid_argument for an invalid
+    /// query, an unknown ID, or an `out` of another size.
+    void distances(std::span<const float> queries, std::span<const std::uint64_t> ids, std::span<float> out) const;
 
     /// Trains the codec (HnswParams::quantization) on the stored vectors now, and
     /// encodes every vector; vectors added later are encoded as they arrive.
@@ -429,11 +448,25 @@ public:
 
     /// The index's planner settings (per-query settings in SearchOptions override them).
     void set_planner_params(const PlannerParams& p) {
-        const auto guard = lock_.write("set_planner_params");
+        const auto guard = lock_.write("set_planner_params", true);
         validate(p);
         const ChangeLog::Scope logged(log_, log_.begin(walop::kSetPlanner, [&] { return walop::encode_planner(p); }));
         planner_ = p;
     }
+    /// Measures how many of the true nearest `k` each beam width finds, and keeps the result
+    /// for searches with SearchOptions::target_recall. `queries` (whole vectors, one after
+    /// another) should be like those you will search with: real queries often lie further
+    /// from the stored vectors than vectors made up from the index, and then need a larger
+    /// ef. None: made up (see TuneOptions). Deterministic. Searches and changes may go on
+    /// meanwhile (a change waits). The result is not saved with the index. Throws
+    /// std::invalid_argument for k = 0 or malformed queries.
+    EfCurve tune_ef(std::size_t k, std::span<const float> queries = {}, const TuneOptions& options = {}) const;
+
+    /// Changes HnswParams::colocate_links, rearranging memory (which holds both arrangements
+    /// meanwhile): for an index that was loaded. All-or-nothing. Throws std::logic_error with
+    /// a codec, and on an index opened with open_mmap().
+    void colocate_links(bool on);
+
     /// A copy, so it is safe to call while other threads change the settings.
     PlannerParams planner_params() const {
         const auto guard = lock_.read();
@@ -485,10 +518,31 @@ public:
     /// truncated, from an unsupported version or of the other index kind (a
     /// failed load never produces a partly built index), and std::runtime_error
     /// if the file cannot be opened.
-    static std::unique_ptr<HnswIndex> load(const std::string& path);
+    /// Also loads a mapped file (save_mapped()), into memory: the index can then change.
+    static std::unique_ptr<HnswIndex> load(const std::string& path, const LoadOptions& options = {});
 
     /// Loads from a stream, which must be seekable (files and string streams are).
-    static std::unique_ptr<HnswIndex> load(std::istream& in);
+    static std::unique_ptr<HnswIndex> load(std::istream& in, const LoadOptions& options = {});
+
+    /// Saves a file that open_mmap() can use in place. About as large as save()'s (vectors are
+    /// padded to 64 bytes); little-endian machines only. Like save(), replaces an existing
+    /// file only once complete; an index that has the old one open keeps reading the old one
+    /// (on Windows, a file cannot be replaced while it is open this way).
+    void save_mapped(const std::string& path, const OperationOptions& options = {}) const;
+    /// The same to a stream that can seek.
+    void save_mapped(std::ostream& out, const OperationOptions& options = {}) const;
+
+    /// Opens a file written by save_mapped() without reading it into memory: searches read
+    /// pages as they touch them, the operating system can drop them again, so the index may
+    /// be larger than memory, and processes that open the same file share one copy. Metadata
+    /// is read into memory. By default the whole file is read once to check it; see
+    /// LoadOptions::verify_checksum for opening at once.
+    /// The index is read-only: every change throws std::logic_error, except
+    /// settings of searches (planner parameters); load() the file for one that can change.
+    /// Do not modify or truncate the file while it is open.
+    static std::unique_ptr<HnswIndex> open_mmap(const std::string& path, const LoadOptions& options = {});
+    /// Whether this index was opened with open_mmap().
+    bool is_mapped() const { return mapped_ != nullptr; }
 
     std::size_t size() const {
         const auto guard = lock_.read();
@@ -624,7 +678,14 @@ private:
     /// an exact copy of one, up to `max`.
     /// Level 0 the ACORN way (filtered searches): only eligible nodes are scored
     /// and kept; an ineligible neighbor is looked through to its own neighbors.
-    std::vector<Candidate> acorn_level0(const float* query, const Candidate& entry, std::size_t ef,
+    /// Whether matches are scarcer around `node` than in the whole index (a share of
+    /// `selectivity`): less than `below` times as many as expected, of up to 256 neighbors
+    /// and neighbors' neighbors. False when too few were seen to tell.
+    bool scarce_around(NodeId node, const Eligibility& eligible, double selectivity, double below) const;
+    /// Up to `count` matching vectors spread over the index, scored.
+    std::vector<Candidate> filter_seeds(const float* query, const Eligibility& eligible, std::size_t count,
+                                        double selectivity, SearchStats& stats) const;
+    std::vector<Candidate> acorn_level0(const float* query, std::span<const Candidate> entries, std::size_t ef,
                                         VisitedList& visited, const Eligibility& eligible, SearchStats* stats,
                                         std::size_t budget = 0, bool* over_budget = nullptr) const;
     /// The distance from one query to stored nodes, its path decided once when it is
@@ -646,11 +707,16 @@ private:
         const std::vector<float>* table = nullptr;
         const std::uint8_t* codes = nullptr;
         std::size_t code_size = 0;
+        const HalfCodec* half = nullptr;       // Path::Codes on a CPU that computes in float16: the codec,
+        const std::uint16_t* pair = nullptr;   // and the query as float16 (HalfCodec::distance_pair)
+        float code_distance(const std::uint8_t* code) const {  // Path::Codes and Path::Direct
+            if (pair) return half->distance_pair(pair, code);
+            return path == Path::Direct ? codec->distance_direct(query, code) : codec->distance(*table, code);
+        }
         const HnswIndex* index = nullptr;      // Path::Decoded: through distance_to()
         float operator()(NodeId n) const {
             if (path == Path::Vectors) return index_distance(fn(query, vectors->row_unchecked(n), stride), cosine);
-            if (path == Path::Codes) return codec->distance(*table, codes + std::size_t(n) * code_size);
-            if (path == Path::Direct) return codec->distance_direct(query, codes + std::size_t(n) * code_size);
+            if (path == Path::Codes || path == Path::Direct) return code_distance(codes + std::size_t(n) * code_size);
             return index->distance_to(query, n);
         }
     };
@@ -717,6 +783,8 @@ public:
     };
 
 private:
+    /// search(), unobserved.
+    std::vector<SearchResult> search_now(std::span<const float> query, std::size_t k, std::size_t ef, const SearchOptions& options) const;
     std::optional<InsertPlan> plan_insert(std::uint64_t id, std::span<const float> vector) const;
     bool plan_holds(const InsertPlan* plan, NodeId ignore, NodeId slot) const;
     void simulate_repair(NodeId node, std::vector<InsertPlan::Relink>& relinks) const;  // repair_neighbors, reading only
@@ -756,9 +824,12 @@ private:
     bool replace(std::uint64_t id, std::span<const float> vector, const Metadata* metadata, const InsertPlan* plan = nullptr);  // caller holds the write lock
     /// The caller holds the write lock. `prepared`: `vector` is a stored vector of
     /// this index (indexed_dim() values, already normalized), copied exactly; for
-    /// compact() without originals, so rebuilding never changes a stored vector.
+    /// compact() without exact originals, so rebuilding never changes a stored vector.
+    /// `original`: with `prepared`, the vector as given, where the index keeps it (as float16).
     void add_unlocked(std::uint64_t id, std::span<const float> vector, const Metadata& metadata, bool prepared = false,
-                      const InsertPlan* plan = nullptr);
+                      const InsertPlan* plan = nullptr, std::span<const float> original = {});
+    /// The original of `slot` for such an add: empty unless this index keeps float16 originals.
+    std::vector<float> original_copy(NodeId slot) const;
     // Compaction and rebuild with codes only re-add decoded vectors: the node's code is
     // copied (set here for the add) instead of encoding the decoded vector again, which
     // not every codec reproduces exactly (RaBitQ's factors change). Byte for byte, as
@@ -792,7 +863,7 @@ private:
     PreparedVector scratch_;  // reused by add(); search() uses its own copy
     SplitMix64 rng_;  // random levels
     std::unique_ptr<VectorCodec> codec_;  // null without quantization
-    std::vector<std::uint8_t> codes_;     // trained: code_size() bytes per slot (at least as many slots as stored)
+    Buffer<std::uint8_t> codes_;          // trained: code_size() bytes per slot (at least as many slots as stored)
     NodeId entry_ = kEmpty;
     int max_level_ = -1;
     std::size_t live_ = 0;
@@ -801,8 +872,15 @@ private:
     std::size_t updates_since_upkeep_ = 0;
     double auto_compact_ = 0;  // see set_auto_compact
     std::optional<std::unordered_set<std::uint64_t>> changed_;  // while rebuild() runs: IDs changed since its snapshot
-    ChangeLog log_;  // write-ahead log hook (change_log.h)
+    detail::Observed observed_{"hnsw"};
+    ChangeLog log_{&observed_};  // write-ahead log hook (change_log.h)
     std::shared_ptr<detail::DurableState> durable_;  // the directory, if opened with open_durable
+    std::shared_ptr<const detail::MappedFile> mapped_;  // opened with open_mmap: what the parts above refer to
+    void save_mapped_unlocked(std::ostream& out, const OperationOptions& options) const;
+    static std::unique_ptr<HnswIndex> attach_mapped(std::shared_ptr<const detail::MappedFile> file, detail::MappedCheck check);
+    static std::unique_ptr<HnswIndex> load_mapped_layout(std::istream& in, bool verify);  // into memory
+    void write_conf(persist::Writer& w) const;  // the CONF section: settings; read_conf: an empty index with them, and whether vector values follow
+    static std::pair<std::unique_ptr<HnswIndex>, bool> read_conf(persist::Reader& r);
     void save_unlocked(std::ostream& out, const OperationOptions& options) const;  // caller holds a lock
     /// Restores the level generator if an operation leaves by an exception: a
     /// failed change must leave the index exactly as it was, generator included,
@@ -826,6 +904,11 @@ private:
     UpkeepStats upkeep_unlocked(const UpkeepOptions& upkeep_options, const OperationOptions& options);  // likewise
     MetadataStore metadata_;
     PlannerParams planner_;
+    mutable std::mutex curves_mutex_;               // held while measuring: others wait for the result
+    mutable std::map<std::size_t, EfCurve> curves_;  // by k (see tune_ef)
+    EfCurve measure_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const;
+    /// The ef and strategy a search uses, given SearchOptions::target_recall.
+    std::pair<std::size_t, Strategy> effort(const SearchOptions& options, std::size_t k, std::size_t ef) const;
     mutable VisitedListPool visited_pool_;
     mutable SharedPool pool_;
     IndexLock lock_;  // reads share it, changes take it alone (see IndexLock)

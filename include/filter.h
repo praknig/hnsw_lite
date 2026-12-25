@@ -19,6 +19,7 @@
 #include <string>
 #include <vector>
 
+#include "distance.h"
 #include "id_map.h"
 #include "metadata.h"
 
@@ -281,7 +282,7 @@ private:
 enum class Strategy { Auto, ForceExact, ForceGraph, ForceAcorn };
 
 /// Why the planner chose what it chose (reported in SearchStats).
-enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback };
+enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, FlatIndex, Acorn, ExactFallback, Correlated };
 
 /**
  * @brief Settings of the query planner.
@@ -315,6 +316,14 @@ struct PlannerParams {
     /// after crossing much of the graph (measured: 16,876 distances for 2,936 matches).
     /// 0: never. Forced strategies are never changed.
     double fallback_factor = 1.0;
+    /// HnswIndex: a filter whose matches lie away from the query (few or none around the
+    /// place the search arrives at, compared with the whole index) makes a graph search cross
+    /// everything in between. Below this share of the matches to be expected there, a search
+    /// the planner chose starts among the matches instead: `seeds` of them, spread over the
+    /// index, are scored, and an ACORN search goes on from them
+    /// (PlanReason::Correlated). In [0, 1]; 0: never. See docs/performance.md.
+    double correlation_below = 0.25;
+    std::size_t seeds = 64;  ///< at least 1
 };
 
 /// Throws std::invalid_argument for settings outside their valid range.
@@ -422,6 +431,14 @@ struct SearchOptions {
     std::optional<std::chrono::steady_clock::time_point> deadline;
     /// Stop when another thread sets this to true; same behavior as a deadline.
     const std::atomic<bool>* cancel = nullptr;
+    /// HnswIndex: choose `ef` so that searches find this share of the true nearest k on
+    /// average, more than 0 and at most 1 (0.95, say); the `ef` given is then ignored. How
+    /// much each ef finds is measured on the index itself, once per k, by the first search
+    /// that asks (some hundred trial searches; HnswIndex::tune_ef() does it ahead, and with
+    /// your own queries) and again when the index has doubled or halved. 1: an exact scan.
+    /// FlatIndex is exact without this, and refuses it with an inverted file, as DiskIndex
+    /// does (std::invalid_argument).
+    std::optional<double> target_recall;
     /// Opt-in re-scoring by metadata (recency decay, confidence, boosts); results
     /// then carry SearchResult::score and are ordered by it. See ScoreModifiers.
     std::optional<ScoreModifiers> modifiers;
@@ -430,12 +447,52 @@ struct SearchOptions {
     std::optional<double> diversity;
 };
 
+/// What each beam width finds, measured by HnswIndex::tune_ef().
+struct EfCurve {
+    struct Point {
+        std::size_t ef;
+        double recall;  ///< the share of the true nearest k found, on average
+    };
+    std::size_t k = 0;
+    std::size_t vectors = 0;    ///< live vectors when it was measured
+    std::size_t queries = 0;    ///< how many it is an average of
+    bool exact_truth = true;    ///< false (large indexes): compared with a very wide search, not an exact scan
+    std::vector<Point> points;  ///< ef increasing, recall never decreasing; empty for an empty index
+    /// The smallest ef measured to reach `target`; the largest one measured if none did.
+    std::size_t ef_for(double target) const {
+        for (const Point& p : points)
+            if (p.recall >= target) return p.ef;
+        return points.empty() ? 1 : points.back().ef;
+    }
+};
+
+/// Settings of HnswIndex::tune_ef().
+struct TuneOptions {
+    /// Trial queries made up from the index when none are given: points halfway between a
+    /// stored vector and one of its neighbors in the graph (at least 1).
+    std::size_t sample = 100;
+    std::uint64_t seed = 1;
+    /// Compare with an exact scan when it takes at most this many distances in all; beyond,
+    /// with a search of a very wide beam (at least 2000).
+    std::size_t max_exact_distances = 20'000'000;
+};
+
 /// Thrown when a long operation (add_batch, compact, save) is cancelled or
 /// passes its deadline. The operation is undone first: the index is as before,
 /// and a save leaves no temporary file.
 class Cancelled : public std::runtime_error {
 public:
     using std::runtime_error::runtime_error;
+};
+
+/// How a saved index is loaded (load()) or opened (open_mmap()).
+struct LoadOptions {
+    /// Compare checksums, so that a damaged file is refused. Off, load() saves the time this
+    /// takes and still checks every size and value it reads; open_mmap() then reads almost
+    /// nothing of the file (it opens in well under a millisecond, whatever its size) and
+    /// trusts the rest: only for files known to be intact, as a damaged one could give wrong
+    /// results or crash the program.
+    bool verify_checksum = true;
 };
 
 /// Control of a long operation: add_batch, compact, save.
@@ -456,6 +513,9 @@ struct OperationOptions {
 };
 
 namespace detail {
+
+class MappedFile;        // mapped.cpp
+enum class MappedCheck;  // mapped.cpp
 
 /// The deadline and cancel flag of the search running on this thread. Inner
 /// search loops call search_should_stop() every few dozen steps.
@@ -630,11 +690,13 @@ PlanDecision plan_search(std::size_t capacity, std::size_t live, const Eligibili
 /// Checks a batch of queries stored back to back (`dim` floats each) before any
 /// work: throws std::invalid_argument if the size is not a multiple of `dim`
 /// or any value is NaN or infinite. Returns the number of queries.
-inline std::size_t validate_batch(std::span<const float> queries, std::size_t dim) {
+inline std::size_t validate_batch(std::span<const float> queries, std::size_t dim, Metric metric = Metric::L2) {
     if (queries.size() % dim != 0) throw std::invalid_argument("query buffer size is not a multiple of the dimension");
     for (std::size_t i = 0; i < queries.size(); ++i)
         if (!std::isfinite(queries[i]))
             throw std::invalid_argument("query " + std::to_string(i / dim) + " contains NaN or infinity");
+        else if (metric == Metric::Hamming && queries[i] != 0.0f && queries[i] != 1.0f)
+            throw std::invalid_argument("query " + std::to_string(i / dim) + ": Hamming vectors must hold only 0 and 1");
     return queries.size() / dim;
 }
 

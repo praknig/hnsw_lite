@@ -3,8 +3,10 @@
 #include <stdexcept>
 #include <algorithm>
 #include <limits>
+#include <span>
 #include <vector>
 
+#include "buffer.h"
 #include "common.h"
 
 namespace vecdb {
@@ -143,7 +145,7 @@ public:
         std::vector<NodeId> grown(size, kFree);
         for (const NodeId v : buckets_)
             if (v != kFree) place(grown, v);
-        buckets_.swap(grown);
+        buckets_ = std::move(grown);
     }
     /// Makes an unmapped live slot findable by its ID (a batch's publication). The ID must not
     /// be mapped; room must have been reserved (reserve_entries). Never throws.
@@ -163,6 +165,41 @@ public:
     }
 
     std::size_t size() const { return to_external_.size(); }
+
+    /// The tables themselves, for saving them as they are (index_format.h), and for an index
+    /// that refers to them in a mapped file. refer() trusts what it is given unless valid()
+    /// says it is sound: `live` slots mapped, each found by its ID, and no other entry.
+    std::span<const std::uint64_t> externals() const { return {to_external_.begin(), to_external_.size()}; }
+    std::span<const NodeId> buckets() const { return {buckets_.begin(), buckets_.size()}; }
+    std::span<const std::uint8_t> deleted_flags() const { return {deleted_.begin(), deleted_.size()}; }
+    std::size_t mapped() const { return count_; }
+    void refer(std::span<const std::uint64_t> externals, std::span<const std::uint8_t> deleted, std::span<const NodeId> buckets, std::size_t mapped) noexcept {
+        to_external_.refer(externals);
+        deleted_.refer(deleted);
+        buckets_.refer(buckets);
+        count_ = mapped;
+    }
+    void own() {
+        to_external_.own();
+        deleted_.own();
+        buckets_.own();
+    }
+    bool valid() const {
+        std::size_t used = 0, live = 0;
+        for (const NodeId v : buckets_) {
+            if (v == kFree) continue;
+            if (v >= size()) return false;
+            ++used;
+        }
+        if (used != count_ || (used > 0 && used == buckets_.size())) return false;  // no free bucket: a lookup would not end
+        for (std::size_t s = 0; s < size(); ++s) {
+            if (deleted_[s] > 1) return false;
+            if (deleted_[s]) continue;
+            ++live;
+            if (const std::size_t b = locate(to_external_[s]); b == kNone || buckets_[b] != s) return false;
+        }
+        return live == used;
+    }
 
 private:
     // user id -> slot: an open-addressing table (linear probing) of slot numbers
@@ -201,10 +238,11 @@ private:
         std::vector<NodeId> grown(std::max<std::size_t>(16, buckets_.size() * 2), kFree);
         for (const NodeId v : buckets_)
             if (v != kFree) place(grown, v);
-        buckets_.swap(grown);
+        buckets_ = std::move(grown);
     }
 
-    void place(std::vector<NodeId>& table, NodeId v) const noexcept {
+    template <class Table>
+    void place(Table& table, NodeId v) const noexcept {
         const std::size_t mask = table.size() - 1;
         std::size_t b = mix(to_external_[v]) & mask;
         while (table[b] != kFree) b = (b + 1) & mask;
@@ -233,10 +271,10 @@ private:
         --count_;
     }
 
-    std::vector<std::uint64_t> to_external_;  // position N -> user id
-    std::vector<NodeId> buckets_;             // user id -> N (see above)
+    Buffer<std::uint64_t> to_external_;  // position N -> user id
+    Buffer<NodeId> buckets_;             // user id -> N (see above)
     std::size_t count_ = 0;                   // ids in buckets_
-    std::vector<std::uint8_t> deleted_;       // bytes, not vector<bool> (simpler, faster)
+    Buffer<std::uint8_t> deleted_;       // bytes, not vector<bool> (simpler, faster)
 };
 
 }  // namespace vecdb
