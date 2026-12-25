@@ -245,12 +245,13 @@ TEST(c_api, ca05_every_kind_and_every_operation) {
         // Nothing at all: no arrays are needed.
         std::size_t count = 9;
         CHECK(hnsw_lite_index_add_batch(x.p, nullptr, nullptr, 0, 2, nullptr, 0) == HNSW_LITE_OK && hnsw_lite_index_search(x.p, v, 2, 0, 0, nullptr, nullptr, nullptr, &count) == HNSW_LITE_OK && count == 0);
-        CHECK(hnsw_lite_index_search_batch(x.p, nullptr, 0, 2, 5, 0, nullptr, 0, nullptr, nullptr, nullptr) == HNSW_LITE_OK && hnsw_lite_index_search_batch(x.p, v, 2, 2, 0, 0, nullptr, 0, nullptr, nullptr, &count) != HNSW_LITE_FAILED);
+        std::size_t counts[2] = {9, 9};
+        CHECK(hnsw_lite_index_search_batch(x.p, nullptr, 0, 2, 5, 0, nullptr, 0, nullptr, nullptr, nullptr) == HNSW_LITE_OK);
+        CHECK(hnsw_lite_index_search_batch(x.p, v, 2, 2, 0, 0, nullptr, 0, nullptr, nullptr, counts) == HNSW_LITE_OK && counts[0] == 0 && counts[1] == 0);
         CHECK(hnsw_lite_index_add_batch(x.p, ids, v, 2, 2, R"([null,{"g":"a"}])", 0) == HNSW_LITE_OK);
         std::uint64_t found[2];
         float distances[2];
         CHECK(hnsw_lite_index_search(x.p, v, 2, 2, 50, R"({"strategy":"exact"})", found, distances, &count) == HNSW_LITE_OK && count == 2 && found[0] == 1 && distances[1] == 8);
-        std::size_t counts[2];
         CHECK(hnsw_lite_index_search_batch(x.p, v, 2, 2, 1, 50, nullptr, 0, found, distances, counts) == HNSW_LITE_OK && counts[1] == 1 && found[0] == 1 && found[1] == 2);
         char* text = nullptr;
         std::int32_t yes = 5;
