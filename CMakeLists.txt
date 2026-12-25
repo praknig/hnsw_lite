@@ -215,6 +215,9 @@ if(HNSW_LITE_BUILD_TESTS)
   add_executable(test_comprehensive tests/comprehensive/test_main.cpp ${HNSW_LITE_TEST_FILES})
   target_include_directories(test_comprehensive PRIVATE src)  # json.h and json_api.h are internal
   target_precompile_headers(test_comprehensive PRIVATE tests/comprehensive/helpers.h)  # every file starts with it
+  if(NOT MSVC)  # its exact reference sums as src/sparse.cpp does (see there), to the last bit
+    set_source_files_properties(tests/comprehensive/test_sparse.cpp PROPERTIES COMPILE_OPTIONS "-ffp-contract=off")
+  endif()
   target_compile_definitions(test_comprehensive PRIVATE HNSW_TEST_DATA_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/data")
   target_link_libraries(test_comprehensive PRIVATE hnsw_lite)
   hnsw_lite_setup(test_comprehensive)
