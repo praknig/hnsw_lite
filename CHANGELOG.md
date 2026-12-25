@@ -52,7 +52,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Fixed
 
-- **Adding vectors past 262,144 could write past the end of a visited list** (one byte, or up to 256 in a batch; most likely just after loading). Introduced after 0.4.0 with the smaller visited lists, so in no release.
+- **Adding vectors past 262,144 could write past the end of a visited list** (one byte, or up to 256 in a batch; most likely just after loading). Introduced after 0.4.1 with the smaller visited lists, so in no release.
 - **A collection's changes could wait forever behind searches.** Under searches overlapping without a pause, `add()`, `upsert()` and the like never got their turn. The collection's lock is now fair both ways: a waiting change goes before the searches that come after it, and the searches waiting for a change go before the next one.
 - **A reloaded collection no longer forgets its codec's maintenance.** After `load()`, or `open()` of an existing directory, `options().hnsw` held default values, so `maintain()` never checked the codec for drift. The graph's settings now come back with it.
 - **Python: lists of IDs on both sides of 2^63 were refused** as "not integers" (NumPy makes floats
