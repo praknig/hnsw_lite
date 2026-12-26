@@ -329,14 +329,25 @@ def _changes(md: Mapping[str, Any]) -> dict:
 
 # ---------------------------------------------------------------- indexes
 
-def _index_add(self, ids, vectors, metadata=None, threads: int = 0) -> None:
+def _index_add(self, ids, vectors=None, metadata=None, threads: int = 0) -> None:
     """Adds one vector (an int id and a 1-D vector) or many (ids and a 2-D array).
+    When ``vectors`` is omitted, ``ids`` is treated as the vectors array and sequential
+    IDs starting at ``len(self)`` are assigned automatically.
     Everything is checked first: on any error nothing is added."""
-    vectors = np.asarray(vectors, dtype=np.float32)
-    if np.isscalar(ids) or isinstance(ids, (np.integer,)):
-        ids = [_id(ids)]
-        if metadata is not None and isinstance(metadata, Mapping):
-            metadata = [metadata]
+    if vectors is None:
+        vectors = np.asarray(ids, dtype=np.float32)
+        if vectors.ndim == 1:
+            ids = [len(self)]
+        elif vectors.ndim == 2:
+            ids = np.arange(len(self), len(self) + vectors.shape[0], dtype=np.uint64)
+        else:
+            raise ValueError(f"vectors: expected a 1-D or 2-D array, got {vectors.ndim}-D")
+    else:
+        vectors = np.asarray(vectors, dtype=np.float32)
+        if np.isscalar(ids) or isinstance(ids, (np.integer,)):
+            ids = [_id(ids)]
+            if metadata is not None and isinstance(metadata, Mapping):
+                metadata = [metadata]
     if metadata is not None:
         metadata = [_clean(m) for m in metadata]
     self._add(_ids(ids), vectors, metadata, threads)

@@ -25,6 +25,20 @@ ids, distances = index.search_batch(np.random.rand(5, 128), k=10)   # arrays of 
 docs.close()
 ```
 
+## Single-line drop-in replacements
+
+Switch existing Python code to `hnsw-lite` by changing one import line (matching each library's distance conventions, shapes, and filter semantics):
+
+```python
+from hnsw_lite_lib import hnswlib                    # replaces: import hnswlib
+from hnsw_lite_lib import faiss                      # replaces: import faiss
+from hnsw_lite_lib.annoy import AnnoyIndex           # replaces: from annoy import AnnoyIndex
+from hnsw_lite_lib import voyager                    # replaces: import voyager
+from hnsw_lite_lib.usearch import Index              # replaces: from usearch.index import Index
+from hnsw_lite_lib import chromadb                   # replaces: import chromadb
+from hnsw_lite_lib.qdrant import QdrantClient, models  # replaces: from qdrant_client import QdrantClient, models
+```
+
 LangChain and LlamaIndex: `pip install "hnsw-lite-lib[langchain]"` or `"hnsw-lite-lib[llama-index]"`, then `HnswLiteVectorStore` from `hnsw_lite_lib.langchain` or `hnsw_lite_lib.llama_index`.
 
 Wheels for Linux (x86-64, ARM64), macOS (Intel, Apple Silicon) and Windows, for CPython 3.9 to 3.13. See [docs/python.md](https://github.com/praknig/hnsw_lite/blob/master/docs/python.md) for the full guide.
