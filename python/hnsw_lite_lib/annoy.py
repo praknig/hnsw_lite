@@ -13,16 +13,15 @@ Distance conventions match Annoy 1.17:
 
 from __future__ import annotations
 
-import json
 import math
 import os
-import struct
-import tempfile
+import threading
 from typing import Optional, Sequence
 
 import numpy as np
 
 from . import HnswIndex, HnswParams, Metric, OriginalsKind
+from ._compat import damaged, index_bytes, index_from, locked, pack, replace_file, unpack
 
 __all__ = ["AnnoyIndex"]
 
@@ -62,6 +61,11 @@ class AnnoyIndex:
         self._index: Optional[HnswIndex] = None
         self._n_items: int = 0
         self._disk_path: Optional[str] = None
+        self._lock = threading.RLock()
+
+    def verbose(self, v: bool = True) -> bool:
+        """Accepted, as Annoy does; building prints nothing."""
+        return True
 
     def set_seed(self, seed: int) -> None:
         self._seed = int(seed)
@@ -70,6 +74,7 @@ class AnnoyIndex:
         self._disk_path = str(fn)
         return True
 
+    @locked
     def add_item(self, i: int, vector: Sequence[float]) -> None:
         if self._built:
             raise Exception("You can't add an item to a built index")
@@ -79,13 +84,15 @@ class AnnoyIndex:
         vec = np.asarray(vector, dtype=np.float32)
         if vec.ndim != 1 or vec.shape[0] != self.f:
             raise ValueError(f"Vector length {vec.shape} does not match dimension {self.f}")
+        if not np.isfinite(vec).all():
+            raise ValueError("vectors must not contain NaN or infinity")
         self._pending[idx] = vec.copy()
         self._n_items = max(self._n_items, idx + 1)
 
+    @locked
     def build(self, n_trees: int, n_jobs: int = -1) -> bool:
         if self._built:
             raise Exception("You can't build a built index")
-        self._n_trees = max(1, int(n_trees))
         params = HnswParams()
         # Scale M mildly with n_trees so higher tree budgets yield denser, higher-recall graphs.
         params.M = min(48, max(16, int(n_trees)))
@@ -93,17 +100,18 @@ class AnnoyIndex:
         params.seed = self._seed
         if self._metric == Metric.COSINE:
             params.quantization.originals = OriginalsKind.EXACT
-        self._index = HnswIndex(self.f, self._metric, params)
+        index = HnswIndex(self.f, self._metric, params)
         if self._pending:
             ids = np.array(sorted(self._pending.keys()), dtype=np.uint64)
             vecs = np.stack([self._pending[int(k)] for k in ids], axis=0)
             threads = 0 if int(n_jobs) <= 0 else int(n_jobs)
-            self._index.add(ids, vecs, threads=threads)
-        self._built = True
+            index.add(ids, vecs, threads=threads)
+        self._index, self._built, self._n_trees = index, True, max(1, int(n_trees))
         if self._disk_path:
             self.save(self._disk_path)
         return True
 
+    @locked
     def unbuild(self) -> bool:
         if not self._built:
             return True
@@ -136,7 +144,7 @@ class AnnoyIndex:
         q = np.asarray(vector, dtype=np.float32)
         if q.ndim != 1 or q.shape[0] != self.f:
             raise ValueError(f"Vector length {q.shape} does not match dimension {self.f}")
-        k = min(int(n), len(self._index))
+        k = len(self._index) if int(n) < 0 else min(int(n), len(self._index))  # (Annoy: a negative n is all)
         if k <= 0:
             return ([], []) if include_distances else []
         ids, dists = self._index.search(q, k=k, ef=self._ef_for(k, search_k))
@@ -189,19 +197,10 @@ class AnnoyIndex:
     def get_n_trees(self) -> int:
         return self._n_trees
 
+    @locked
     def save(self, fn: str, prefault: bool = False) -> bool:
         if not self._built or self._index is None:
             raise Exception("Index must be built before saving")
-        fd, tmp_path = tempfile.mkstemp(prefix="hl_annoy_", suffix=".idx")
-        os.close(fd)
-        try:
-            self._index.save(tmp_path)
-            with open(tmp_path, "rb") as fh:
-                payload = fh.read()
-        finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-
         meta = {
             "f": self.f,
             "metric": self._metric_name,
@@ -209,45 +208,28 @@ class AnnoyIndex:
             "n_trees": self._n_trees,
             "seed": self._seed,
         }
-        header = json.dumps(meta).encode("utf-8")
-        with open(fn, "wb") as out:
-            out.write(_MAGIC)
-            out.write(struct.pack("<Q", len(header)))
-            out.write(header)
-            out.write(payload)
+        replace_file(fn, pack(_MAGIC, meta, index_bytes(self._index)))
         return True
 
+    @locked
     def load(self, fn: str, prefault: bool = False) -> bool:
         with open(fn, "rb") as fh:
-            magic = fh.read(len(_MAGIC))
-            if magic != _MAGIC:
-                raise IOError(f"{fn!r} is not an hnsw_lite annoy-compat index file")
-            (hlen,) = struct.unpack("<Q", fh.read(8))
-            meta = json.loads(fh.read(hlen).decode("utf-8"))
-            if int(meta["f"]) != self.f or meta["metric"] != self._metric_name:
-                raise IOError(
-                    f"Index mismatch: file has (f={meta['f']}, metric={meta['metric']!r}), "
-                    f"expected (f={self.f}, metric={self._metric_name!r})"
-                )
-            payload = fh.read()
-
-        fd, tmp_path = tempfile.mkstemp(prefix="hl_annoy_", suffix=".idx")
-        os.close(fd)
-        try:
-            with open(tmp_path, "wb") as tf:
-                tf.write(payload)
-            self._index = HnswIndex.load(tmp_path)
-        finally:
-            if os.path.exists(tmp_path):
-                os.unlink(tmp_path)
-
-        self._n_items = int(meta["n_items"])
-        self._n_trees = int(meta["n_trees"])
-        self._seed = int(meta["seed"])
+            raw = fh.read()
+        if not raw.startswith(_MAGIC):
+            raise IOError(f"{fn!r} is not an hnsw_lite annoy-compat index file")
+        with damaged(repr(os.fspath(fn)), IOError):
+            meta, payload = unpack(_MAGIC, raw)
+            f, metric, counts = int(meta["f"]), meta["metric"], [int(meta[k]) for k in ("n_items", "n_trees", "seed")]
+        if f != self.f or metric != self._metric_name:
+            raise IOError(f"Index mismatch: file has (f={f}, metric={metric!r}), expected (f={self.f}, metric={self._metric_name!r})")
+        with damaged(repr(os.fspath(fn)), IOError):
+            self._index = index_from(HnswIndex, payload)
+        self._n_items, self._n_trees, self._seed = counts
         self._pending.clear()
         self._built = True
         return True
 
+    @locked
     def unload(self) -> bool:
         self._index = None
         self._pending.clear()

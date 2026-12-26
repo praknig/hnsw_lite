@@ -230,7 +230,8 @@ def test_voyager_spaces_delete_and_io(tmp_path, space, expected):
     idx = hl_voyager.Index(space, num_dimensions=4, M=12, ef_construction=64)
     assigned = idx.add_items(SMALL_X, np.array([10, 20]))
     assert assigned == [10, 20] and len(idx) == 2 and 10 in idx
-    np.testing.assert_allclose(idx[10], V0)
+    kept = V0 / np.linalg.norm(V0) if space == hl_voyager.Space.Cosine else V0  # Voyager keeps unit vectors there
+    np.testing.assert_allclose(idx[10], kept, rtol=1e-6)
 
     ids1, d1 = idx.query(Q0, k=2)
     assert ids1.shape == (2,) and ids1.dtype == np.uint64 and d1.dtype == np.float32
@@ -241,7 +242,9 @@ def test_voyager_spaces_delete_and_io(tmp_path, space, expected):
     assert ids2.shape == (1, 2) and d2.shape == (1, 2)
 
     idx.mark_deleted(10)
-    assert 10 not in idx and len(idx) == 1
+    assert 10 in idx and len(idx) == 2  # as Voyager counts; only query() and get_vector() leave it out
+    with pytest.raises(KeyError):
+        idx.get_vector(10)
     assert idx.query(Q0, k=1)[0].tolist() == [20]
     idx.unmark_deleted(10)
     assert 10 in idx and len(idx) == 2

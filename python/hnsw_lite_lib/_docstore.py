@@ -6,6 +6,10 @@ directory of its own, named by the store and never by the caller; every save wri
 index file and then replaces ``state.json``, which names it, so that a process stopped at any
 moment leaves the state before or after the change, never a mixture.
 
+Several clients, in one process or in several, may use a data directory at once. A change is
+made under the directory's lock, to what is on disk then; every operation first looks whether
+``state.json`` is still the one this store has read, and reads it again if not.
+
 Payloads may hold any JSON. For filtering, every value goes to a field of the index named
 after its kind ("n:" a number, "s:" a string, "b:" a bool; "N:", "S:", "B:" the elements of a
 list; "i:" an integer where it must be told from a float, "x:" one a double cannot hold), so
@@ -13,21 +17,31 @@ one key may hold different types in different documents, as both libraries allow
 """
 from __future__ import annotations
 
+import contextlib
 import datetime as _dt
+import errno
 import json
 import math
 import os
 import shutil
 import threading
+import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterable, Iterator, Mapping, Optional
+from typing import Any, Callable, Iterable, Iterator, Mapping, Optional
 
 import numpy as np
 
 from . import Filter, HnswIndex, HnswParams, Metric, OriginalsKind, Strategy
 
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
+
 STATE = "state.json"
+LOCK = ".lock"
 _ROW = "#"  # the field holding a document's row, to filter by documents chosen here
 _EXACT_INT = 1 << 53
 
@@ -136,6 +150,82 @@ def _sync_directory(path: Path) -> None:
         os.close(fd)
 
 
+def _patiently(do: Callable, *args) -> Any:
+    """Windows refuses to replace or open a file while another process has it open or is
+    replacing it: that takes moments."""
+    until = time.monotonic() + 5
+    while True:
+        try:
+            return do(*args)
+        except PermissionError:
+            if os.name != "nt" or time.monotonic() > until:
+                raise
+            time.sleep(0.005)
+
+
+class DirectoryLock:
+    """Held while something in a data directory changes: by one thread of one client of one
+    process at a time. The operating system frees the lock of a process that dies.
+
+    Always taken before a store's own lock, never while holding one."""
+
+    def __init__(self, root: Optional[Path]):
+        self._root = root  # None: in memory, where only this client's threads matter
+        self._thread = threading.RLock()
+        self._depth = 0
+        self._file: Any = None
+
+    def __enter__(self) -> None:
+        self._thread.acquire()
+        try:
+            if self._depth == 0 and self._root is not None:
+                self._file = self._take()
+            self._depth += 1
+        except BaseException:
+            self._thread.release()
+            raise
+
+    def __exit__(self, *error: Any) -> None:
+        self._depth -= 1
+        if self._depth == 0 and self._file is not None:
+            file, self._file = self._file, None
+            with contextlib.suppress(OSError):
+                if fcntl is not None:  # (by name: a forked child may hold the file open too)
+                    fcntl.flock(file, fcntl.LOCK_UN)
+                else:
+                    file.seek(0)
+                    msvcrt.locking(file.fileno(), msvcrt.LK_UNLCK, 1)
+            file.close()
+        self._thread.release()
+
+    def _take(self) -> Any:
+        file = open(self._root / LOCK, "a+b")
+        try:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(file, fcntl.LOCK_EX)
+                except OSError as e:  # a file system without locks: one process at a time, as the documentation says
+                    if e.errno not in (errno.ENOLCK, errno.ENOSYS, errno.EINVAL, errno.EOPNOTSUPP, getattr(errno, "ENOTSUP", -1)):
+                        raise
+            else:
+                while True:
+                    try:
+                        file.seek(0)
+                        msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+                        break
+                    except OSError:
+                        time.sleep(0.002)
+            return file
+        except BaseException:
+            file.close()
+            raise
+
+
+def _stamp(st: os.stat_result) -> tuple:
+    """What tells one state.json from the next: save() makes the times differ."""
+    return (st.st_mtime_ns, st.st_size, 0 if os.name == "nt" else st.st_ino)
+
+
 NOTHING = ~Filter.all()
 
 
@@ -145,13 +235,13 @@ class DocStore:
     filtered as Qdrant does, by paths into them and with 1 and 1.0 different."""
 
     def __init__(self, settings: dict, metric: Metric, dim: Optional[int] = None, *, M: int = 16, ef_construction: int = 200,
-                 nested: bool = False, directory: Optional[Path] = None):
+                 nested: bool = False, directory: Optional[Path] = None, lock: Optional[DirectoryLock] = None):
         self.settings = settings
         self.metric = metric
         self.dim = dim
         self.nested = nested
         self.directory = directory
-        self._build = {"M": int(M), "ef_construction": int(ef_construction)}
+        self.build = {"M": int(M), "ef_construction": int(ef_construction)}
         self.index: Optional[HnswIndex] = None
         self.rows: dict[str, int] = {}
         self.keys: dict[int, str] = {}
@@ -160,6 +250,10 @@ class DocStore:
         self._next = 0
         self._indexed: set[str] = set()
         self._lock = threading.RLock()
+        self._disk = lock if directory is not None else None
+        self._stamp: Optional[tuple] = None
+        self._gone = False
+        self.view: Any = None  # the module's object for this store
         if dim is not None:
             self.index = self._make(dim)
         if directory is not None:
@@ -172,8 +266,8 @@ class DocStore:
 
     def _make(self, dim: int) -> HnswIndex:
         params = HnswParams()
-        params.M = self._build["M"]
-        params.ef_construction = self._build["ef_construction"]
+        params.M = self.build["M"]
+        params.ef_construction = self.build["ef_construction"]
         if self.metric == Metric.COSINE:
             params.quantization.originals = OriginalsKind.EXACT
         return HnswIndex(int(dim), self.metric, params)
@@ -184,12 +278,43 @@ class DocStore:
     def __contains__(self, key: str) -> bool:
         return key in self.rows
 
+    # ------------------------------------------------------------ who may do what when
+
+    @contextlib.contextmanager
+    def reading(self) -> Iterator[None]:
+        """The store as it is now, and nobody changing this object meanwhile."""
+        with self._lock:
+            self.refresh()
+            yield
+
+    @contextlib.contextmanager
+    def writing(self) -> Iterator[None]:
+        """reading(), and nobody else changing the files meanwhile."""
+        with self._disk or contextlib.nullcontext(), self._lock:
+            self.refresh()
+            yield
+
+    def refresh(self) -> None:
+        """Reads the files again if another client changed them. KeyError: deleted."""
+        if self.directory is not None and not self._gone:
+            try:
+                if _stamp(os.stat(self.directory / STATE)) != self._stamp:
+                    self._become(DocStore.load(self.directory))
+            except FileNotFoundError:
+                self._gone = True
+        if self._gone:
+            raise Deleted(self.settings["name"])
+
+    def _become(self, other: "DocStore") -> None:
+        for name in ("settings", "index", "dim", "rows", "keys", "records", "fields", "_indexed", "_next", "_stamp"):
+            setattr(self, name, getattr(other, name))
+
     # ------------------------------------------------------------ changes
 
     def apply(self, changes: Mapping[str, tuple]) -> None:
         """Adds or changes documents: {key: (vector or None, payload, text)}. A new document
         needs a vector; None keeps a stored one's. If anything is wrong, nothing changes."""
-        with self._lock:
+        with self.writing():
             self._apply(changes)
 
     def _apply(self, changes: Mapping[str, tuple]) -> None:
@@ -259,8 +384,13 @@ class DocStore:
         gone = {k: None for k in index.get_metadata(row) if k != _ROW and k not in fields}
         index.set_metadata(row, {**gone, **fields})
 
+    def set_settings(self, settings: dict) -> None:
+        with self.writing():
+            self.settings = settings
+            self._save_or_undo()
+
     def remove(self, keys: Iterable[str]) -> int:
-        with self._lock:
+        with self.writing():
             there = [k for k in dict.fromkeys(keys) if k in self.rows]
             for key in there:
                 row = self.rows.pop(key)
@@ -335,6 +465,10 @@ class DocStore:
         rows = [self.rows[k] for k in keys if k in self.rows]
         return Filter.in_(_ROW, rows) if rows else NOTHING
 
+    def matching(self, test: Callable[[str, dict], bool]) -> Filter:
+        """The documents for which test(key, payload) is true, looked up one by one."""
+        return self.among([k for k, record in self.records.items() if test(k, record["payload"] or {})])
+
     # ------------------------------------------------------------ reading
 
     def search(self, vector, k: int, ef: int, filter: Optional[Filter] = None, exact: bool = False) -> list:
@@ -363,68 +497,173 @@ class DocStore:
         try:
             self.save()
         except BaseException:
-            before = DocStore.load(self.directory)
-            for name in ("settings", "index", "dim", "rows", "keys", "records", "fields", "_indexed", "_next"):
-                setattr(self, name, getattr(before, name))
+            if self.directory is not None:
+                self._become(DocStore.load(self.directory))
             raise
 
     def save(self) -> None:
+        """(Under writing(), or before anyone else knows the store.)"""
         if self.directory is None:
             return
-        with self._lock:
-            name = None
-            if self.index is not None:
-                name = f"index-{uuid.uuid4().hex}.hnsw"
+        name = None
+        if self.index is not None:
+            name = f"index-{uuid.uuid4().hex}.hnsw"
+            try:
+                self.index.save(str(self.directory / name))
+                _sync(self.directory / name)
+            except BaseException:
+                (self.directory / name).unlink(missing_ok=True)
+                raise
+        state = {"version": 1, "index": name, "dim": self.dim, "metric": self.metric.name, "build": self.build, "nested": self.nested,
+                 "next": self._next, "settings": self.settings, "fields": sorted(self.fields), "indexed": sorted(self._indexed),
+                 "documents": [[k, row, self.records[k]] for k, row in self.rows.items()]}
+        tmp = self.directory / (STATE + ".tmp")
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        # Later than the last one's by more than any clock's step, for refresh() to see.
+        when = max(time.time_ns(), self._stamp[0] + 1_000_000 if self._stamp else 0)
+        os.utime(tmp, ns=(when, when))
+        stamp = _stamp(os.stat(tmp))
+        _patiently(os.replace, tmp, self.directory / STATE)
+        self._stamp = stamp
+        _sync_directory(self.directory)
+        for old in self.directory.glob("index-*.hnsw"):
+            if old.name != name:
                 try:
-                    self.index.save(str(self.directory / name))
-                    _sync(self.directory / name)
-                except BaseException:
-                    (self.directory / name).unlink(missing_ok=True)
-                    raise
-            state = {"version": 1, "index": name, "dim": self.dim, "metric": self.metric.name, "build": self._build, "nested": self.nested,
-                     "next": self._next, "settings": self.settings, "fields": sorted(self.fields), "indexed": sorted(self._indexed),
-                     "documents": [[k, row, self.records[k]] for k, row in self.rows.items()]}
-            tmp = self.directory / (STATE + ".tmp")
-            with open(tmp, "w", encoding="utf-8") as f:
-                json.dump(state, f)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp, self.directory / STATE)
-            _sync_directory(self.directory)
-            for old in self.directory.glob("index-*.hnsw"):
-                if old.name != name:
-                    try:
-                        old.unlink()
-                    except OSError:  # in use (Windows): the next save removes it
-                        pass
+                    old.unlink()
+                except OSError:  # in use (Windows): the next save removes it
+                    pass
 
     @classmethod
-    def load(cls, directory: Path) -> "DocStore":
-        for attempt in range(5):
-            state = json.loads((directory / STATE).read_text(encoding="utf-8"))
+    def load(cls, directory: Path, kind: Optional[str] = None) -> Optional["DocStore"]:
+        """The store in a directory; None if it is not of this kind. FileNotFoundError: there
+        is none (now)."""
+        while True:
+            with _patiently(open, directory / STATE, "rb") as f:
+                stamp = _stamp(os.fstat(f.fileno()))
+                raw = f.read()
             try:
-                index = HnswIndex.load(str(directory / state["index"])) if state["index"] else None
-                break
-            except Exception:  # replaced by another process between the two reads?
-                if attempt == 4 or (directory / state["index"]).exists():
-                    raise
-        if state.get("version") != 1:
-            raise ValueError(f"{directory}: written by a newer version of hnsw-lite")
-        self = cls(state["settings"], getattr(Metric, state["metric"]), nested=state["nested"], **state["build"])
-        self.directory, self.index, self.dim, self._next = directory, index, state["dim"], int(state["next"])
-        for key, row, record in state["documents"]:
-            self.rows[key] = int(row)
-            self.keys[int(row)] = key
-            self.records[key] = record
-        self.fields, self._indexed = set(state["fields"]), set(state["indexed"])
-        return self
+                state = json.loads(raw.decode("utf-8"))
+                if kind is not None and state["settings"]["kind"] != kind:
+                    return None
+                if state["version"] != 1:
+                    raise RuntimeError(f"{directory}: written by a newer version of hnsw-lite")
+                self = cls(state["settings"], getattr(Metric, state["metric"]), nested=state["nested"], **state["build"])
+                name = state["index"]
+                self.directory, self.dim, self._next, self._stamp = directory, state["dim"], int(state["next"]), stamp
+                for key, row, record in state["documents"]:
+                    self.rows[key] = int(row)
+                    self.keys[int(row)] = key
+                    self.records[key] = record
+                self.fields, self._indexed = set(state["fields"]), set(state["indexed"])
+            except (ValueError, KeyError, TypeError, AttributeError):
+                raise ValueError(f"{directory / STATE} is damaged, or not hnsw-lite's") from None
+            try:
+                self.index = HnswIndex.load(str(directory / name)) if name else None
+                return self
+            except Exception as e:
+                # Replaced by another process between the two reads? Then there is a new state.
+                if _stamp(_patiently(os.stat, directory / STATE)) == stamp:
+                    raise ValueError(f"{directory / name} is damaged or missing ({e})") from e
 
     def destroy(self) -> None:
         """Deletes the store's own directory: the state first, so that being stopped halfway
         cannot leave something that opens."""
-        if self.directory is not None and (self.directory / STATE).is_file():
-            (self.directory / STATE).unlink()
-            shutil.rmtree(self.directory)
+        with self.writing():
+            self._gone = True
+            if self.directory is not None:
+                _patiently((self.directory / STATE).unlink)
+                shutil.rmtree(self.directory, ignore_errors=True)  # (without a state it is nothing)
+
+
+class Deleted(KeyError):
+    """The store was deleted, here or by another client."""
+
+
+class Catalog:
+    """The stores of one kind in a data directory (None: in memory), by name."""
+
+    def __init__(self, root: Optional[Path], kind: str):
+        self.lock = DirectoryLock(root)
+        self._root, self._kind = root, kind
+        self._stores: dict[str, DocStore] = {}
+        self._others: set[str] = set()  # directories of the other kind
+        self._scanning = threading.RLock()
+        if root is not None:
+            root.mkdir(parents=True, exist_ok=True)
+            self._scan()
+
+    def _scan(self) -> None:
+        """What is in the directory now, whoever made it."""
+        if self._root is None:
+            return
+        with self._scanning:
+            known = {s.directory.name: s for s in self._stores.values()}
+            places = [p for p in sorted(self._root.iterdir()) if p.name not in self._others and p.is_dir() and not p.is_symlink()]
+            order = {name: i for i, name in enumerate(known)}
+            found = {}
+            for place in sorted(places, key=lambda p: order.get(p.name, len(order))):
+                store = known.get(place.name)
+                try:
+                    if store is not None:
+                        with store.reading():
+                            pass
+                    elif (place / STATE).is_file():
+                        store = DocStore.load(place, self._kind)
+                        if store is None:
+                            self._others.add(place.name)
+                        else:
+                            store._disk = self.lock
+                except (Deleted, FileNotFoundError):  # deleted just now
+                    continue
+                if store is not None:
+                    found[store.settings["name"]] = store
+            self._stores = found
+
+    def names(self) -> list:
+        self._scan()
+        return list(self._stores)
+
+    def get(self, name: str) -> Optional[DocStore]:
+        store = self._stores.get(name)
+        if store is not None:
+            try:
+                with store.reading():
+                    if store.settings["name"] == name:
+                        return store
+            except Deleted:
+                pass
+        if self._root is not None:
+            self._scan()
+            return self._stores.get(name)
+        return None
+
+    def create(self, settings: dict, metric: Metric, dim: Optional[int] = None, **options: Any) -> DocStore:
+        """(Under `lock`, once get() has said that there is none of this name.)"""
+        place = None if self._root is None else self._root / uuid.uuid4().hex
+        store = DocStore(settings, metric, dim, directory=place, lock=self.lock, **options)
+        with self._scanning:
+            self._stores = {**self._stores, settings["name"]: store}
+        return store
+
+    def rename(self, store: DocStore, settings: dict) -> None:
+        """New settings, perhaps with a new name (under `lock`, as for create())."""
+        before = store.settings["name"]
+        store.set_settings(settings)
+        with self._scanning:
+            self._stores = {(settings["name"] if n == before else n): s for n, s in self._stores.items()}
+
+    def delete(self, name: str) -> bool:
+        with self.lock:
+            store = self.get(name)
+            if store is None:
+                return False
+            store.destroy()
+            with self._scanning:
+                self._stores = {n: s for n, s in self._stores.items() if s is not store}
+            return True
 
 
 def all_of(parts: list) -> Filter:
@@ -442,19 +681,3 @@ def any_of(parts: Iterable[Filter]) -> Filter:
     for p in parts[1:]:
         out = out | p
     return out
-
-
-def stores(root: Path, kind: str) -> Iterator[DocStore]:
-    """The stores of one kind in a data directory."""
-    for child in sorted(root.iterdir()):
-        if child.is_dir() and not child.is_symlink() and (child / STATE).is_file():
-            try:
-                mine = json.loads((child / STATE).read_text(encoding="utf-8"))["settings"]["kind"] == kind
-            except (ValueError, KeyError, TypeError):
-                raise ValueError(f"{child / STATE} is damaged, or not hnsw-lite's") from None
-            if mine:
-                yield DocStore.load(child)
-
-
-def new_directory(root: Optional[Path]) -> Optional[Path]:
-    return None if root is None else root / uuid.uuid4().hex

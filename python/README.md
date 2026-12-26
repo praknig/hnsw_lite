@@ -42,12 +42,12 @@ from hnsw_lite_lib.qdrant import QdrantClient, models  # replaces: from qdrant_c
 | Module | Covers | Does not |
 |---|---|---|
 | `hnswlib` | `Index`, `BFIndex` | pickling |
-| `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index` | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
+| `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index`, `serialize_index`, `clone_index`, pickling | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
 | `annoy` | `AnnoyIndex` | |
 | `voyager` | `Index` | its 8-bit storage formats (both become hnsw-lite's SQ8) |
 | `usearch` | `Index` | several vectors a key (`multi=True`), metrics of your own |
-| `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document` | servers, tenants, a default embedding model (pass an `embedding_function`) |
-| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters, `query_points`, `scroll`, `count` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
+| `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document`, `errors` | servers, tenants, a default embedding model (pass an `embedding_function`) |
+| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
 
 What is not covered raises an error rather than being ignored. No module reads the files of the library it stands in for: convert those with `hnsw-lite-migrate hnswlib`, `faiss` or `chroma`.
 

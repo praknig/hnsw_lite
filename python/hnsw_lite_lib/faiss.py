@@ -3,7 +3,8 @@
 ``from hnsw_lite_lib import faiss`` in place of ``import faiss`` runs code that uses only the
 names here (``IndexFlatL2``, ``IndexFlatIP``, ``IndexFlat``, ``IndexHNSWFlat``,
 ``IndexHNSWSQ``, ``IndexIDMap``, ``IndexIDMap2``, ``index_factory``, ``normalize_L2``,
-``write_index``, ``read_index``) on top of hnsw_lite's C++20 SIMD engine.
+``write_index``, ``read_index``, ``serialize_index``, ``deserialize_index``,
+``clone_index``) on top of hnsw_lite's C++20 SIMD engine.
 
 Distance & return conventions match Faiss:
 * ``search(x, k)`` returns ``(D, I)`` with ``D.dtype == float32`` and ``I.dtype == int64``.
@@ -23,16 +24,15 @@ What differs:
 
 from __future__ import annotations
 
-import json
 import os
 import re
-import struct
-import tempfile
+import threading
 from typing import Optional, Sequence
 
 import numpy as np
 
 from . import Codec, FlatIndex, HnswIndex, HnswParams, Metric
+from ._compat import damaged, index_bytes, index_from, locked, pack, replace_file, unpack
 
 __all__ = [
     "METRIC_INNER_PRODUCT",
@@ -54,6 +54,9 @@ __all__ = [
     "index_factory",
     "normalize_L2",
     "write_index",
+    "serialize_index",
+    "deserialize_index",
+    "clone_index",
     "read_index",
     "omp_set_num_threads",
     "omp_get_max_threads",
@@ -204,15 +207,21 @@ class _BaseIndex:
         self._next_id: int = 0
         self._live_ids: set[int] = set()
         self._index = None
+        self._lock = threading.RLock()
+
+    def __reduce__(self):  # pickling and copy.deepcopy()
+        return deserialize_index, (serialize_index(self),)
 
     @property
     def ntotal(self) -> int:
         return len(self._live_ids)
 
+    @locked
     def train(self, x) -> None:
         _as_2d(x, self.d)
         self.is_trained = True
 
+    @locked
     def add(self, x) -> None:
         arr = _as_2d(x, self.d)
         n = arr.shape[0]
@@ -223,6 +232,7 @@ class _BaseIndex:
         self._live_ids.update(int(i) for i in ids)
         self._next_id += n
 
+    @locked
     def add_with_ids(self, x, xids) -> None:
         raise RuntimeError(f"{type(self).__name__} does not support add_with_ids; wrap it with IndexIDMap")
 
@@ -281,12 +291,29 @@ class _BaseIndex:
             raise RuntimeError(f"no vector with id {int(key)}")
         return np.asarray(vector, dtype=np.float32)
 
-    def reconstruct_n(self, i0: int, ni: int) -> np.ndarray:
-        out = np.empty((int(ni), self.d), dtype=np.float32)
-        for off in range(int(ni)):
-            out[off] = self.reconstruct(int(i0) + off)
-        return out
+    def reconstruct_n(self, n0: int = 0, ni: int = -1) -> np.ndarray:
+        """The vectors n0 to n0 + ni - 1 (ni=-1: to the last)."""
+        ni = self.ntotal - int(n0) if int(ni) == -1 else int(ni)
+        if int(n0) < 0 or ni < 0:
+            raise RuntimeError(f"reconstruct_n: no vectors {n0} to {int(n0) + ni - 1}")
+        return self.reconstruct_batch(range(int(n0), int(n0) + ni))
 
+    def reconstruct_batch(self, keys) -> np.ndarray:
+        rows = [self.reconstruct(int(k)) for k in keys]
+        return np.stack(rows) if rows else np.empty((0, self.d), dtype=np.float32)
+
+    def search_and_reconstruct(self, x, k: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+        """search(), and the vectors found: (n, k, d), NaN where nothing was."""
+        D, I = self.search(x, k)
+        R = np.full((*I.shape, self.d), np.nan, dtype=np.float32)
+        for place in zip(*np.nonzero(I != -1)):
+            R[place] = self.reconstruct(int(I[place]))
+        return D, I, R
+
+    def assign(self, x, k: int = 1) -> np.ndarray:
+        return self.search(x, k)[1]
+
+    @locked
     def remove_ids(self, sel) -> int:
         if isinstance(sel, IDSelector):
             targets = [i for i in list(self._live_ids) if sel.is_member(i)]
@@ -300,6 +327,7 @@ class _BaseIndex:
                 removed += 1
         return removed
 
+    @locked
     def reset(self) -> None:
         self._live_ids.clear()
         self._next_id = 0
@@ -320,14 +348,17 @@ class IndexFlat(_BaseIndex):
     def _rebuild_empty(self) -> None:
         self._index = FlatIndex(self.d, self._hl_metric)
 
+    @locked
     def remove_ids(self, sel) -> int:
         """The vectors after a removed one move up, so that ids stay 0 to ntotal - 1."""
-        removed = super().remove_ids(sel)
+        targets = [i for i in self._live_ids if sel.is_member(i)] if isinstance(sel, IDSelector) else np.asarray(sel, dtype=np.int64).ravel().tolist()
+        left = sorted(self._live_ids.difference(targets))
+        removed = self.ntotal - len(left)
         if removed:
-            left = [self.reconstruct(i) for i in sorted(self._live_ids)]
-            self.reset()
+            index = FlatIndex(self.d, self._hl_metric)
             if left:
-                self.add(np.stack(left))
+                index.add(np.arange(len(left), dtype=np.uint64), self.reconstruct_batch(left), threads=_NUM_THREADS)
+            self._index, self._live_ids, self._next_id = index, set(range(len(left))), len(left)
         return removed
 
     def _search_core(self, q_2d: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
@@ -374,6 +405,7 @@ class _BaseHnsw(_BaseIndex):
             params.quantization.train_after = 1024
         self._index = HnswIndex(self.d, self._hl_metric, params)
 
+    @locked
     def train(self, x) -> None:
         arr = _as_2d(x, self.d)
         self.is_trained = True
@@ -386,6 +418,7 @@ class _BaseHnsw(_BaseIndex):
             params.quantization.train_after = min(50000, max(16, arr.shape[0]))
             self._index = HnswIndex(self.d, self._hl_metric, params)
 
+    @locked
     def add(self, x) -> None:
         if not self.is_trained:
             raise RuntimeError("IndexHNSWSQ must be trained before calling add()")
@@ -424,6 +457,8 @@ class IndexIDMap(_BaseIndex):
     """Wraps any Faiss index to support arbitrary 64-bit integer IDs via ``add_with_ids``."""
 
     def __init__(self, index: _BaseIndex):
+        if index.ntotal:  # its vectors would have no ids
+            raise RuntimeError("index must be empty on input: wrap it first, then add_with_ids()")
         super().__init__(index.d, index.metric_type)
         self.index = index
         self.is_trained = index.is_trained
@@ -436,18 +471,23 @@ class IndexIDMap(_BaseIndex):
     def ntotal(self) -> int:
         return len(self._int_to_ext)
 
+    @locked
     def train(self, x) -> None:
         self.index.train(x)
         self.is_trained = self.index.is_trained
 
+    @locked
     def add(self, x) -> None:
         raise RuntimeError("IndexIDMap requires add_with_ids(x, xids)")
 
+    @locked
     def add_with_ids(self, x, xids) -> None:
         arr = _as_2d(x, self.d)
         ids_ext = np.asarray(xids, dtype=np.int64).ravel()
         if ids_ext.shape[0] != arr.shape[0]:
             raise ValueError("Number of IDs must match number of vectors")
+        if self.index.ntotal != self.ntotal:
+            raise RuntimeError("vectors were added to the wrapped index itself, without ids")
         if not self.index.is_trained:
             raise RuntimeError("Underlying index is not trained")
         if not len(arr):
@@ -465,6 +505,7 @@ class IndexIDMap(_BaseIndex):
         ext_ids = np.vectorize(lambda i: self._int_to_ext.get(int(i), -1), otypes=[np.int64])(int_ids)
         return ext_ids, dists
 
+    @locked
     def remove_ids(self, sel) -> int:
         if isinstance(sel, IDSelector):
             targets = [ext for ext in list(self._ext_to_int) if sel.is_member(ext)]
@@ -486,6 +527,7 @@ class IndexIDMap(_BaseIndex):
             raise RuntimeError(f"no vector with id {ext}")
         return self.index.reconstruct(self._ext_to_int[ext][-1])
 
+    @locked
     def reset(self) -> None:
         self._ext_to_int.clear()
         self._int_to_ext.clear()
@@ -510,23 +552,21 @@ class IndexIDMap2(IndexIDMap):
 
 def index_factory(d: int, description: str, metric: int = METRIC_L2) -> _BaseIndex:
     """Create a Faiss-compatible index from a factory string such as ``Flat``,
-    ``HNSW32``, ``HNSW16_SQ8``, ``IDMap,HNSW32``, or ``IDMap2,Flat``."""
-    desc = description.strip()
+    ``HNSW32``, ``HNSW16_SQ8``, ``IDMap,HNSW32``, or ``Flat,IDMap2``."""
+    desc = description.replace(" ", "")
     wrap_cls = None
-    if desc.startswith("IDMap2,"):
-        wrap_cls = IndexIDMap2
-        desc = desc[len("IDMap2,") :]
-    elif desc.startswith("IDMap,"):
-        wrap_cls = IndexIDMap
-        desc = desc[len("IDMap,") :]
+    for name, cls in (("IDMap2", IndexIDMap2), ("IDMap", IndexIDMap)):
+        if wrap_cls is None and (desc.startswith(name + ",") or desc.endswith("," + name)):
+            wrap_cls = cls
+            desc = desc[len(name) + 1:] if desc.startswith(name + ",") else desc[:-len(name) - 1]
 
     if desc == "Flat":
         idx: _BaseIndex = IndexFlat(d, metric)
     else:
-        m_hnsw = re.fullmatch(r"HNSW(\d+)(?:_(Flat|SQ8|SQfp16|SQbf16|SQ4))?", desc)
+        m_hnsw = re.fullmatch(r"HNSW(\d+)(?:[_,](Flat|SQ8|SQfp16|SQbf16|SQ4))?", desc)
         if not m_hnsw:
             raise ValueError(f"Unsupported index_factory description: {description!r}; hnsw-lite has Flat, HNSWn, HNSWn_SQ8, _SQ4, _SQfp16 and "
-                             "_SQbf16, with IDMap, or IDMap2, before them")
+                             "_SQbf16, with IDMap, or IDMap2, before or after them")
         M = int(m_hnsw.group(1))
         suffix = m_hnsw.group(2)
         if suffix in (None, "Flat"):
@@ -543,56 +583,52 @@ def index_factory(d: int, description: str, metric: int = METRIC_L2) -> _BaseInd
     return wrap_cls(idx) if wrap_cls is not None else idx
 
 
-def write_index(index: _BaseIndex, fname: str) -> None:
-    """Serialize any hnsw_lite Faiss-compatible index to a single portable file."""
-    meta = index._meta_dict()
-    inner = index.index if isinstance(index, IndexIDMap) else index
-    fd, tmp_path = tempfile.mkstemp(prefix="hl_faiss_", suffix=".idx")
-    os.close(fd)
-    try:
-        inner._index.save(tmp_path)
-        with open(tmp_path, "rb") as fh:
-            payload = fh.read()
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+def _parts(index: _BaseIndex) -> list:
+    with index._lock:
+        inner = index.index if isinstance(index, IndexIDMap) else index
+        return pack(_MAGIC, index._meta_dict(), index_bytes(inner._index))
 
-    header = json.dumps(meta).encode("utf-8")
-    with open(fname, "wb") as out:
-        out.write(_MAGIC)
-        out.write(struct.pack("<Q", len(header)))
-        out.write(header)
-        out.write(payload)
+
+def _read(raw: bytes, what: str) -> _BaseIndex:
+    if not raw.startswith(_MAGIC):
+        raise RuntimeError(f"{what} was not written by hnsw_lite_lib.faiss.write_index. A file of Faiss itself can be converted: "
+                           "hnsw-lite-migrate faiss INPUT OUTPUT, or hnsw_lite_lib.importers.from_faiss")
+    with damaged(what):
+        return _reconstruct_from_meta(*unpack(_MAGIC, raw))
+
+
+def write_index(index: _BaseIndex, fname: str) -> None:
+    """Writes an index to one file; a file already there stays until the new one is complete."""
+    replace_file(fname, _parts(index))
 
 
 def read_index(fname: str, io_flags: int = 0) -> _BaseIndex:
     """Load an index written by ``write_index``."""
     with open(fname, "rb") as fh:
-        magic = fh.read(len(_MAGIC))
-        if magic != _MAGIC:
-            raise RuntimeError(f"{fname!r} was not written by hnsw_lite_lib.faiss.write_index. A file of Faiss itself can be converted: "
-                               "hnsw-lite-migrate faiss INPUT OUTPUT, or hnsw_lite_lib.importers.from_faiss")
-        (hlen,) = struct.unpack("<Q", fh.read(8))
-        meta = json.loads(fh.read(hlen).decode("utf-8"))
-        payload = fh.read()
-
-    fd, tmp_path = tempfile.mkstemp(prefix="hl_faiss_", suffix=".idx")
-    os.close(fd)
-    try:
-        with open(tmp_path, "wb") as tf:
-            tf.write(payload)
-        return _reconstruct_from_meta(meta, tmp_path)
-    finally:
-        if os.path.exists(tmp_path):
-            os.unlink(tmp_path)
+        return _read(fh.read(), repr(os.fspath(fname)))
 
 
-def _reconstruct_from_meta(meta: dict, payload_path: str) -> _BaseIndex:
+def serialize_index(index: _BaseIndex) -> np.ndarray:
+    """An index as an array of bytes (uint8), for ``deserialize_index``."""
+    return np.frombuffer(b"".join(_parts(index)), dtype=np.uint8).copy()
+
+
+def deserialize_index(data: np.ndarray) -> _BaseIndex:
+    return _read(np.asarray(data, dtype=np.uint8).tobytes(), "The data")
+
+
+def clone_index(index: _BaseIndex) -> _BaseIndex:
+    return deserialize_index(serialize_index(index))
+
+
+def _reconstruct_from_meta(meta: dict, payload: bytes) -> _BaseIndex:
     kind = meta["kind"]
     if kind in ("IndexIDMap", "IndexIDMap2"):
-        inner = _reconstruct_from_meta(meta["inner"], payload_path)
+        inner = _reconstruct_from_meta(meta["inner"], payload)
         cls = IndexIDMap2 if kind == "IndexIDMap2" else IndexIDMap
+        stored, inner._live_ids = inner._live_ids, set()  # (it takes an empty index)
         wrapped = cls(inner)
+        inner._live_ids = stored
         wrapped._next_internal = int(meta["next_internal"])
         for ext_k, int_v in meta["mapping"]:
             wrapped._ext_to_int.setdefault(int(ext_k), []).append(int(int_v))
@@ -601,7 +637,7 @@ def _reconstruct_from_meta(meta: dict, payload_path: str) -> _BaseIndex:
 
     if kind == "IndexFlat":
         idx = IndexFlat(meta["d"], meta["metric_type"])
-        idx._index = FlatIndex.load(payload_path)
+        idx._index = index_from(FlatIndex, payload)
         idx._next_id = int(meta["next_id"])
         idx._live_ids = set(int(x) for x in meta["live_ids"])
         return idx
@@ -614,7 +650,7 @@ def _reconstruct_from_meta(meta: dict, payload_path: str) -> _BaseIndex:
         idx.hnsw._ef_construction = int(meta["ef_construction"])
         idx.hnsw.efSearch = int(meta["ef_search"])
         idx.is_trained = bool(meta["is_trained"])
-        idx._index = HnswIndex.load(payload_path)
+        idx._index = index_from(HnswIndex, payload)
         idx._next_id = int(meta["next_id"])
         idx._live_ids = set(int(x) for x in meta["live_ids"])
         return idx

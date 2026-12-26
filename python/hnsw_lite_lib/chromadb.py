@@ -18,7 +18,11 @@ What differs:
   when the stored number is an integer, and does not.)
 * Every change to a persistent collection writes the whole collection, so add documents in
   large batches. For steady small writes use ``hnsw_lite_lib.Collection``, which has a log.
-* One process at a time may write to a directory.
+* In-memory clients of one process share their collections, as ChromaDB's do.
+* Several clients and processes may use a directory at once, as long as its file system has
+  locks (a network drive may not). Each sees the others' changes, and reads a collection
+  again after one.
+* Empty lists of ids, two operators in one condition and a ``$in`` of mixed types are accepted.
 """
 
 from __future__ import annotations
@@ -27,23 +31,49 @@ import copy
 import os
 import re
 import time
+import types
 import uuid
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Any, Callable, Mapping, Optional, Sequence
+from typing import Any, Callable, Iterator, Mapping, Optional, Sequence
 
 import numpy as np
 
 from . import Filter, Metric
-from ._docstore import DocStore, all_of, any_of, new_directory, plain, stores
+from ._docstore import Catalog, Deleted, DocStore, all_of, any_of, plain
 
-__all__ = ["AuthorizationError", "Client", "CloudClient", "Collection", "EphemeralClient", "HttpClient", "PersistentClient", "Settings"]
+__all__ = ["AuthorizationError", "Client", "CloudClient", "Collection", "EphemeralClient", "HttpClient", "PersistentClient", "Settings", "errors"]
 
 _SPACES = {"l2": Metric.L2, "cosine": Metric.COSINE, "ip": Metric.INNER_PRODUCT}
 _NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9._-]{1,510}[a-zA-Z0-9]")
 
 
-class AuthorizationError(Exception):
+class ChromaError(Exception):
+    """What ChromaDB's own errors derive from. Those here are ValueErrors as well."""
+
+
+class NotFoundError(ChromaError, ValueError):
+    """There is no such collection (any more)."""
+
+
+class InternalError(ChromaError, ValueError):
+    """The collection exists already."""
+
+
+class DuplicateIDError(ChromaError, ValueError):
+    """An id given twice in one call."""
+
+
+class InvalidArgumentError(ChromaError, ValueError):
+    """An embedding of another length than the collection's."""
+
+
+class AuthorizationError(ChromaError):
     """reset() without Settings(allow_reset=True)."""
+
+
+errors = types.SimpleNamespace(ChromaError=ChromaError, NotFoundError=NotFoundError, InternalError=InternalError, DuplicateIDError=DuplicateIDError,
+                               InvalidArgumentError=InvalidArgumentError, AuthorizationError=AuthorizationError)
 
 
 class Settings:
@@ -66,6 +96,11 @@ def _check_name(name: Any) -> str:
 
 def _list(values: Any, single: type) -> Optional[list]:
     return None if values is None else [values] if isinstance(values, single) else list(values)
+
+
+def _twice(ids: list) -> str:
+    seen: set = set()
+    return ", ".join(sorted({i for i in ids if i in seen or seen.add(i)}))
 
 
 def _matrix(embeddings: Any) -> list:
@@ -151,6 +186,23 @@ class Collection:
         self._store = store
         self._embed = embedding_function
 
+    @contextmanager
+    def _reading(self) -> Iterator[DocStore]:
+        """The collection as it is now; NotFoundError if it was deleted, here or elsewhere."""
+        try:
+            with self._store.reading():
+                yield self._store
+        except Deleted:
+            raise NotFoundError(f"Collection [{self._store.settings['name']}] does not exist") from None
+
+    @contextmanager
+    def _writing(self) -> Iterator[DocStore]:
+        try:
+            with self._store.writing():
+                yield self._store
+        except Deleted:
+            raise NotFoundError(f"Collection [{self._store.settings['name']}] does not exist") from None
+
     @property
     def name(self) -> str:
         return self._store.settings["name"]
@@ -163,31 +215,36 @@ class Collection:
     def metadata(self) -> Optional[dict]:
         return copy.deepcopy(self._store.settings["metadata"])
 
+    @property
+    def configuration(self) -> dict:
+        settings, build = self._store.settings, self._store.build
+        return {"hnsw": {"space": settings["space"], "ef_search": settings["search_ef"], "ef_construction": build["ef_construction"],
+                         "max_neighbors": build["M"]}}
+
+    configuration_json = configuration
+
     def __repr__(self) -> str:
         return f"Collection(name={self.name})"
 
     def count(self) -> int:
-        return len(self._store)
+        with self._reading() as store:
+            return len(store)
 
     def modify(self, name: Optional[str] = None, metadata: Optional[Mapping[str, Any]] = None) -> None:
-        settings = dict(self._store.settings)
-        if metadata is not None:
-            metadata = plain(metadata, "metadata")
-            if str(metadata.get("hnsw:space", settings["space"])).lower() != settings["space"]:
-                raise ValueError("Changing the distance function of a collection once it is created is not supported")
-            settings["metadata"] = metadata
-        if name is not None and name != self.name:
-            if _check_name(name) in self._client._collections:
-                raise ValueError(f"Collection {name!r} already exists")
-            settings["name"] = name
-        before, self._store.settings = self._store.settings, settings
-        try:
-            self._store.save()
-        except BaseException:
-            self._store.settings = before
-            raise
-        if settings["name"] != before["name"]:
-            self._client._collections[settings["name"]] = self._client._collections.pop(before["name"])
+        catalog = self._client._catalog
+        with catalog.lock:
+            with self._reading() as store:
+                settings = dict(store.settings)
+            if metadata is not None:
+                metadata = plain(metadata, "metadata")
+                if str(metadata.get("hnsw:space", settings["space"])).lower() != settings["space"]:
+                    raise ValueError("Changing the distance function of a collection once it is created is not supported")
+                settings["metadata"] = metadata
+            if name is not None and name != settings["name"]:
+                if catalog.get(_check_name(name)) is not None:
+                    raise InternalError(f"Collection [{name}] already exists")
+                settings["name"] = name
+            catalog.rename(store, settings)
 
     # ------------------------------------------------------------ changes
 
@@ -207,7 +264,7 @@ class Collection:
             if not isinstance(i, str) or not i:
                 raise ValueError(f"Expected IDs to be non-empty strings, got {i!r}")
         if len(set(ids)) != len(ids):
-            raise ValueError("Expected IDs to be unique, found duplicates")
+            raise DuplicateIDError(f"Expected IDs to be unique, found duplicates of: {_twice(ids)}")
         documents = _list(documents, str)
         metadatas = _list(metadatas, Mapping)
         vectors = None
@@ -221,40 +278,47 @@ class Collection:
 
     def add(self, ids, embeddings=None, metadatas=None, documents=None) -> None:
         """Adds documents. As in ChromaDB, ids already stored are left as they are."""
-        with self._store._lock:
-            batch = self._batch(ids, embeddings, metadatas, documents, True)
-            if any(m and None in m.values() for m in batch[2]):
-                raise TypeError("metadata values may be None only in update() and upsert(), where None removes the key")
-            self._store.apply({i: (v, m or None, d) for i, v, m, d in zip(*batch) if i not in self._store})
+        batch = self._batch(ids, embeddings, metadatas, documents, True)  # (before the lock: embedding may take long)
+        if any(m and None in m.values() for m in batch[2]):
+            raise TypeError("metadata values may be None only in update() and upsert(), where None removes the key")
+        with self._writing() as store:
+            self._apply(store, {i: (v, m or None, d) for i, v, m, d in zip(*batch) if i not in store})
+
+    @staticmethod
+    def _apply(store: DocStore, changes: dict) -> None:
+        for vector, *_ in changes.values():
+            if vector is not None and store.dim is not None and len(vector) != store.dim:
+                raise InvalidArgumentError(f"Collection expecting embedding with dimension of {store.dim}, got {len(vector)}")
+        store.apply(changes)
 
     def _change(self, batch, adding: bool) -> None:
-        changes = {}
-        for i, vector, metadata, document in zip(*batch):
-            old = self._store.records.get(i)
-            if old is None and not adding:
-                continue
-            old = old or {"payload": None, "text": None}
-            merged = {**(old["payload"] or {}), **(metadata or {})}
-            changes[i] = (vector, {k: v for k, v in merged.items() if v is not None} or None, old["text"] if document is None else document)
-        self._store.apply(changes)
+        with self._writing() as store:
+            changes = {}
+            for i, vector, metadata, document in zip(*batch):
+                old = store.records.get(i)
+                if old is None and not adding:
+                    continue
+                old = old or {"payload": None, "text": None}
+                merged = {**(old["payload"] or {}), **(metadata or {})}
+                changes[i] = (vector, {k: v for k, v in merged.items() if v is not None} or None, old["text"] if document is None else document)
+            self._apply(store, changes)
 
     def upsert(self, ids, embeddings=None, metadatas=None, documents=None) -> None:
-        with self._store._lock:
-            self._change(self._batch(ids, embeddings, metadatas, documents, True), adding=True)
+        self._change(self._batch(ids, embeddings, metadatas, documents, True), adding=True)
 
     def update(self, ids, embeddings=None, metadatas=None, documents=None) -> None:
         """Changes stored documents: metadata is merged (None removes a key), what is not
         given stays, and ids not stored are ignored."""
-        with self._store._lock:
-            self._change(self._batch(ids, embeddings, metadatas, documents, False), adding=False)
+        self._change(self._batch(ids, embeddings, metadatas, documents, False), adding=False)
 
-    def delete(self, ids=None, where=None, where_document=None) -> None:
+    def delete(self, ids=None, where=None, where_document=None) -> dict[str, int]:
+        """{"deleted": how many}."""
         if ids is None and where is None and where_document is None:
             raise ValueError("At least one of ids, where, or where_document must be provided in delete.")
         if (where is not None and not where) or (where_document is not None and not where_document):
             raise ValueError("delete: an empty filter would delete everything")
-        with self._store._lock:
-            self._store.remove(self._matching(ids, where, where_document))
+        with self._writing() as store:
+            return {"deleted": store.remove(self._matching(ids, where, where_document))}
 
     # ------------------------------------------------------------ reading
 
@@ -273,6 +337,8 @@ class Collection:
             "embeddings": [self._store.vector(k) for k in keys] if "embeddings" in include else None,
             "documents": [records[k]["text"] for k in keys] if "documents" in include else None,
             "metadatas": [copy.deepcopy(records[k]["payload"]) for k in keys] if "metadatas" in include else None,
+            "uris": [None] * len(keys) if "uris" in include else None,  # (nothing here has a URI or an image)
+            "data": [None] * len(keys) if "data" in include else None,
         }
 
     @staticmethod
@@ -284,55 +350,69 @@ class Collection:
 
     def get(self, ids=None, where=None, limit: Optional[int] = None, offset: Optional[int] = None, where_document=None,
             include: Sequence[str] = ("metadatas", "documents")) -> dict[str, Any]:
-        include = self._include(include, ("metadatas", "documents", "embeddings"))
-        with self._store._lock:
+        chosen = self._include(include, ("metadatas", "documents", "embeddings", "uris", "data"))
+        if ids is not None and not isinstance(ids, str) and len(set(ids)) != len(ids):
+            raise DuplicateIDError(f"Expected IDs to be unique, found duplicates of: {_twice(ids)}")
+        for what, number in (("limit", limit), ("offset", offset)):
+            if number is not None and int(number) < 0:
+                raise ValueError(f"get: {what} cannot be negative, got {number}")
+        with self._reading():
             keys = self._matching(ids, where, where_document)
             start = int(offset or 0)
             keys = keys[start:None if limit is None else start + int(limit)]
-            return {"ids": keys, **self._columns(keys, include)}
+            return {"ids": keys, **self._columns(keys, chosen), "included": list(include)}
 
     def peek(self, limit: int = 10) -> dict[str, Any]:
         return self.get(limit=limit, include=("embeddings", "metadatas", "documents"))
 
     def query(self, query_embeddings=None, query_texts=None, n_results: int = 10, where=None, where_document=None,
-              include: Sequence[str] = ("metadatas", "documents", "distances")) -> dict[str, Any]:
-        include = self._include(include, ("metadatas", "documents", "embeddings", "distances"))
+              include: Sequence[str] = ("metadatas", "documents", "distances"), ids=None) -> dict[str, Any]:
+        """The n_results closest documents to each query; with `ids`, of those documents only."""
+        chosen = self._include(include, ("metadatas", "documents", "embeddings", "distances", "uris", "data"))
         if int(n_results) <= 0:
             raise ValueError(f"Number of requested results {n_results} cannot be negative, or zero.")
         queries = self._embeddings(query_embeddings, _list(query_texts, str), "query_texts")
-        store = self._store
-        with store._lock:
+        with self._reading() as store:
             filter = _where(store, where) if where else None
+            if ids is not None:
+                named = store.among([ids] if isinstance(ids, str) else set(ids))
+                filter = named if filter is None else filter & named
             if where_document:
                 texts = store.among(k for k, r in store.records.items() if _match_document(r["text"], where_document))
                 filter = texts if filter is None else filter & texts
             ef = max(int(store.settings["search_ef"]), int(n_results) * 2)
             shift = 1.0 if store.settings["space"] == "ip" else 0.0  # Chroma's "ip" is 1 - dot, hnsw_lite's -dot
-            out: dict[str, Any] = {"ids": [], "distances": [], "metadatas": [], "documents": [], "embeddings": []}
+            out: dict[str, Any] = {"ids": [], "distances": [], "metadatas": [], "documents": [], "embeddings": [], "uris": [], "data": []}
             for q in queries:
                 if store.dim is not None and len(q) != store.dim:
-                    raise ValueError(f"Collection expecting embedding with dimension of {store.dim}, got {len(q)}")
+                    raise InvalidArgumentError(f"Collection expecting embedding with dimension of {store.dim}, got {len(q)}")
                 hits = store.search(q, int(n_results), ef, filter)
                 keys = [k for k, _ in hits]
                 out["ids"].append(keys)
                 out["distances"].append([d + shift for _, d in hits])
-                for name, column in self._columns(keys, include).items():
+                for name, column in self._columns(keys, chosen).items():
                     out[name].append(column)
-        return {k: v if k == "ids" or k in include else None for k, v in out.items()}
+        return {**{k: v if k == "ids" or k in chosen else None for k, v in out.items()}, "included": list(include)}
+
+
+_MEMORY = Catalog(None, "chroma")  # as in ChromaDB, the in-memory clients of a process share their collections
 
 
 class _BaseClient:
     def __init__(self, path: Optional[str] = None, settings: Any = None):
         self._allow_reset = bool(getattr(settings, "allow_reset", False))
-        self._root: Optional[Path] = None if path is None else Path(path)
-        self._collections: dict[str, Collection] = {}
-        if self._root is not None:
-            if (self._root / "chroma.sqlite3").exists():
-                raise ValueError(f"{self._root} was written by ChromaDB, whose files hnsw-lite does not read. Convert its collections with "
-                                 "`hnsw-lite-migrate chroma DIRECTORY COLLECTION OUTPUT`, or give another path")
-            self._root.mkdir(parents=True, exist_ok=True)
-            for store in stores(self._root, "chroma"):
-                self._collections[store.settings["name"]] = Collection(self, store)
+        root = None if path is None else Path(path)
+        if root is not None and (root / "chroma.sqlite3").exists():
+            raise ValueError(f"{root} was written by ChromaDB, whose files hnsw-lite does not read. Convert its collections with "
+                             "`hnsw-lite-migrate chroma DIRECTORY COLLECTION OUTPUT`, or give another path")
+        self._catalog = _MEMORY if root is None else Catalog(root, "chroma")
+
+    def _collection(self, store: DocStore, embedding_function: Optional[Callable] = None) -> Collection:
+        if store.view is None:
+            store.view = Collection(self, store)
+        if embedding_function is not None:
+            store.view._embed = embedding_function
+        return store.view
 
     def heartbeat(self) -> int:
         return time.time_ns()
@@ -340,50 +420,51 @@ class _BaseClient:
     def create_collection(self, name: str, configuration: Optional[Mapping[str, Any]] = None, metadata: Optional[Mapping[str, Any]] = None,
                           embedding_function: Optional[Callable] = None, get_or_create: bool = False) -> Collection:
         _check_name(name)
-        if name in self._collections:
-            if get_or_create:
-                return self.get_collection(name, embedding_function)
-            raise ValueError(f"Collection {name!r} already exists")
-        md = None if metadata is None else plain(metadata, "metadata")
-        old, new = md or {}, dict((configuration or {}).get("hnsw") or {})  # settings in either of ChromaDB's two places
-        space = str(new.get("space", old.get("hnsw:space", "l2"))).lower()
-        if space not in _SPACES:
-            raise ValueError(f"Unknown space {space!r}; expected one of {sorted(_SPACES)}")
-        settings = {"kind": "chroma", "name": name, "id": str(uuid.uuid4()), "metadata": md, "space": space,
-                    "search_ef": int(new.get("ef_search", old.get("hnsw:search_ef", 100)))}
-        store = DocStore(settings, _SPACES[space], M=int(new.get("max_neighbors", old.get("hnsw:M", 16))),
-                         ef_construction=int(new.get("ef_construction", old.get("hnsw:construction_ef", 200))), directory=new_directory(self._root))
-        self._collections[name] = Collection(self, store, embedding_function)
-        return self._collections[name]
+        with self._catalog.lock:
+            store = self._catalog.get(name)
+            if store is not None:
+                if get_or_create:
+                    return self._collection(store, embedding_function)
+                raise InternalError(f"Collection [{name}] already exists")
+            md = None if metadata is None else plain(metadata, "metadata")
+            old, new = md or {}, dict((configuration or {}).get("hnsw") or {})  # settings in either of ChromaDB's two places
+            space = str(new.get("space", old.get("hnsw:space", "l2"))).lower()
+            if space not in _SPACES:
+                raise ValueError(f"Unknown space {space!r}; expected one of {sorted(_SPACES)}")
+            settings = {"kind": "chroma", "name": name, "id": str(uuid.uuid4()), "metadata": md, "space": space,
+                        "search_ef": int(new.get("ef_search", old.get("hnsw:search_ef", 100)))}
+            store = self._catalog.create(settings, _SPACES[space], M=int(new.get("max_neighbors", old.get("hnsw:M", 16))),
+                                         ef_construction=int(new.get("ef_construction", old.get("hnsw:construction_ef", 200))))
+            return self._collection(store, embedding_function)
 
     def get_collection(self, name: str, embedding_function: Optional[Callable] = None) -> Collection:
-        if name not in self._collections:
-            raise ValueError(f"Collection {name!r} does not exist")
-        collection = self._collections[name]
-        if embedding_function is not None:
-            collection._embed = embedding_function
-        return collection
+        store = self._catalog.get(name)
+        if store is None:
+            raise NotFoundError(f"Collection [{name}] does not exist")
+        return self._collection(store, embedding_function)
 
     def get_or_create_collection(self, name: str, configuration: Optional[Mapping[str, Any]] = None, metadata: Optional[Mapping[str, Any]] = None,
                                  embedding_function: Optional[Callable] = None) -> Collection:
         return self.create_collection(name, configuration, metadata, embedding_function, get_or_create=True)
 
     def delete_collection(self, name: str) -> None:
-        self.get_collection(name)._store.destroy()
-        del self._collections[name]
+        if not self._catalog.delete(name):
+            raise NotFoundError(f"Collection [{name}] does not exist")
 
-    def list_collections(self) -> list[Collection]:
-        return list(self._collections.values())
+    def list_collections(self, limit: Optional[int] = None, offset: Optional[int] = None) -> list[Collection]:
+        start = int(offset or 0)
+        names = self._catalog.names()[start:None if limit is None else start + int(limit)]
+        return [self._collection(s) for s in map(self._catalog.get, names) if s is not None]
 
     def count_collections(self) -> int:
-        return len(self._collections)
+        return len(self._catalog.names())
 
     def reset(self) -> bool:
         """Deletes every collection, and nothing else in the directory."""
         if not self._allow_reset:
             raise AuthorizationError("Reset is disabled by config: pass settings=Settings(allow_reset=True)")
-        for name in list(self._collections):
-            self.delete_collection(name)
+        for name in self._catalog.names():
+            self._catalog.delete(name)
         return True
 
 
