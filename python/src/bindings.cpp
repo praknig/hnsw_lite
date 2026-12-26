@@ -335,6 +335,21 @@ Schema to_schema(const py::handle& fields, bool strict) {
     return strict ? Schema::strict(std::move(specs)) : Schema::dynamic(std::move(specs));
 }
 
+Metric to_metric(const py::handle& m) {
+    if (py::isinstance<Metric>(m)) return m.cast<Metric>();
+    if (py::isinstance<py::str>(m)) {
+        std::string s = m.cast<std::string>();
+        for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+        if (s == "l2" || s == "euclidean") return Metric::L2;
+        if (s == "ip" || s == "inner_product" || s == "dot") return Metric::InnerProduct;
+        if (s == "cosine") return Metric::Cosine;
+        if (s == "l1" || s == "manhattan") return Metric::L1;
+        if (s == "hamming") return Metric::Hamming;
+        throw py::value_error("unknown metric '" + s + "'; expected l2, cosine, ip, l1 or hamming");
+    }
+    throw py::type_error("metric: expected Metric or str");
+}
+
 // A filter value of the right C++ type.
 template <class Make>
 Filter with_value(const py::handle& v, Make&& make) {
@@ -1082,8 +1097,8 @@ PYBIND11_MODULE(_core, m) {
     }, py::arg("path"), "What a file or durable directory holds, from its headers: kind, durable, version, bytes (and for a directory its identity, snapshot and log LSNs).");
 
     py::class_<HnswIndex> hnsw(m, "HnswIndex", "Approximate nearest-neighbor index (HNSW graph) with metadata.");
-    hnsw.def(py::init([](std::size_t dim, Metric metric, const HnswParams& params, const py::handle& fields, bool strict) {
-             return std::make_unique<HnswIndex>(dim, metric, params, to_schema(fields, strict));
+    hnsw.def(py::init([](std::size_t dim, const py::object& metric, const HnswParams& params, const py::handle& fields, bool strict) {
+             return std::make_unique<HnswIndex>(dim, to_metric(metric), params, to_schema(fields, strict));
          }), py::arg("dim"), py::arg("metric") = Metric::Cosine, py::arg("params") = HnswParams{}, py::arg("schema") = py::none(),
          py::arg("strict") = false)
         .def("_search", [](const HnswIndex& x, const py::handle& query, std::size_t k, std::size_t ef, std::optional<Filter> filter, Strategy strategy,
@@ -1164,8 +1179,8 @@ PYBIND11_MODULE(_core, m) {
 
     // ------------------------------------------------------------ FlatIndex
     py::class_<FlatIndex> flat(m, "FlatIndex", "Exact search (optionally with an inverted file), with metadata.");
-    flat.def(py::init([](std::size_t dim, Metric metric, const py::handle& fields, bool strict, const QuantizationParams& q, const IvfParams& ivf) {
-             return std::make_unique<FlatIndex>(dim, metric, to_schema(fields, strict), q, ivf);
+    flat.def(py::init([](std::size_t dim, const py::object& metric, const py::handle& fields, bool strict, const QuantizationParams& q, const IvfParams& ivf) {
+             return std::make_unique<FlatIndex>(dim, to_metric(metric), to_schema(fields, strict), q, ivf);
          }), py::arg("dim"), py::arg("metric") = Metric::Cosine, py::arg("schema") = py::none(), py::arg("strict") = false,
          py::arg("quantization") = QuantizationParams{}, py::arg("ivf") = IvfParams{})
         .def("_search", [](const FlatIndex& x, const py::handle& query, std::size_t k, std::optional<Filter> filter, const py::handle& modifiers,

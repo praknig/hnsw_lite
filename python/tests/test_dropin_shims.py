@@ -50,6 +50,55 @@ def test_optional_ids_in_index_add():
     assert int(ids[0]) == 0
 
 
+@pytest.mark.parametrize(
+    "name,expected",
+    [
+        ("l2", hl.Metric.L2),
+        ("EUCLIDEAN", hl.Metric.L2),
+        ("cosine", hl.Metric.COSINE),
+        ("ip", hl.Metric.INNER_PRODUCT),
+        ("dot", hl.Metric.INNER_PRODUCT),
+        ("l1", hl.Metric.L1),
+        ("manhattan", hl.Metric.L1),
+        ("hamming", hl.Metric.HAMMING),
+    ],
+)
+def test_string_metrics_on_indexes(name, expected):
+    h = hl.HnswIndex(4, name)
+    assert h.metric == expected
+    f = hl.FlatIndex(4, name)
+    assert f.metric == expected
+
+
+def test_string_metrics_reject_invalid():
+    with pytest.raises(ValueError):
+        hl.HnswIndex(4, "chebyshev")
+    with pytest.raises(TypeError):
+        hl.FlatIndex(4, 12345)
+
+
+def test_migrate_cli_hnswlib_and_mmap(tmp_path):
+    from hnsw_lite_lib import migrate
+    from hnsw_lite_lib.importers import read_hnswlib  # noqa: F401
+
+    real_hnswlib = pytest.importorskip("hnswlib")
+    src = real_hnswlib.Index(space="l2", dim=4)
+    src.init_index(max_elements=10, ef_construction=50, M=8)
+    src.add_items(SMALL_X, np.array([10, 20]))
+    src_path = str(tmp_path / "src.bin")
+    src.save_index(src_path)
+
+    dst_hnsw = str(tmp_path / "out.hnsw")
+    assert migrate.main(["hnswlib", src_path, dst_hnsw, "--space", "l2"]) == 0
+    loaded = hl.HnswIndex.load(dst_hnsw)
+    assert len(loaded) == 2 and int(loaded.search(V0, k=1)[0][0]) == 10
+
+    dst_mmap = str(tmp_path / "out.hnswm")
+    assert migrate.main(["hnswlib", src_path, dst_mmap, "--space", "l2", "--mmap"]) == 0
+    mapped = hl.HnswIndex.open_mmap(dst_mmap)
+    assert len(mapped) == 2 and int(mapped.search(V1, k=1)[0][0]) == 20
+
+
 # ---------------------------------------------------------------- faiss compat
 
 
