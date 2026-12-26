@@ -26,6 +26,9 @@ llama-index = ["llama-index-core>=0.12"]
 test = ["pytest>=7", "pandas>=1.5"]
 test-adapters = ["pytest>=7", "pytest-asyncio>=0.23", "langchain-core>=0.3", "langchain-tests>=0.3", "llama-index-core>=0.12"]
 
+[project.scripts]
+hnsw-lite-migrate = "hnsw_lite_lib.migrate:main"
+
 [tool.scikit-build]
 minimum-version = "0.10"
 wheel.packages = ["python/hnsw_lite_lib"]

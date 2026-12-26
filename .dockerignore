@@ -1,0 +1,17 @@
+.git
+.github
+build*
+bench
+docs
+examples
+fuzz
+python/*
+!python/hnsw_lite_lib/
+python/hnsw_lite_lib/*
+!python/hnsw_lite_lib/__init__.py
+bindings
+tests
+test_package
+*.pyc
+__pycache__
+.pytest_cache

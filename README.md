@@ -1,13 +1,75 @@
 # hnsw-lite
 
 [![CI](https://github.com/praknig/hnsw_lite/actions/workflows/ci.yml/badge.svg)](https://github.com/praknig/hnsw_lite/actions/workflows/ci.yml)
+[![PyPI](https://img.shields.io/pypi/v/hnsw-lite-lib.svg)](https://pypi.org/project/hnsw-lite-lib/)
+[![Python](https://img.shields.io/pypi/pyversions/hnsw-lite-lib.svg)](https://pypi.org/project/hnsw-lite-lib/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
-A small, fast, in-memory **vector search library** in modern C++20.
+A fast, crash-safe **C++20 vector search engine and embedded database** with runtime AVX-512 / AVX2 / ARM NEON dispatch, zero-copy `open_mmap()`, hybrid dense + BM25 + ColBERT search, WAL durability, and bindings for **Python, Rust, Go, and Node.js** — plus modules with the API of 7 popular Python libraries, for trying it on existing code.
 
-Store vectors (for example, text or image embeddings) under your own IDs, optionally with metadata, then find the vectors closest to a query: **exactly** with a Flat index, or **approximately and much faster** with an HNSW graph. Searches can be filtered by metadata, run in batches, or return everything within a distance.
+### Install in one command
 
-hnsw-lite was built from scratch to show how libraries like hnswlib, Faiss and Qdrant work inside, so the code is meant to be read as well as used. It is tested thoroughly: 1,129 tests, at least 99% line and 97% branch coverage (enforced in CI), memory and thread checkers, and CI on Linux, Windows and macOS.
+```bash
+# Python (pre-built wheels for Linux x86_64/ARM64, macOS Apple Silicon, Windows; Python 3.9-3.13)
+pip install hnsw-lite-lib
+
+# Standalone HTTP server via Docker (zero external dependencies, Debian slim image).
+# Reachable from this machine only, and without a key: set HNSW_LITE_API_KEY before opening it to others.
+docker run -p 127.0.0.1:8080:8080 -v hnsw-lite-data:/data ghcr.io/praknig/hnsw-lite:latest
+```
+
+The image, the modules below and `hnsw-lite-migrate` come with the release after 0.4.1. A host directory mounted at `/data` must be writable by user 10001.
+
+### Trying it on existing code
+
+Code that stays within the listed part of each library's API runs by changing its import, with the same distance conventions, shapes and filter semantics:
+
+```python
+from hnsw_lite_lib import hnswlib                      # replaces: import hnswlib
+from hnsw_lite_lib import faiss                        # replaces: import faiss
+from hnsw_lite_lib.annoy import AnnoyIndex             # replaces: from annoy import AnnoyIndex
+from hnsw_lite_lib import voyager                      # replaces: import voyager
+from hnsw_lite_lib.usearch import Index                # replaces: from usearch.index import Index
+from hnsw_lite_lib import chromadb                     # replaces: import chromadb
+from hnsw_lite_lib.qdrant import QdrantClient, models  # replaces: from qdrant_client import QdrantClient, models
+```
+
+| Module | Covers | Does not |
+|---|---|---|
+| `hnswlib` | `Index`, `BFIndex` | pickling |
+| `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index` | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
+| `annoy` | `AnnoyIndex` | |
+| `voyager` | `Index` | its 8-bit storage formats (both become hnsw-lite's SQ8) |
+| `usearch` | `Index` | several vectors a key (`multi=True`), metrics of your own |
+| `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document` | servers, tenants, a default embedding model (pass an `embedding_function`) |
+| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters, `query_points`, `scroll`, `count` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
+
+What is not covered raises an error rather than being ignored. No module reads the files of the library it stands in for: convert those with the commands below. More in [docs/python.md](docs/python.md#coming-from-other-libraries).
+
+Convert existing on-disk indexes in one command:
+
+```bash
+hnsw-lite-migrate hnswlib old.bin out.hnswm --space cosine --mmap
+hnsw-lite-migrate faiss   old.idx out.hnsw  --M 16 --ef-construction 200
+hnsw-lite-migrate chroma  ./chroma_db my_collection ./out_durable_dir
+```
+
+### Verified Benchmarks (`master`, 4 vCPU Intel Xeon AVX-512)
+
+| Workload | `hnsw-lite` | Closest Competitors |
+|---|---:|---|
+| **SIFT-1M** (1M × 128d, L2, `R@10=0.952`) | **94.6s build · 0.25 ms `open_mmap` · 4,559 1T / 18,712 4T QPS** | `faiss HNSWFlat`: 164.3s / 2,807 1T · `hnswlib`: 139.7s / 2,595 1T · `voyager`: 186.0s / 1,809 1T · `usearch`: 236.4s / 1,194 1T |
+| **GloVe-1.18M** (1.18M × 100d, Cosine, Lean) | **692 MB RAM · 566 MB disk · 2,158 1T / 9,107 4T QPS** | `hnswlib`: 735 MB / 1,781 1T · `faiss`: 1,108 MB / 1,460 1T · `voyager`: 754 MB / 774 1T · `usearch`: 775 MB / 564 1T |
+| **Fashion-MNIST-784 Filtered** (10% / 1%) | **701 QPS (`R@10=0.999`) / 3,263 QPS (`R@10=1.000`)** | `LanceDB`: 198 / 202 QPS · `ChromaDB`: 18 / 23 QPS · `qdrant-client` in its local mode (Python, brute force; not the Qdrant server): 0.31 / 0.34 QPS |
+| **Concurrent Read Scaling** (200K × 128d, 4T) | **18,360 QPS (`p99 = 0.50 ms`, 0 errors)** | `hnswlib`: 15,582 · `faiss`: 11,458 · `annoy`: 6,138 · `voyager`: 1,976 · `usearch`: 1,206 |
+| **Mixed Read/Write Load** (6R + 2W, 5s) | **4,464 R-QPS (`p99 = 7.5 ms`) · 789 W/s** (native RW lock) | `hnswlib + Lock`: 603 R-QPS (`p99 = 291 ms`) · `usearch + Lock`: 543 R-QPS (`p99 = 430 ms`) |
+| **Live HTTP (`hnsw-lite serve`)** (50K × 128d) | **15,926 req/s @ 32c (`p99 = 4.2 ms`, 0.0 MB RSS drift)** | Zero-dependency C++20 binary (64.1 MB RSS steady across 160K requests) |
+| **Corruption & Durability Red-Team** | **2,184/2,184** bitflips/truncations & **9/9** forged-CRC attacks rejected; **80/80** WAL crash recoveries clean | Verified under ASan + UBSan + LSan with 0 crashes, 0 UB, 0 leaks (≥99% line / ≥97% branch coverage in CI) |
+
+Not in this table, and faster in some of these workloads: in a separate run at 95% recall on 4 cores, Intel's SVS (Vamana) answered 10% more single queries on SIFT-1M (8,561 against 7,769 per second; in batches hnsw-lite led, 27,287 to 23,406), and on GloVe ScaNN led clearly (888 against 616 single, 8,349 against 1,707 in batches).
+
+![SIFT-1M Search Pareto Frontier](docs/images/sift1m_pareto.png)
+![Concurrent Read Scaling, Mixed Read/Write Contention & HTTP Server Load](docs/images/load_testing.png)
 
 ## Features
 
@@ -39,7 +101,7 @@ hnsw-lite was built from scratch to show how libraries like hnswlib, Faiss and Q
 - **Compression (SQ8, binary, PQ, half precision) and Matryoshka truncation:** one byte, four, two or one bits per dimension, one byte per part of the vector (PQ), or two bytes per dimension (float16 and bfloat16, which halve vector memory with almost no recall lost), searched with codes and re-ranked at full precision; or index only the first dimensions of embeddings trained for it; optionally keep only the codes (about a quarter of the memory) (more codecs and index types are [planned](docs/compression-and-index-types-plan.md)).
 - **Faceted search:** counts by field ("120 in English, 40 in French") over everything, a filter's matches or a search's top hits: top values, numeric range buckets, distinct counts. Payload indexes keep posting lists, so selective filters and facets read only matching documents (measured: up to 1,532× faster on 300,000 documents)
 - **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it; `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
-- **Drop-in for hnswlib:** `from hnsw_lite_lib import hnswlib` runs hnswlib code unchanged (identical exact results, the same neighbors, errors and conventions, checked against hnswlib itself)
+- **The API of 7 Python libraries:** `from hnsw_lite_lib import hnswlib, faiss, annoy, voyager, usearch, chromadb, qdrant` has the core of hnswlib, Faiss, Annoy, Voyager, USearch, local ChromaDB and local Qdrant ([what is covered](#trying-it-on-existing-code)), tested against each library itself
 - **Data in and out:** Arrow and Parquet (streamed), and importers from hnswlib files, FAISS indexes and Chroma collections
 - **Reranking:** a cross-encoder (or any model) re-scores the best candidates
 - **Group-by and recommendations:** the best documents rather than ten chunks of one, each group filled from its own members (fast even when a document's chunks are scattered); "more like these, less like those" from example documents

@@ -329,17 +329,40 @@ def _changes(md: Mapping[str, Any]) -> dict:
 
 # ---------------------------------------------------------------- indexes
 
-def _index_add(self, ids, vectors, metadata=None, threads: int = 0) -> None:
+def _free_ids(index, n: int) -> np.ndarray:
+    """`n` consecutive IDs the index does not hold, from its size on: after removals, or with
+    IDs chosen by the caller, the size itself may be taken."""
+    start = i = len(index)
+    while i < start + n:
+        if i in index:
+            start = i + 1
+        i += 1
+    return np.arange(start, start + n, dtype=np.uint64)
+
+
+def _index_add(self, ids, vectors=None, metadata=None, threads: int = 0) -> Optional[np.ndarray]:
     """Adds one vector (an int id and a 1-D vector) or many (ids and a 2-D array).
+    When ``vectors`` is omitted, ``ids`` is taken as the vectors, which get consecutive free
+    IDs (0, 1, 2, ... in an index filled this way); these are returned.
     Everything is checked first: on any error nothing is added."""
-    vectors = np.asarray(vectors, dtype=np.float32)
-    if np.isscalar(ids) or isinstance(ids, (np.integer,)):
-        ids = [_id(ids)]
-        if metadata is not None and isinstance(metadata, Mapping):
+    assigned = None
+    if vectors is None:
+        vectors = np.asarray(ids, dtype=np.float32)
+        if vectors.ndim not in (1, 2):
+            raise ValueError(f"vectors: expected a 1-D or 2-D array, got {vectors.ndim}-D")
+        if vectors.ndim == 1 and isinstance(metadata, Mapping):
             metadata = [metadata]
+        assigned = ids = _free_ids(self, 1 if vectors.ndim == 1 else vectors.shape[0])
+    else:
+        vectors = np.asarray(vectors, dtype=np.float32)
+        if np.isscalar(ids) or isinstance(ids, (np.integer,)):
+            ids = [_id(ids)]
+            if metadata is not None and isinstance(metadata, Mapping):
+                metadata = [metadata]
     if metadata is not None:
         metadata = [_clean(m) for m in metadata]
     self._add(_ids(ids), vectors, metadata, threads)
+    return assigned
 
 
 HnswIndex.add = _index_add
