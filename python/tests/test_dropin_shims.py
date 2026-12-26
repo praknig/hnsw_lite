@@ -110,14 +110,14 @@ def test_faiss_flat_and_distances():
     assert D.shape == (1, 3) and I.shape == (1, 3)
     assert I[0].tolist() == [0, 1, -1]
     np.testing.assert_allclose(D[0, :2], [20.0, 26.0], rtol=1e-5)
-    assert math.isinf(D[0, 2]) and D[0, 2] > 0
+    assert D[0, 2] == np.finfo(np.float32).max
 
     idx_ip = hl_faiss.IndexFlatIP(4)
     idx_ip.add(SMALL_X)
     D_ip, I_ip = idx_ip.search(SMALL_Q, 3)
     assert I_ip[0].tolist() == [0, 1, -1]
     np.testing.assert_allclose(D_ip[0, :2], [3.0, 0.0], rtol=1e-5)
-    assert math.isinf(D_ip[0, 2]) and D_ip[0, 2] < 0
+    assert D_ip[0, 2] == -np.finfo(np.float32).max
 
     lims, Dr, Ir = idx_l2.range_search(SMALL_Q, 21.0)
     assert lims.tolist() == [0, 1] and Ir.tolist() == [0]

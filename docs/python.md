@@ -15,6 +15,7 @@ hnsw-lite's Python package: `pip install hnsw-lite-lib`, then `import hnsw_lite_
 - [HnswIndex and FlatIndex](#hnswindex-and-flatindex)
 - [MultiVectorIndex](#multivectorindex)
 - [Coming from hnswlib](#coming-from-hnswlib)
+- [Coming from other libraries](#coming-from-other-libraries)
 - [Arrow, Parquet and importers](#arrow-parquet-and-importers)
 - [Filters](#filters)
 - [How Python values are converted](#how-python-values-are-converted)
@@ -358,6 +359,35 @@ What differs, on purpose:
 - **Not provided**: pickling, `index_file_size`, and hnswlib's graph internals.
 
 Kept on purpose, so switching changes no numbers: hnswlib's `BFIndex` with "cosine" normalizes stored vectors but not the query, so its distances are `1 - |q| cos`; the ranking is cosine's. This module returns the same. Under the hood every hnsw_lite feature remains available through `HnswIndex` and `Collection`.
+
+## Coming from other libraries
+
+`faiss`, `annoy`, `voyager`, `usearch`, `chromadb` and `qdrant` in `hnsw_lite_lib` have the core of those libraries' APIs:
+
+| Module | Covers | Does not |
+|---|---|---|
+| `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index` | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
+| `annoy` | `AnnoyIndex` | |
+| `voyager` | `Index` | its 8-bit storage formats (both become hnsw-lite's SQ8) |
+| `usearch` | `Index` | several vectors a key (`multi=True`), metrics of your own |
+| `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document` | servers, tenants, a default embedding model (pass an `embedding_function`) |
+| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters, `query_points`, `scroll`, `count` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
+
+What is not covered raises an error rather than being ignored; so does opening a directory or file written by the library itself. `test_dropin_fixes.py` runs random operations and filters through each module and the real library side by side.
+
+`chromadb` and `qdrant` keep each collection in a directory of its own inside the path given:
+
+- **A change is applied whole or not at all**: a batch with one wrong vector, a full disk or a killed process leaves the collection as it was before the change, or with all of it.
+- **Every change writes the whole collection** (0.1 s at 20,000 documents of 64 dimensions), so add documents in large batches. For steady small writes use [`Collection`](#collection), which appends to a log.
+- **One process at a time** may write to a directory.
+- **One key may hold different types** in different documents, and payloads for `qdrant` may be nested (`"user.name"`, `"items[].price"` in filters). A range over lists or over integers beyond 2^53 is checked document by document.
+
+Where the results are not the same as the real library's:
+
+- `chromadb` compares a fraction as it is: `{"$lt": 2.5}` matches 2. ChromaDB 1.5.9 cuts the bound to 2 when the stored number is an integer.
+- `qdrant` accepts any string as a point's id, not only UUIDs.
+- `faiss`: `remove_ids` also works on HNSW indexes, which keep the other ids.
+- Approximate searches build another graph, so they can miss other neighbors.
 
 ## Arrow, Parquet and importers
 

@@ -1,7 +1,7 @@
-"""A drop-in for Spotify Voyager's Python API, backed by hnsw_lite.
+"""Voyager's Python API on top of hnsw_lite.
 
-Change ``import voyager`` to ``from hnsw_lite_lib import voyager`` to run existing
-Voyager code on top of hnsw_lite with faster builds, faster queries, and no peak-RSS spike.
+``from hnsw_lite_lib import voyager`` in place of ``import voyager``. Files have a format of
+their own: Voyager's cannot be loaded, nor these by Voyager.
 
 Distance & dtype conventions match Voyager 2.2:
 * ``Space.Euclidean``: squared L2 distance.
@@ -127,8 +127,8 @@ class Index:
         if item_id in self._live:
             self._index.update(item_id, vec)
         else:
-            self._deleted.pop(item_id, None)
             self._index.add(item_id, vec)
+            self._deleted.pop(item_id, None)
             self._live.add(item_id)
         self.max_elements = max(self.max_elements, len(self._live))
         return item_id
@@ -158,11 +158,13 @@ class Index:
         # Separate brand-new IDs (fast parallel batch add) from updates.
         fresh_mask = np.array([int(i) not in self._live for i in id_arr], dtype=bool)
         if np.all(fresh_mask):
+            self._index.add(id_arr, np.ascontiguousarray(arr), threads=threads)
             for i in id_arr:
                 self._deleted.pop(int(i), None)
-            self._index.add(id_arr, np.ascontiguousarray(arr), threads=threads)
             self._live.update(int(i) for i in id_arr)
         else:
+            if not np.isfinite(arr).all():  # checked for all of them before the first is stored
+                raise ValueError("vectors must not contain NaN or infinity")
             for row, i in enumerate(id_arr):
                 self.add_item(arr[row], id=int(i))
         self.max_elements = max(self.max_elements, len(self._live))

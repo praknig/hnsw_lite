@@ -1,34 +1,42 @@
-"""A drop-in for Qdrant's local Python client API, backed by hnsw_lite.
+"""Qdrant's local Python client API on top of hnsw_lite.
 
-Change ``from qdrant_client import QdrantClient, models`` to
-``from hnsw_lite_lib.qdrant import QdrantClient, models`` to run local ``:memory:`` or
-on-disk ``QdrantClient(path=...)`` code on top of hnsw_lite's C++20 SIMD HNSW graph
-instead of Qdrant's Python brute-force local mode (up to 2,000x faster unfiltered and
-10,000x faster filtered search).
+``from hnsw_lite_lib.qdrant import QdrantClient, models`` in place of
+``from qdrant_client import QdrantClient, models`` runs code that uses
+``QdrantClient(":memory:")`` or ``QdrantClient(path=...)`` with one unnamed vector a point.
+Qdrant's own local mode is written in Python and compares every vector; this one searches a graph.
 
-Score conventions match Qdrant 1.x:
-* ``Distance.COSINE``: cosine similarity ``cos`` (higher is better, ``1 - dist``).
-* ``Distance.DOT``: positive dot product ``+dot`` (higher is better, ``-dist``).
-* ``Distance.EUCLID``: Euclidean distance ``sqrt(sq_l2)`` (lower is better).
-* ``Distance.MANHATTAN``: L1 distance (lower is better).
+Scores are Qdrant's: cosine similarity and dot product (higher is better), Euclidean and
+Manhattan distance (lower is better).
+
+What differs:
+
+* There is no server: ``url=``, ``host=`` and an address raise ``NotImplementedError``. Data is
+  never kept in memory unless ``":memory:"`` was asked for.
+* A directory written by qdrant-client itself is refused, not opened.
+* Named, sparse and multiple vectors, prefetch and fusion raise ``NotImplementedError``.
+* Every change to a collection on disk writes the whole collection, so upsert in large
+  batches. For steady small writes use ``hnsw_lite_lib.Collection``, which has a log.
+* One process at a time may write to a directory.
 """
 
 from __future__ import annotations
 
+import copy
 import dataclasses
 import enum
-import json
 import math
 import os
-import shutil
+import re
 import types
+import uuid
 from pathlib import Path
 from typing import Any, Mapping, Optional, Sequence, Union
 
 import numpy as np
 
 from . import Filter as _HlFilter
-from . import HnswIndex, HnswParams, Metric, OriginalsKind
+from . import Metric
+from ._docstore import DocStore, all_of, any_of, new_directory, plain, stores
 
 __all__ = [
     "Distance",
@@ -47,6 +55,7 @@ __all__ = [
     "Filter",
     "PointIdsList",
     "FilterSelector",
+    "SearchParams",
     "models",
     "QdrantClient",
 ]
@@ -184,6 +193,12 @@ class FilterSelector:
     filter: Filter
 
 
+@dataclasses.dataclass
+class SearchParams:
+    hnsw_ef: Optional[int] = None
+    exact: bool = False
+
+
 models = types.SimpleNamespace(
     Distance=Distance,
     VectorParams=VectorParams,
@@ -201,170 +216,102 @@ models = types.SimpleNamespace(
     Filter=Filter,
     PointIdsList=PointIdsList,
     FilterSelector=FilterSelector,
+    SearchParams=SearchParams,
 )
 
 
-def _compile_condition(cond) -> _HlFilter:
+def _key(path: Any) -> str:
+    path = str(path)
+    if re.search(r"\[\d+\]", path):
+        raise NotImplementedError(f"filter on {path!r}: elements of a list by position are not supported")
+    return path
+
+
+def _compile_condition(store: DocStore, cond: Any) -> _HlFilter:
     if isinstance(cond, Filter):
-        f = _compile_filter(cond)
-        return f if f is not None else _HlFilter.all()
+        return _compile(store, cond)
     if not isinstance(cond, FieldCondition):
         raise TypeError(f"Unsupported condition type: {type(cond).__name__}")
-    key = str(cond.key)
-    parts: list[_HlFilter] = []
-    if cond.match is not None:
-        if isinstance(cond.match, MatchValue):
-            parts.append(_HlFilter.eq(key, cond.match.value))
-        elif isinstance(cond.match, MatchAny):
-            parts.append(_HlFilter.in_(key, list(cond.match.any)))
-        else:
-            raise TypeError(f"Unsupported match type: {type(cond.match).__name__}")
+    key, parts = _key(cond.key), []
+    wanted = [cond.match.value] if isinstance(cond.match, MatchValue) else list(cond.match.any) if isinstance(cond.match, MatchAny) else []
+    if any(isinstance(v, (float, np.floating)) for v in wanted):
+        raise TypeError(f"filter on {key!r}: a match takes integers, strings and booleans; use models.Range for floats")
+    if isinstance(cond.match, MatchValue):
+        parts.append(store.equals(key, plain(cond.match.value, "match"), lists=True))
+    elif isinstance(cond.match, MatchAny):
+        parts.append(store.one_of(key, plain(list(cond.match.any), "match"), lists=True))
+    elif cond.match is not None:
+        raise TypeError(f"Unsupported match type: {type(cond.match).__name__}")
     if cond.range is not None:
         r = cond.range
-        if r.gt is not None:
-            parts.append(_HlFilter.gt(key, r.gt))
-        if r.gte is not None:
-            parts.append(_HlFilter.ge(key, r.gte))
-        if r.lt is not None:
-            parts.append(_HlFilter.lt(key, r.lt))
-        if r.lte is not None:
-            parts.append(_HlFilter.le(key, r.lte))
+        parts.append(store.between(key, True, gt=r.gt, gte=r.gte, lt=r.lt, lte=r.lte))
     if not parts:
-        return _HlFilter.exists(key)
-    out = parts[0]
-    for p in parts[1:]:
-        out = out & p
-    return out
+        raise ValueError(f"filter on {key!r}: a condition needs match or range")
+    return all_of(parts)
 
 
-def _compile_filter(flt: Optional[Filter]) -> Optional[_HlFilter]:
+def _compile(store: DocStore, flt: Optional[Filter]) -> _HlFilter:
+    """An hnsw_lite filter; one without conditions matches everything, as in Qdrant."""
     if flt is None:
-        return None
+        return _HlFilter.all()
     if not isinstance(flt, Filter):
         raise TypeError(f"Expected models.Filter or None, got {type(flt).__name__}")
-    parts: list[_HlFilter] = []
-    if flt.must:
-        must_list = flt.must if isinstance(flt.must, (list, tuple)) else [flt.must]
-        for c in must_list:
-            parts.append(_compile_condition(c))
+
+    def each(conditions) -> list:
+        if not conditions:
+            return []
+        return [_compile_condition(store, c) for c in (conditions if isinstance(conditions, (list, tuple)) else [conditions])]
+
+    parts = each(flt.must) + [~f for f in each(flt.must_not)]
     if flt.should:
-        should_list = flt.should if isinstance(flt.should, (list, tuple)) else [flt.should]
-        s_parts = [_compile_condition(c) for c in should_list]
-        if s_parts:
-            cur = s_parts[0]
-            for sp in s_parts[1:]:
-                cur = cur | sp
-            parts.append(cur)
-    if flt.must_not:
-        mn_list = flt.must_not if isinstance(flt.must_not, (list, tuple)) else [flt.must_not]
-        for c in mn_list:
-            parts.append(~_compile_condition(c))
-    if not parts:
-        return None
-    out = parts[0]
-    for p in parts[1:]:
-        out = out & p
-    return out
+        parts.append(any_of(each(flt.should)))
+    return all_of(parts) if parts else _HlFilter.all()
 
 
-def _key_tag(pid: Union[int, str]) -> str:
-    return f"i:{pid}" if isinstance(pid, int) and not isinstance(pid, bool) else f"s:{pid}"
+def _tag(pid: Union[int, str, uuid.UUID]) -> str:
+    """A point's key in the store: 1 and "1" are different points."""
+    if isinstance(pid, (int, np.integer)) and not isinstance(pid, bool) and pid >= 0:
+        return f"i:{int(pid)}"
+    if isinstance(pid, (str, uuid.UUID)):
+        return f"s:{pid}"
+    raise ValueError(f"a point's id is an unsigned integer or a string, not {pid!r}")
 
 
-def _untag_key(tag: str) -> Union[int, str]:
+def _untag(tag: str) -> Union[int, str]:
     return int(tag[2:]) if tag.startswith("i:") else tag[2:]
 
 
-class _QdrantCollection:
-    def __init__(self, name: str, params: VectorParams, persist_dir: Optional[Path] = None):
-        self.name = name
-        self.params = params
-        self._persist_dir = persist_dir
-        self._metric = _DIST_TO_METRIC[params.distance]
-        self._next_internal: int = 0
-        self._tag_to_int: dict[str, int] = {}
-        self._int_to_tag: dict[int, str] = {}
-        self._payloads: dict[str, dict[str, Any]] = {}
-        self._indexed_fields: set[str] = set()
+def _refuse(what: str, options: Mapping[str, Any], harmless: Sequence[str] = ()) -> None:
+    """Options that would change the result must not be ignored silently."""
+    unknown = sorted(k for k, v in options.items() if v is not None and k not in harmless)
+    if unknown:
+        raise NotImplementedError(f"{what}: hnsw-lite does not support {', '.join(unknown)}")
 
-        hparams = HnswParams()
-        hparams.M = 16
-        hparams.ef_construction = 200
-        if self._metric == Metric.COSINE:
-            hparams.quantization.originals = OriginalsKind.EXACT
-        self._index = HnswIndex(params.size, self._metric, hparams)
 
-        if self._persist_dir is not None:
-            self._persist_dir.mkdir(parents=True, exist_ok=True)
-            self._save()
-
-    def _save(self) -> None:
-        if self._persist_dir is None:
-            return
-        tmp_idx = self._persist_dir / "index.hnsw.tmp"
-        self._index.save(str(tmp_idx))
-        tmp_idx.replace(self._persist_dir / "index.hnsw")
-        meta = {
-            "name": self.name,
-            "size": self.params.size,
-            "distance": self.params.distance.value,
-            "next_internal": self._next_internal,
-            "tag_to_int": self._tag_to_int,
-            "payloads": self._payloads,
-            "indexed_fields": sorted(self._indexed_fields),
-        }
-        tmp_meta = self._persist_dir / "qdrant_state.json.tmp"
-        tmp_meta.write_text(json.dumps(meta))
-        tmp_meta.replace(self._persist_dir / "qdrant_state.json")
-
-    @classmethod
-    def load(cls, persist_dir: Path) -> "_QdrantCollection":
-        meta = json.loads((persist_dir / "qdrant_state.json").read_text())
-        inst = cls.__new__(cls)
-        inst.name = meta["name"]
-        inst.params = VectorParams(size=meta["size"], distance=meta["distance"])
-        inst._persist_dir = persist_dir
-        inst._metric = _DIST_TO_METRIC[inst.params.distance]
-        inst._next_internal = int(meta["next_internal"])
-        inst._tag_to_int = {str(k): int(v) for k, v in meta["tag_to_int"].items()}
-        inst._int_to_tag = {int(v): str(k) for k, v in inst._tag_to_int.items()}
-        inst._payloads = dict(meta["payloads"])
-        inst._indexed_fields = set(meta.get("indexed_fields", []))
-        inst._index = HnswIndex.load(str(persist_dir / "index.hnsw"))
-        return inst
-
-    def _maybe_index_fields(self, payloads: list[dict[str, Any]]) -> None:
-        for p in payloads:
-            for k, v in p.items():
-                if k in self._indexed_fields:
-                    continue
-                if isinstance(v, (str, bool)):
-                    try:
-                        self._index.create_payload_index(k)
-                        self._indexed_fields.add(k)
-                    except Exception:
-                        pass
+_IGNORED = ("timeout", "consistency", "shard_key_selector", "ordering")
+_TUNING = ("hnsw_config", "optimizers_config", "wal_config", "on_disk_payload", "shard_number", "replication_factor",
+           "write_consistency_factor", "timeout", "quantization_config")
 
 
 class QdrantClient:
-    def __init__(self, location: Optional[str] = ":memory:", path: Optional[str] = None, **kwargs):
-        if path is not None:
-            self._root: Optional[Path] = Path(os.fspath(path))
-        elif location is not None and location != ":memory:":
-            self._root = Path(os.fspath(location))
-        else:
-            self._root = None
-
-        self._collections: dict[str, _QdrantCollection] = {}
+    def __init__(self, location: Optional[str] = None, url: Optional[str] = None, port: Optional[int] = None, *, host: Optional[str] = None,
+                 path: Optional[Any] = None, **options: Any):
+        if path is None and location != ":memory:":
+            raise NotImplementedError("hnsw_lite_lib.qdrant runs inside your process and cannot connect to a Qdrant server: use "
+                                      "QdrantClient(path=...) or QdrantClient(':memory:'), or the qdrant-client package for a server")
+        if sum(x is not None for x in (location, url, host, path)) > 1:
+            raise ValueError("Only one of <location>, <url>, <host> or <path> should be specified.")
+        self._root: Optional[Path] = None if path is None else Path(os.fspath(path))
+        self._collections: dict[str, DocStore] = {}
         if self._root is not None:
+            if (self._root / "meta.json").exists() and (self._root / "collection").exists():
+                raise ValueError(f"{self._root} was written by qdrant-client, whose files hnsw-lite does not read; give another path")
             self._root.mkdir(parents=True, exist_ok=True)
-            for child in sorted(self._root.iterdir()):
-                if child.is_dir() and (child / "qdrant_state.json").is_file():
-                    col = _QdrantCollection.load(child)
-                    self._collections[col.name] = col
+            for store in stores(self._root, "qdrant"):
+                self._collections[store.settings["name"]] = store
 
-    def close(self) -> None:
-        pass
+    def close(self, **kwargs: Any) -> None:
+        pass  # every change is on disk when it returns
 
     def __enter__(self) -> "QdrantClient":
         return self
@@ -372,10 +319,16 @@ class QdrantClient:
     def __exit__(self, *args) -> None:
         self.close()
 
-    def _get(self, collection_name: str) -> _QdrantCollection:
+    def _get(self, collection_name: str) -> DocStore:
         if collection_name not in self._collections:
             raise ValueError(f"Collection {collection_name!r} not found")
         return self._collections[collection_name]
+
+    @staticmethod
+    def _distance(store: DocStore) -> Distance:
+        return Distance(store.settings["distance"])
+
+    # ------------------------------------------------------------ collections
 
     def collection_exists(self, collection_name: str) -> bool:
         return collection_name in self._collections
@@ -383,249 +336,147 @@ class QdrantClient:
     def get_collections(self) -> CollectionsResponse:
         return CollectionsResponse(collections=[CollectionDescription(name=n) for n in sorted(self._collections)])
 
-    def create_collection(self, collection_name: str, vectors_config: VectorParams, **kwargs) -> bool:
+    def create_collection(self, collection_name: str, vectors_config: VectorParams, **options: Any) -> bool:
+        if not isinstance(collection_name, str) or collection_name in ("", ".", "..") or re.search(r'[<>:"/\\|?*\x00-\x1f]', collection_name):
+            raise ValueError(f"Not a collection name: {collection_name!r}")
         if collection_name in self._collections:
             raise ValueError(f"Collection {collection_name!r} already exists")
-        if isinstance(vectors_config, Mapping):
-            raise ValueError("Named multi-vector configs are not supported in QdrantClient compat; pass VectorParams")
-        pdir = (self._root / collection_name) if self._root is not None else None
-        self._collections[collection_name] = _QdrantCollection(collection_name, vectors_config, persist_dir=pdir)
+        if not isinstance(vectors_config, VectorParams):
+            raise NotImplementedError("hnsw_lite_lib.qdrant keeps one unnamed vector a point: pass models.VectorParams")
+        _refuse("create_collection", options, _TUNING)
+        settings = {"kind": "qdrant", "name": collection_name, "distance": vectors_config.distance.value}
+        self._collections[collection_name] = DocStore(settings, _DIST_TO_METRIC[vectors_config.distance], vectors_config.size, nested=True,
+                                                      directory=new_directory(self._root))
         return True
 
-    def recreate_collection(self, collection_name: str, vectors_config: VectorParams, **kwargs) -> bool:
-        if collection_name in self._collections:
-            self.delete_collection(collection_name)
-        return self.create_collection(collection_name, vectors_config, **kwargs)
+    def recreate_collection(self, collection_name: str, vectors_config: VectorParams, **options: Any) -> bool:
+        self.delete_collection(collection_name)
+        return self.create_collection(collection_name, vectors_config, **options)
 
-    def delete_collection(self, collection_name: str, **kwargs) -> bool:
+    def delete_collection(self, collection_name: str, **options: Any) -> bool:
         if collection_name not in self._collections:
             return False
-        self._collections.pop(collection_name)
-        if self._root is not None and (self._root / collection_name).exists():
-            shutil.rmtree(self._root / collection_name)
+        self._collections[collection_name].destroy()
+        del self._collections[collection_name]
         return True
 
-    def upsert(self, collection_name: str, points: Sequence[Union[PointStruct, Mapping[str, Any]]], wait: bool = True):
-        col = self._get(collection_name)
-        new_ids = []
-        new_vecs = []
-        new_payloads = []
-        for pt in points:
-            if isinstance(pt, Mapping):
-                pid = pt["id"]
-                vec = np.asarray(pt["vector"], dtype=np.float32)
-                payload = dict(pt["payload"]) if pt.get("payload") else {}
-            else:
-                pid = pt.id
-                vec = np.asarray(pt.vector, dtype=np.float32)
-                payload = dict(pt.payload) if pt.payload else {}
-            if vec.ndim != 1 or vec.shape[0] != col.params.size:
-                raise ValueError(f"Vector dim {vec.shape} does not match collection size {col.params.size}")
-            tag = _key_tag(pid)
-            if tag in col._tag_to_int:
-                iid = col._tag_to_int[tag]
-                col._index.update(iid, vec)
-                col._index.set_metadata(iid, payload)
-                col._payloads[tag] = payload
-            else:
-                iid = col._next_internal
-                col._next_internal += 1
-                col._tag_to_int[tag] = iid
-                col._int_to_tag[iid] = tag
-                col._payloads[tag] = payload
-                new_ids.append(iid)
-                new_vecs.append(vec)
-                new_payloads.append(payload)
-        if new_ids:
-            col._index.add(
-                np.asarray(new_ids, dtype=np.uint64),
-                np.ascontiguousarray(np.stack(new_vecs, axis=0)),
-                new_payloads,
-            )
-            col._maybe_index_fields(new_payloads)
-        col._save()
+    # ------------------------------------------------------------ changes
+
+    def upsert(self, collection_name: str, points: Sequence[Union[PointStruct, Mapping[str, Any]]], wait: bool = True, **options: Any):
+        """Adds or replaces points; of points with the same id the last counts. If one is
+        wrong, none is stored."""
+        _refuse("upsert", options, _IGNORED)
+        changes = {}
+        for p in points:
+            pid, vector, payload = (p["id"], p["vector"], p.get("payload")) if isinstance(p, Mapping) else (p.id, p.vector, p.payload)
+            if vector is None or isinstance(vector, Mapping):
+                raise ValueError(f"point {pid!r} needs one unnamed vector")
+            changes[_tag(pid)] = (vector, dict(payload or {}), None)
+        self._get(collection_name).apply(changes)
         return {"status": "completed"}
 
-    def query_points(
-        self,
-        collection_name: str,
-        query: Sequence[float],
-        query_filter: Optional[Filter] = None,
-        limit: int = 10,
-        offset: int = 0,
-        with_payload: bool = True,
-        with_vectors: bool = False,
-        score_threshold: Optional[float] = None,
-        **kwargs,
-    ) -> QueryResponse:
-        col = self._get(collection_name)
-        n_total = len(col._index)
-        k_need = int(limit) + int(offset)
-        if n_total == 0 or int(limit) <= 0:
-            return QueryResponse(points=[])
+    @staticmethod
+    def _selected(store: DocStore, selector: Any) -> list:
+        """The keys of the stored points a selector means."""
+        if isinstance(selector, FilterSelector):
+            selector = selector.filter
+        if isinstance(selector, Filter):
+            return store.where(_compile(store, selector))
+        ids = selector.points if isinstance(selector, PointIdsList) else [selector] if isinstance(selector, (int, str)) else selector
+        return [t for t in dict.fromkeys(_tag(i) for i in ids) if t in store]
+
+    def delete(self, collection_name: str, points_selector: Any, wait: bool = True, **options: Any):
+        _refuse("delete", options, _IGNORED)
+        store = self._get(collection_name)
+        with store._lock:
+            store.remove(self._selected(store, points_selector))
+        return {"status": "completed"}
+
+    def _change_payloads(self, collection_name: str, points: Any, change) -> dict:
+        store = self._get(collection_name)
+        if isinstance(points, PointIdsList):
+            points = points.points
+        with store._lock:
+            if not isinstance(points, (Filter, FilterSelector)):  # chosen by id: each must be there
+                points = [points] if isinstance(points, (int, str)) else list(points)
+                missing = [i for i in points if _tag(i) not in store]
+                if missing:
+                    raise KeyError(f"no point {missing[0]!r} in collection {collection_name!r}")
+            store.apply({t: (None, change(store.records[t]["payload"]), None) for t in self._selected(store, points)})
+        return {"status": "completed"}
+
+    def set_payload(self, collection_name: str, payload: Mapping[str, Any], points: Any, wait: bool = True, **options: Any):
+        _refuse("set_payload", options, _IGNORED)
+        return self._change_payloads(collection_name, points, lambda old: {**old, **payload})
+
+    def delete_payload(self, collection_name: str, keys: Sequence[str], points: Any, wait: bool = True, **options: Any):
+        _refuse("delete_payload", options, _IGNORED)
+        return self._change_payloads(collection_name, points, lambda old: {k: v for k, v in old.items() if k not in keys})
+
+    # ------------------------------------------------------------ reading
+
+    @staticmethod
+    def _shown(store: DocStore, tag: str, with_payload: Any, with_vectors: Any) -> dict:
+        payload = None
+        if with_payload is None or isinstance(with_payload, (bool, list, tuple)):
+            if with_payload:
+                payload = copy.deepcopy(store.records[tag]["payload"])
+                if with_payload is not True:
+                    payload = {k: v for k, v in payload.items() if k in with_payload}
+        else:
+            raise NotImplementedError("with_payload takes True, False or a list of keys")
+        if not isinstance(with_vectors, (bool, type(None))):
+            raise NotImplementedError("with_vectors takes True or False: vectors have no names here")
+        return {"id": _untag(tag), "payload": payload, "vector": store.vector(tag) if with_vectors else None}
+
+    def query_points(self, collection_name: str, query: Sequence[float], query_filter: Optional[Filter] = None, limit: int = 10, offset: Optional[int] = 0,
+                     with_payload: Any = True, with_vectors: Any = False, score_threshold: Optional[float] = None,
+                     search_params: Optional[Any] = None, **options: Any) -> QueryResponse:
+        _refuse("query_points", options, _IGNORED)
+        store = self._get(collection_name)
         q = np.asarray(query, dtype=np.float32)
-        if q.ndim != 1 or q.shape[0] != col.params.size:
-            raise ValueError(f"Query dim {q.shape} does not match collection size {col.params.size}")
-        hl_f = _compile_filter(query_filter)
-        ef = max(128, k_need * 2)
-        ids, dists = col._index.search(q, k=min(k_need, n_total), ef=ef, filter=hl_f)
+        if q.shape != (store.dim,):
+            raise ValueError(f"expected a query vector of dimension {store.dim}, got shape {q.shape}")
+        start, need = int(offset or 0), int(limit) + int(offset or 0)
+        distance = self._distance(store)
+        with store._lock:
+            flt = None if query_filter is None else _compile(store, query_filter)
+            ef = getattr(search_params, "hnsw_ef", None) or max(128, need * 2)
+            hits = store.search(q, need, ef, flt, exact=bool(getattr(search_params, "exact", False)))
+            scored = [(tag, _to_qdrant_score(distance, d)) for tag, d in hits]
+            if score_threshold is not None:
+                scored = [(tag, s) for tag, s in scored if _passes_threshold(distance, s, float(score_threshold))]
+            return QueryResponse(points=[ScoredPoint(score=s, **self._shown(store, tag, with_payload, with_vectors)) for tag, s in scored[start:need]])
 
-        out: list[ScoredPoint] = []
-        for iid, d in zip(ids, dists):
-            score = _to_qdrant_score(col.params.distance, float(d))
-            if score_threshold is not None and not _passes_threshold(col.params.distance, score, float(score_threshold)):
-                continue
-            tag = col._int_to_tag[int(iid)]
-            pid = _untag_key(tag)
-            payload = dict(col._payloads.get(tag, {})) if with_payload else None
-            vec = np.asarray(col._index.get_vector(int(iid)), dtype=np.float32).tolist() if with_vectors else None
-            out.append(ScoredPoint(id=pid, score=score, payload=payload, vector=vec))
+    def search(self, collection_name: str, query_vector: Sequence[float], query_filter: Optional[Filter] = None, limit: int = 10, **options: Any) -> list[ScoredPoint]:
+        return self.query_points(collection_name, query_vector, query_filter, limit, **options).points
 
-        start = int(offset)
-        return QueryResponse(points=out[start : start + int(limit)])
+    def retrieve(self, collection_name: str, ids: Sequence[Union[int, str]], with_payload: Any = True, with_vectors: Any = False, **options: Any) -> list[Record]:
+        _refuse("retrieve", options, _IGNORED)
+        store = self._get(collection_name)
+        with store._lock:
+            return [Record(**self._shown(store, t, with_payload, with_vectors)) for t in map(_tag, ids) if t in store]
 
-    def search(
-        self,
-        collection_name: str,
-        query_vector: Sequence[float],
-        query_filter: Optional[Filter] = None,
-        limit: int = 10,
-        offset: int = 0,
-        with_payload: bool = True,
-        with_vectors: bool = False,
-        score_threshold: Optional[float] = None,
-        **kwargs,
-    ) -> list[ScoredPoint]:
-        return self.query_points(
-            collection_name=collection_name,
-            query=query_vector,
-            query_filter=query_filter,
-            limit=limit,
-            offset=offset,
-            with_payload=with_payload,
-            with_vectors=with_vectors,
-            score_threshold=score_threshold,
-            **kwargs,
-        ).points
+    def count(self, collection_name: str, count_filter: Optional[Filter] = None, exact: bool = True, **options: Any) -> CountResult:
+        _refuse("count", options, _IGNORED)
+        store = self._get(collection_name)
+        with store._lock:
+            return CountResult(count=len(store) if count_filter is None else int(store.index.count_where(_compile(store, count_filter))))
 
-    def retrieve(
-        self,
-        collection_name: str,
-        ids: Sequence[Union[int, str]],
-        with_payload: bool = True,
-        with_vectors: bool = False,
-    ) -> list[Record]:
-        col = self._get(collection_name)
-        out: list[Record] = []
-        for pid in ids:
-            tag = _key_tag(pid)
-            if tag not in col._tag_to_int:
-                continue
-            iid = col._tag_to_int[tag]
-            payload = dict(col._payloads.get(tag, {})) if with_payload else None
-            vec = np.asarray(col._index.get_vector(iid), dtype=np.float32).tolist() if with_vectors else None
-            out.append(Record(id=pid, payload=payload, vector=vec))
-        return out
+    def scroll(self, collection_name: str, scroll_filter: Optional[Filter] = None, limit: int = 10, offset: Optional[Union[int, str]] = None,
+               with_payload: Any = True, with_vectors: Any = False, **options: Any) -> tuple[list[Record], Optional[Union[int, str]]]:
+        """Points in the order of their ids (integers first), from the id `offset` on."""
+        _refuse("scroll", options, _IGNORED)
+        store = self._get(collection_name)
 
-    def count(self, collection_name: str, count_filter: Optional[Filter] = None, exact: bool = True) -> CountResult:
-        col = self._get(collection_name)
-        hl_f = _compile_filter(count_filter)
-        if hl_f is None:
-            return CountResult(count=len(col._index))
-        return CountResult(count=int(col._index.count_where(hl_f)))
+        def order(tag: str):
+            pid = _untag(tag)
+            return (0, pid, "") if isinstance(pid, int) else (1, 0, pid)
 
-    def scroll(
-        self,
-        collection_name: str,
-        scroll_filter: Optional[Filter] = None,
-        limit: int = 10,
-        offset: Optional[Union[int, str]] = None,
-        with_payload: bool = True,
-        with_vectors: bool = False,
-    ) -> tuple[list[Record], Optional[Union[int, str]]]:
-        col = self._get(collection_name)
-        n_total = len(col._index)
-        if n_total == 0:
-            return [], None
-        hl_f = _compile_filter(scroll_filter)
-        if hl_f is not None:
-            matched_iids, _ = col._index.search(np.zeros(col.params.size, dtype=np.float32), k=n_total, ef=max(n_total, 64), filter=hl_f)
-            tags = [col._int_to_tag[int(i)] for i in sorted(int(x) for x in matched_iids)]
-        else:
-            tags = [col._int_to_tag[i] for i in sorted(col._int_to_tag.keys())]
-
-        start_idx = 0
-        if offset is not None:
-            off_tag = _key_tag(offset)
-            for idx, t in enumerate(tags):
-                if t == off_tag:
-                    start_idx = idx
-                    break
-
-        page = tags[start_idx : start_idx + int(limit)]
-        next_off = _untag_key(tags[start_idx + int(limit)]) if (start_idx + int(limit)) < len(tags) else None
-        records = []
-        for tag in page:
-            iid = col._tag_to_int[tag]
-            payload = dict(col._payloads.get(tag, {})) if with_payload else None
-            vec = np.asarray(col._index.get_vector(iid), dtype=np.float32).tolist() if with_vectors else None
-            records.append(Record(id=_untag_key(tag), payload=payload, vector=vec))
-        return records, next_off
-
-    def delete(self, collection_name: str, points_selector, wait: bool = True):
-        col = self._get(collection_name)
-        if isinstance(points_selector, PointIdsList):
-            targets = [_key_tag(pid) for pid in points_selector.points]
-        elif isinstance(points_selector, FilterSelector):
-            hl_f = _compile_filter(points_selector.filter)
-            if hl_f is None or len(col._index) == 0:
-                targets = []
-            else:
-                n = len(col._index)
-                matched, _ = col._index.search(np.zeros(col.params.size, dtype=np.float32), k=n, ef=max(n, 64), filter=hl_f)
-                targets = [col._int_to_tag[int(i)] for i in matched if int(i) in col._int_to_tag]
-        elif isinstance(points_selector, Filter):
-            return self.delete(collection_name, FilterSelector(filter=points_selector), wait=wait)
-        else:
-            targets = [_key_tag(pid) for pid in points_selector]
-
-        for tag in targets:
-            iid = col._tag_to_int.pop(tag, None)
-            if iid is not None:
-                col._int_to_tag.pop(iid, None)
-                col._index.remove(iid)
-            col._payloads.pop(tag, None)
-        col._save()
-        return {"status": "completed"}
-
-    def set_payload(self, collection_name: str, payload: Mapping[str, Any], points: Sequence[Union[int, str]], wait: bool = True):
-        col = self._get(collection_name)
-        updated = []
-        for pid in points:
-            tag = _key_tag(pid)
-            if tag not in col._tag_to_int:
-                continue
-            iid = col._tag_to_int[tag]
-            merged = dict(col._payloads.get(tag, {}))
-            merged.update(payload)
-            col._payloads[tag] = merged
-            col._index.set_metadata(iid, merged)
-            updated.append(merged)
-        col._maybe_index_fields(updated)
-        col._save()
-        return {"status": "completed"}
-
-    def delete_payload(self, collection_name: str, keys: Sequence[str], points: Sequence[Union[int, str]], wait: bool = True):
-        col = self._get(collection_name)
-        for pid in points:
-            tag = _key_tag(pid)
-            if tag not in col._tag_to_int:
-                continue
-            iid = col._tag_to_int[tag]
-            merged = dict(col._payloads.get(tag, {}))
-            for k in keys:
-                merged.pop(k, None)
-            col._payloads[tag] = merged
-            col._index.set_metadata(iid, merged)
-        col._save()
-        return {"status": "completed"}
+        with store._lock:
+            tags = sorted(store.where(None if scroll_filter is None else _compile(store, scroll_filter)), key=order)
+            if offset is not None:
+                tags = [t for t in tags if order(t) >= order(_tag(offset))]
+            page = tags[:int(limit)]
+            return ([Record(**self._shown(store, t, with_payload, with_vectors)) for t in page],
+                    _untag(tags[int(limit)]) if len(tags) > int(limit) else None)

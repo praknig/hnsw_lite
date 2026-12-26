@@ -50,6 +50,15 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   operators (`{"year": {"$gte": 2020}}`, `$or`, `$not`, `$exists`, ...). Index searches take
   `timeout` and `probes`.
 
+- Python: modules with the core of the APIs of Faiss, Annoy, Voyager, USearch, ChromaDB (in memory
+  and on disk) and Qdrant's local client: `from hnsw_lite_lib import faiss, annoy, voyager,
+  usearch, chromadb, qdrant`. What they lack raises an error. See
+  [docs/python.md](docs/python.md#coming-from-other-libraries).
+- Python: metrics by name (`HnswIndex(384, "cosine")`), and `add(vectors)` without IDs, which gives
+  the vectors free ones and returns them.
+- `hnsw-lite-migrate` converts hnswlib and Faiss files and Chroma collections.
+- A `Dockerfile` for `hnsw-lite serve`, and an image for each release.
+
 ### Fixed
 
 - **Adding vectors past 262,144 could write past the end of a visited list** (one byte, or up to 256 in a batch; most likely just after loading). Introduced after 0.4.1 with the smaller visited lists, so in no release.

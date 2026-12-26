@@ -1,8 +1,10 @@
-"""A drop-in for USearch's Python API, backed by hnsw_lite.
+"""USearch's Python API on top of hnsw_lite.
 
-Change ``from usearch.index import Index`` to ``from hnsw_lite_lib.usearch import Index``
-(or ``from hnsw_lite_lib import usearch``) to run USearch code on top of hnsw_lite with
-faster HNSW builds, faster search, and zero-copy ``view()`` backed by ``open_mmap()``.
+``from hnsw_lite_lib.usearch import Index`` in place of ``from usearch.index import Index``.
+Files have a format of their own: USearch's cannot be loaded, nor these by USearch.
+``view()`` copies the index to a temporary file and maps that; to map a file in place use
+``HnswIndex.save_mapped()`` and ``HnswIndex.open_mmap()``. Adding a stored key replaces its
+vector, and ``multi=True`` is not supported.
 
 Distance & return conventions match USearch 2.x:
 * ``cos`` / ``MetricKind.Cos``: ``1 - cos``.
@@ -160,7 +162,9 @@ class Index:
         self.connectivity: int = max(2, int(connectivity))
         self.expansion_add: int = max(8, int(expansion_add))
         self.expansion_search: int = max(1, int(expansion_search))
-        self.multi: bool = bool(multi)
+        if multi:
+            raise NotImplementedError("hnsw_lite_lib.usearch keeps one vector a key (multi=False)")
+        self.multi: bool = False
 
         self._index: Optional[HnswIndex] = None
         self._live: set[int] = set()
@@ -238,6 +242,8 @@ class Index:
             self._index.add(key_arr, np.ascontiguousarray(arr), threads=int(threads))
             self._live.update(int(k) for k in key_arr)
         else:
+            if not np.isfinite(arr).all():  # checked for all of them before the first is stored
+                raise ValueError("vectors must not contain NaN or infinity")
             for row, k in enumerate(key_arr):
                 ki = int(k)
                 if ki in self._live:
@@ -334,7 +340,7 @@ class Index:
 
     def _cleanup_mmap(self) -> None:
         self._index = None
-        if self._mmap_tmp and os.path.exists(self._mmap_tmp):
+        if getattr(self, "_mmap_tmp", None) and os.path.exists(self._mmap_tmp):  # (__init__ may have raised)
             try:
                 os.unlink(self._mmap_tmp)
             except OSError:

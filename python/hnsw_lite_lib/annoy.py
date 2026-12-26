@@ -1,8 +1,7 @@
-"""A drop-in for Spotify Annoy's Python API, backed by hnsw_lite.
+"""Annoy's Python API on top of hnsw_lite.
 
-Change ``from annoy import AnnoyIndex`` to ``from hnsw_lite_lib.annoy import AnnoyIndex``
-(or ``from hnsw_lite_lib import annoy``) to run existing Annoy code on top of hnsw_lite's
-SIMD HNSW graph with 10x higher high-recall throughput and ~2x lower RAM.
+``from hnsw_lite_lib.annoy import AnnoyIndex`` in place of ``from annoy import AnnoyIndex``.
+Files have a format of their own: Annoy's cannot be loaded, nor these by Annoy.
 
 Distance conventions match Annoy 1.17:
 * ``"angular"``: Euclidean distance between unit-normalized vectors, ``sqrt(2 * (1 - cos))``.
@@ -111,10 +110,9 @@ class AnnoyIndex:
         # Re-populate pending map from live index so more items can be added.
         if self._index is not None and not self._pending:
             for idx in range(self._n_items):
-                try:
-                    self._pending[idx] = np.asarray(self._index.get_vector(idx), dtype=np.float32)
-                except KeyError:
-                    pass
+                vector = self._index.get_vector(idx)
+                if vector is not None:  # (ids may have gaps)
+                    self._pending[idx] = np.asarray(vector, dtype=np.float32)
         self._index = None
         self._built = False
         self._n_trees = 0
@@ -159,11 +157,12 @@ class AnnoyIndex:
 
     def get_item_vector(self, i: int) -> list[float]:
         idx = int(i)
-        if self._index is not None:
-            return np.asarray(self._index.get_vector(idx), dtype=np.float32).tolist()
-        if idx in self._pending:
-            return self._pending[idx].tolist()
-        raise IndexError(f"Item {idx} out of range")
+        if not 0 <= idx < self._n_items:
+            raise IndexError(f"Item {idx} out of range")
+        vector = self._pending.get(idx) if self._index is None else self._index.get_vector(idx)
+        if vector is None:  # never added, though a later one was: Annoy has zeros there
+            return [0.0] * self.f
+        return np.asarray(vector, dtype=np.float32).tolist()
 
     def get_distance(self, i: int, j: int) -> float:
         a = np.asarray(self.get_item_vector(i), dtype=np.float64)

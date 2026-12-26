@@ -1,7 +1,7 @@
-"""A drop-in for Faiss's core CPU index API, backed by hnsw_lite.
+"""Part of Faiss's CPU index API on top of hnsw_lite.
 
-Change ``import faiss`` to ``from hnsw_lite_lib import faiss`` to run common Faiss
-workflows (``IndexFlatL2``, ``IndexFlatIP``, ``IndexFlat``, ``IndexHNSWFlat``,
+``from hnsw_lite_lib import faiss`` in place of ``import faiss`` runs code that uses only the
+names here (``IndexFlatL2``, ``IndexFlatIP``, ``IndexFlat``, ``IndexHNSWFlat``,
 ``IndexHNSWSQ``, ``IndexIDMap``, ``IndexIDMap2``, ``index_factory``, ``normalize_L2``,
 ``write_index``, ``read_index``) on top of hnsw_lite's C++20 SIMD engine.
 
@@ -9,8 +9,16 @@ Distance & return conventions match Faiss:
 * ``search(x, k)`` returns ``(D, I)`` with ``D.dtype == float32`` and ``I.dtype == int64``.
 * ``METRIC_L2`` returns squared L2 distances; ``METRIC_INNER_PRODUCT`` returns positive
   dot products (``+dot``); ``METRIC_L1`` returns Manhattan distances.
-* Missing slots when ``ntotal < k`` are padded with ``-1`` and ``+inf`` (L2/L1) or
-  ``-inf`` (inner product).
+* Missing slots when ``ntotal < k`` are padded with ``-1`` and the largest
+  float (L2/L1) or its negative (inner product).
+
+What differs:
+
+* There are no IVF, PQ or GPU indexes, and no ``SearchParameters``.
+* ``write_index`` writes a format of its own. ``read_index`` reads only that: convert Faiss's
+  files with ``hnsw-lite-migrate faiss``.
+* ``remove_ids`` works on HNSW indexes too, which keep the other ids. (``IndexFlat``
+  renumbers the vectors after a removed one, as in Faiss.)
 """
 
 from __future__ import annotations
@@ -130,7 +138,8 @@ def _to_faiss_dist(metric_type: int, dists: np.ndarray) -> np.ndarray:
 
 
 def _pad_val(metric_type: int) -> np.float32:
-    return np.float32(-np.inf) if metric_type == METRIC_INNER_PRODUCT else np.float32(np.inf)
+    largest = np.finfo(np.float32).max
+    return -largest if metric_type == METRIC_INNER_PRODUCT else largest
 
 
 class IDSelector:
@@ -267,7 +276,10 @@ class _BaseIndex:
         )
 
     def reconstruct(self, key: int) -> np.ndarray:
-        return np.asarray(self._index.get_vector(int(key)), dtype=np.float32)
+        vector = self._index.get_vector(int(key)) if int(key) >= 0 else None
+        if vector is None:
+            raise RuntimeError(f"no vector with id {int(key)}")
+        return np.asarray(vector, dtype=np.float32)
 
     def reconstruct_n(self, i0: int, ni: int) -> np.ndarray:
         out = np.empty((int(ni), self.d), dtype=np.float32)
@@ -307,6 +319,16 @@ class IndexFlat(_BaseIndex):
 
     def _rebuild_empty(self) -> None:
         self._index = FlatIndex(self.d, self._hl_metric)
+
+    def remove_ids(self, sel) -> int:
+        """The vectors after a removed one move up, so that ids stay 0 to ntotal - 1."""
+        removed = super().remove_ids(sel)
+        if removed:
+            left = [self.reconstruct(i) for i in sorted(self._live_ids)]
+            self.reset()
+            if left:
+                self.add(np.stack(left))
+        return removed
 
     def _search_core(self, q_2d: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         return self._index.search_batch(q_2d, k=k, threads=_NUM_THREADS)
@@ -405,15 +427,14 @@ class IndexIDMap(_BaseIndex):
         super().__init__(index.d, index.metric_type)
         self.index = index
         self.is_trained = index.is_trained
-        # Map external int64 IDs (which may be arbitrary non-negative ints) directly onto
-        # hnsw_lite uint64 IDs; negative IDs are mapped via an internal offset table.
-        self._ext_to_int: dict[int, int] = {}
+        # The wrapped index numbers its vectors itself. An id given twice names two vectors, as in Faiss.
+        self._ext_to_int: dict[int, list[int]] = {}
         self._int_to_ext: dict[int, int] = {}
         self._next_internal: int = 0
 
     @property
     def ntotal(self) -> int:
-        return len(self._ext_to_int)
+        return len(self._int_to_ext)
 
     def train(self, x) -> None:
         self.index.train(x)
@@ -429,22 +450,15 @@ class IndexIDMap(_BaseIndex):
             raise ValueError("Number of IDs must match number of vectors")
         if not self.index.is_trained:
             raise RuntimeError("Underlying index is not trained")
-        internal_ids = np.empty(arr.shape[0], dtype=np.uint64)
-        for i, ext in enumerate(ids_ext):
-            ext_i = int(ext)
-            if ext_i in self._ext_to_int:
-                # Replace existing vector under the same external ID.
-                old_int = self._ext_to_int[ext_i]
-                self.index._index.remove(old_int)
-                self.index._live_ids.discard(old_int)
-                del self._int_to_ext[old_int]
-            int_id = self._next_internal
-            self._next_internal += 1
-            self._ext_to_int[ext_i] = int_id
-            self._int_to_ext[int_id] = ext_i
-            internal_ids[i] = int_id
-        self.index._index.add(internal_ids, arr, threads=_NUM_THREADS)
-        self.index._live_ids.update(int(i) for i in internal_ids)
+        if not len(arr):
+            return
+        internal_ids = np.arange(self._next_internal, self._next_internal + len(arr), dtype=np.uint64)
+        self.index._index.add(internal_ids, arr, threads=_NUM_THREADS)  # all or nothing, so before anything else changes
+        self._next_internal += len(arr)
+        for int_id, ext in zip(internal_ids.tolist(), ids_ext.tolist()):
+            self._ext_to_int.setdefault(ext, []).append(int_id)
+            self._int_to_ext[int_id] = ext
+            self.index._live_ids.add(int_id)
 
     def _search_core(self, q_2d: np.ndarray, k: int) -> tuple[np.ndarray, np.ndarray]:
         int_ids, dists = self.index._search_core(q_2d, k)
@@ -456,12 +470,12 @@ class IndexIDMap(_BaseIndex):
             targets = [ext for ext in list(self._ext_to_int) if sel.is_member(ext)]
         else:
             arr = np.asarray(sel, dtype=np.int64).ravel()
-            targets = [int(x) for x in arr if int(x) in self._ext_to_int]
+            targets = [x for x in dict.fromkeys(arr.tolist()) if x in self._ext_to_int]
         removed = 0
         for ext in targets:
-            int_id = self._ext_to_int.pop(ext)
-            self._int_to_ext.pop(int_id, None)
-            if self.index._index.remove(int_id):
+            for int_id in self._ext_to_int.pop(ext):
+                del self._int_to_ext[int_id]
+                self.index._index.remove(int_id)
                 self.index._live_ids.discard(int_id)
                 removed += 1
         return removed
@@ -469,8 +483,8 @@ class IndexIDMap(_BaseIndex):
     def reconstruct(self, key: int) -> np.ndarray:
         ext = int(key)
         if ext not in self._ext_to_int:
-            raise KeyError(f"ID {ext} not found in IndexIDMap")
-        return self.index.reconstruct(self._ext_to_int[ext])
+            raise RuntimeError(f"no vector with id {ext}")
+        return self.index.reconstruct(self._ext_to_int[ext][-1])
 
     def reset(self) -> None:
         self._ext_to_int.clear()
@@ -486,7 +500,7 @@ class IndexIDMap(_BaseIndex):
             "kind": type(self).__name__,
             "inner": self.index._meta_dict(),
             "next_internal": self._next_internal,
-            "mapping": [[k, v] for k, v in self._ext_to_int.items()],
+            "mapping": [[ext, i] for i, ext in self._int_to_ext.items()],
         }
 
 
@@ -511,7 +525,8 @@ def index_factory(d: int, description: str, metric: int = METRIC_L2) -> _BaseInd
     else:
         m_hnsw = re.fullmatch(r"HNSW(\d+)(?:_(Flat|SQ8|SQfp16|SQbf16|SQ4))?", desc)
         if not m_hnsw:
-            raise ValueError(f"Unsupported index_factory description: {description!r}")
+            raise ValueError(f"Unsupported index_factory description: {description!r}; hnsw-lite has Flat, HNSWn, HNSWn_SQ8, _SQ4, _SQfp16 and "
+                             "_SQbf16, with IDMap, or IDMap2, before them")
         M = int(m_hnsw.group(1))
         suffix = m_hnsw.group(2)
         if suffix in (None, "Flat"):
@@ -555,7 +570,8 @@ def read_index(fname: str, io_flags: int = 0) -> _BaseIndex:
     with open(fname, "rb") as fh:
         magic = fh.read(len(_MAGIC))
         if magic != _MAGIC:
-            raise RuntimeError(f"{fname!r} is not an hnsw_lite faiss-compat index file")
+            raise RuntimeError(f"{fname!r} was not written by hnsw_lite_lib.faiss.write_index. A file of Faiss itself can be converted: "
+                               "hnsw-lite-migrate faiss INPUT OUTPUT, or hnsw_lite_lib.importers.from_faiss")
         (hlen,) = struct.unpack("<Q", fh.read(8))
         meta = json.loads(fh.read(hlen).decode("utf-8"))
         payload = fh.read()
@@ -579,7 +595,7 @@ def _reconstruct_from_meta(meta: dict, payload_path: str) -> _BaseIndex:
         wrapped = cls(inner)
         wrapped._next_internal = int(meta["next_internal"])
         for ext_k, int_v in meta["mapping"]:
-            wrapped._ext_to_int[int(ext_k)] = int(int_v)
+            wrapped._ext_to_int.setdefault(int(ext_k), []).append(int(int_v))
             wrapped._int_to_ext[int(int_v)] = int(ext_k)
         return wrapped
 
