@@ -13,22 +13,24 @@ Distance & return conventions match USearch 2.x:
 * ``l1`` / ``MetricKind.L1``: Manhattan distance.
 * ``search()`` returns ``Matches`` for a single vector (or 1-row 2-D array) and
   ``BatchMatches`` for multi-row 2-D query batches, with ``uint64`` keys and ``float32``
-  distances.
+  distances. Rows of a batch with fewer results than asked for end with key 0 and distance
+  NaN; ``counts`` says how many are results.
+* A negative NumPy key means its unsigned counterpart (-1: 2^64 - 1), in every method.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import enum
-import json
 import os
-import struct
 import tempfile
+import threading
 from typing import Optional
 
 import numpy as np
 
 from . import Codec, FlatIndex, HnswIndex, HnswParams, Metric, OriginalsKind
+from ._compat import damaged, distance, finite_rows, free_ids, index_bytes, index_from, locked, pack, put_rows, replace_file, unpack
 
 __all__ = [
     "MetricKind",
@@ -88,6 +90,25 @@ def _to_usearch_dist(metric_kind: MetricKind, dists: np.ndarray) -> np.ndarray:
     return (d + np.float32(1.0)).astype(np.float32) if metric_kind == MetricKind.IP else d
 
 
+def _is_one(keys) -> bool:
+    return np.isscalar(keys) or isinstance(keys, (int, np.integer)) or (isinstance(keys, np.ndarray) and keys.ndim == 0)
+
+
+def _keys(keys) -> list:
+    """Keys as integers from 0 to 2^64 - 1. USearch takes signed ones (hashes often are) by
+    their bits; what is not a whole number is refused."""
+    if isinstance(keys, np.ndarray) and keys.dtype.kind == "u":
+        return keys.ravel().tolist()
+    out = []
+    for k in (keys.ravel().tolist() if isinstance(keys, np.ndarray) else [keys] if _is_one(keys) else list(keys)):
+        if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)):
+            raise TypeError(f"keys must be integers, got {type(k).__name__}")
+        if not -(1 << 63) <= k < 1 << 64:
+            raise ValueError(f"key {k} does not fit in 64 bits")
+        out.append(int(k) % (1 << 64))
+    return out
+
+
 @dataclasses.dataclass(frozen=True)
 class Match:
     key: int
@@ -135,6 +156,16 @@ class BatchMatches:
         for i in range(len(self)):
             yield self[i]
 
+    def to_list(self) -> list[tuple[int, float]]:
+        return [pair for row in self for pair in row.to_list()]
+
+    def count_matches(self, expected, count: Optional[int] = None) -> int:
+        """In how many rows the key expected is among the first `count` results."""
+        return sum(int(key) in row.keys[:count].tolist() for key, row in zip(np.asarray(expected).ravel().tolist(), self))
+
+    def mean_recall(self, expected, count: Optional[int] = None) -> float:
+        return self.count_matches(expected, count) / len(self) if len(self) else 0.0
+
 
 class Index:
     def __init__(
@@ -170,6 +201,7 @@ class Index:
         self._live: set[int] = set()
         self._next_key: int = 0
         self._mmap_tmp: Optional[str] = None
+        self._lock = threading.RLock()
 
         if path is not None:
             if view:
@@ -180,7 +212,10 @@ class Index:
             self._init_index(self.ndim)
 
     def _init_index(self, ndim: int) -> None:
+        self._index = self._made(ndim)
         self.ndim = int(ndim)
+
+    def _made(self, ndim: int) -> HnswIndex:
         params = HnswParams()
         params.M = self.connectivity
         params.ef_construction = self.expansion_add
@@ -190,7 +225,28 @@ class Index:
             params.quantization.codec = self._codec
             params.quantization.train_after = 1024
             params.quantization.rerank = False
-        self._index = HnswIndex(self.ndim, self._hl_metric, params)
+        return HnswIndex(int(ndim), self._hl_metric, params)
+
+    @property
+    def metric(self) -> MetricKind:
+        return self.metric_kind
+
+    @property
+    def keys(self) -> np.ndarray:
+        """Every key, ascending."""
+        return np.array(sorted(self._live.copy()), dtype=np.uint64)
+
+    @property
+    def vectors(self) -> np.ndarray:
+        """Every vector, in the order of `keys`."""
+        with self._lock:
+            return np.array([self._index.get_vector(int(k)) for k in self.keys] if self._live else [], dtype=np.float32).reshape(-1, self.ndim)
+
+    def __getitem__(self, keys):
+        return self.get(keys)
+
+    def __delitem__(self, keys) -> None:
+        self.remove(keys)
 
     def __len__(self) -> int:
         return len(self._index) if self._index is not None else 0
@@ -203,103 +259,92 @@ class Index:
         return bool(self.contains(key))
 
     def contains(self, keys):
-        if np.isscalar(keys) or isinstance(keys, (int, np.integer)):
-            return int(keys) in self._live
-        arr = np.asarray(keys, dtype=np.uint64).ravel()
-        return np.array([int(k) in self._live for k in arr], dtype=bool)
+        if _is_one(keys):
+            return _keys(keys)[0] in self._live
+        return np.array([k in self._live for k in _keys(keys)], dtype=bool)
 
-    def add(self, keys, vectors, threads: int = 0):
+    def count(self, keys):
+        """How many vectors a key has: 1 or 0."""
+        found = self.contains(keys)
+        return int(found) if _is_one(keys) else found.astype(np.uint64)
+
+    @locked
+    def add(self, keys, vectors, threads: int = 0) -> np.ndarray:
+        """Adds vectors, all or (if one is wrong) none, and returns their keys. A stored key is
+        replaced. `keys=None` takes free ones."""
         arr = np.asarray(vectors, dtype=np.float32)
-        single = arr.ndim == 1
-        if single:
+        if arr.ndim == 1:
             arr = arr.reshape(1, -1)
         if arr.ndim != 2:
             raise ValueError(f"Expected 1-D or 2-D vectors, got {arr.ndim}-D")
-        if self._index is None:
-            self._init_index(arr.shape[1])
-        if arr.shape[1] != self.ndim:
-            raise ValueError(f"Expected vectors of dim {self.ndim}, got {arr.shape[1]}")
-
-        n = arr.shape[0]
-        if keys is None:
-            assigned = []
-            for _ in range(n):
-                while self._next_key in self._live:
-                    self._next_key += 1
-                assigned.append(self._next_key)
-                self._next_key += 1
-            key_arr = np.asarray(assigned, dtype=np.uint64)
-        elif np.isscalar(keys) or isinstance(keys, (int, np.integer)):
-            key_arr = np.asarray([int(keys)], dtype=np.uint64)
-        else:
-            key_arr = np.asarray(keys, dtype=np.uint64).ravel()
-
-        if key_arr.shape[0] != n:
+        arr = finite_rows(arr, self.ndim if self._index is not None else arr.shape[1])
+        chosen = free_ids(self._next_key, self._live, len(arr)) if keys is None else _keys(keys)
+        if len(chosen) != len(arr):
             raise ValueError("Number of keys must match number of vectors")
+        if len(set(chosen)) != len(chosen):
+            raise ValueError("Duplicate keys in one call")
+        if chosen:
+            index = self._index if self._index is not None else self._made(arr.shape[1])
+            put_rows(index, self._live, chosen, arr, threads)
+            self._index, self.ndim = index, arr.shape[1]
+            self._next_key = max(self._next_key, max(chosen) + 1)
+        return np.array(chosen, dtype=np.uint64)
 
-        fresh = [int(k) not in self._live for k in key_arr]
-        if all(fresh):
-            self._index.add(key_arr, np.ascontiguousarray(arr), threads=int(threads))
-            self._live.update(int(k) for k in key_arr)
-        else:
-            if not np.isfinite(arr).all():  # checked for all of them before the first is stored
-                raise ValueError("vectors must not contain NaN or infinity")
-            for row, k in enumerate(key_arr):
-                ki = int(k)
-                if ki in self._live:
-                    self._index.update(ki, np.ascontiguousarray(arr[row]))
-                else:
-                    self._index.add(ki, np.ascontiguousarray(arr[row]))
-                    self._live.add(ki)
-        if n > 0:
-            self._next_key = max(self._next_key, int(key_arr.max()) + 1)
-        return int(key_arr[0]) if single else key_arr
+    def _vector(self, key: int) -> Optional[np.ndarray]:
+        vector = self._index.get_vector(key) if key in self._live else None
+        return None if vector is None else np.asarray(vector, dtype=np.float32)
 
     def get(self, keys):
-        if self._index is None:
-            return None
-        if np.isscalar(keys) or isinstance(keys, (int, np.integer)):
-            ki = int(keys)
-            if ki not in self._live:
-                return None
-            return np.asarray(self._index.get_vector(ki), dtype=np.float32)
-        arr = np.asarray(keys, dtype=np.uint64).ravel()
-        out = []
-        for k in arr:
-            ki = int(k)
-            out.append(np.asarray(self._index.get_vector(ki), dtype=np.float32) if ki in self._live else None)
-        return out
+        """The vector of a key (None: not there), or a tuple of them for several."""
+        if _is_one(keys):
+            return self._vector(_keys(keys)[0])
+        return tuple(self._vector(k) for k in _keys(keys))
 
+    @locked
     def remove(self, keys) -> int:
-        if self._index is None:
-            return 0
-        if np.isscalar(keys) or isinstance(keys, (int, np.integer)):
-            ki = int(keys)
-            if ki in self._live and self._index.remove(ki):
-                self._live.discard(ki)
-                return 1
-            return 0
-        arr = np.asarray(keys, dtype=np.uint64).ravel()
         removed = 0
-        for k in arr:
-            ki = int(k)
-            if ki in self._live and self._index.remove(ki):
-                self._live.discard(ki)
+        for k in _keys(keys):
+            if k in self._live and self._index.remove(k):
+                self._live.discard(k)
                 removed += 1
         return removed
+
+    @locked
+    def rename(self, from_: int, to: int) -> bool:
+        """Gives a vector another key: False if there is none, or the new key is taken."""
+        (old,), (new,) = _keys(from_), _keys(to)
+        if old not in self._live or new in self._live:
+            return False
+        put_rows(self._index, self._live, [new], self._vector(old)[None])
+        self.remove(old)
+        return True
+
+    def pairwise_distance(self, left: int, right: int) -> float:
+        a, b = self.get(left), self.get(right)
+        if a is None or b is None:
+            raise KeyError(f"no vector with key {left if a is None else right}")
+        return distance({MetricKind.Cos: "cos", MetricKind.L2sq: "l2", MetricKind.IP: "ip", MetricKind.L1: "l1",
+                         MetricKind.Hamming: "hamming"}[self.metric_kind], a, b)
 
     def search(self, vectors, count: int = 10, threads: int = 0, exact: bool = False):
         arr = np.asarray(vectors, dtype=np.float32)
         single = arr.ndim == 1 or (arr.ndim == 2 and arr.shape[0] == 1)
         if arr.ndim == 1:
             arr = arr.reshape(1, -1)
-        if self._index is None or len(self) == 0 or int(count) <= 0:
-            if single:
-                return Matches(np.empty(0, dtype=np.uint64), np.empty(0, dtype=np.float32))
-            return BatchMatches(
-                np.empty((arr.shape[0], 0), dtype=np.uint64),
-                np.empty((arr.shape[0], 0), dtype=np.float32),
-            )
+        if int(count) <= 0:
+            raise ValueError("`count` must be a positive integer")
+        if arr.ndim != 2:
+            raise ValueError(f"Expected 1-D or 2-D vectors, got {arr.ndim}-D")
+
+        def batch(ids: np.ndarray, dists: np.ndarray) -> BatchMatches:
+            """Padded to `count` columns, as USearch's are."""
+            keys, distances = np.zeros((len(arr), int(count)), np.uint64), np.full((len(arr), int(count)), np.nan, np.float32)
+            keys[:, :ids.shape[1]], distances[:, :ids.shape[1]] = ids, dists
+            return BatchMatches(keys, distances, np.full(len(arr), ids.shape[1]))
+
+        if self._index is None or len(self) == 0:
+            none = np.empty((len(arr), 0), dtype=np.uint64), np.empty((len(arr), 0), dtype=np.float32)
+            return Matches(none[0][0], none[1][0]) if single else batch(*none)
         if arr.shape[1] != self.ndim:
             raise ValueError(f"Expected query dim {self.ndim}, got {arr.shape[1]}")
         k = min(int(count), len(self))
@@ -307,26 +352,31 @@ class Index:
 
         if exact:
             flat = FlatIndex(self.ndim, self._hl_metric)
-            live_sorted = np.asarray(sorted(self._live), dtype=np.uint64)
-            vecs = np.stack([np.asarray(self._index.get_vector(int(i)), dtype=np.float32) for i in live_sorted])
-            flat.add(live_sorted, vecs, threads=int(threads))
+            with self._lock:
+                stored, vecs = self.keys, self.vectors
+            k = min(int(count), len(stored))
+            flat.add(stored, vecs, threads=int(threads))
             ids, dists = flat.search_batch(np.ascontiguousarray(arr), k=k, threads=int(threads))
             dists = _to_usearch_dist(self.metric_kind, dists)
-            return Matches(ids[0], dists[0]) if single else BatchMatches(ids, dists)
+            return Matches(ids[0], dists[0]) if single else batch(ids, dists)
 
         if single:
             ids, dists = self._index.search(np.ascontiguousarray(arr[0]), k=k, ef=ef)
             return Matches(ids, _to_usearch_dist(self.metric_kind, dists))
 
         ids, dists = self._index.search_batch(np.ascontiguousarray(arr), k=k, ef=ef, threads=int(threads))
-        return BatchMatches(ids, _to_usearch_dist(self.metric_kind, dists))
+        return batch(ids, _to_usearch_dist(self.metric_kind, dists))
 
+    @locked
     def clear(self) -> None:
         self._cleanup_mmap()
         self._live.clear()
         self._next_key = 0
         if self.ndim > 0:
             self._init_index(self.ndim)
+
+    def reset(self) -> None:
+        self.clear()
 
     def copy(self) -> "Index":
         fd, tmp = tempfile.mkstemp(prefix="hl_usearch_copy_", suffix=".usearch")
@@ -347,29 +397,13 @@ class Index:
                 pass
             self._mmap_tmp = None
 
-    def save(self, path: str) -> None:
+    @locked
+    def save(self, path) -> None:
+        """Writes the index; a file already there stays until the new one is complete."""
         if self._index is None:
             raise RuntimeError("Cannot save an uninitialized Index")
-        fd, tmp_v3 = tempfile.mkstemp(prefix="hl_us_v3_", suffix=".hnsw")
-        os.close(fd)
-        tmp_v4 = None
-        try:
-            self._index.save(tmp_v3)
-            with open(tmp_v3, "rb") as fh:
-                v3_bytes = fh.read()
-            v4_bytes = b""
-            if self._codec == Codec.NONE and hasattr(self._index, "save_mapped"):
-                fd4, tmp_v4 = tempfile.mkstemp(prefix="hl_us_v4_", suffix=".hnswm")
-                os.close(fd4)
-                self._index.save_mapped(tmp_v4)
-                with open(tmp_v4, "rb") as fh:
-                    v4_bytes = fh.read()
-        finally:
-            if os.path.exists(tmp_v3):
-                os.unlink(tmp_v3)
-            if tmp_v4 and os.path.exists(tmp_v4):
-                os.unlink(tmp_v4)
-
+        plain = index_bytes(self._index)
+        mapped = index_bytes(self._index, "save_mapped") if self._codec == Codec.NONE else b""
         meta = {
             "ndim": self.ndim,
             "metric": self.metric_kind.value,
@@ -379,53 +413,43 @@ class Index:
             "expansion_search": self.expansion_search,
             "next_key": self._next_key,
             "live": sorted(self._live),
-            "v3_len": len(v3_bytes),
-            "v4_len": len(v4_bytes),
+            "v3_len": len(plain),
+            "v4_len": len(mapped),
         }
-        header = json.dumps(meta).encode("utf-8")
-        with open(path, "wb") as out:
-            out.write(_MAGIC)
-            out.write(struct.pack("<Q", len(header)))
-            out.write(header)
-            out.write(v3_bytes)
-            out.write(v4_bytes)
+        replace_file(path, pack(_MAGIC, meta, plain, mapped))
 
-    def _load_common(self, path: str, *, mmap_view: bool) -> None:
-        self._cleanup_mmap()
+    @locked
+    def _load_common(self, path, *, mmap_view: bool) -> None:
+        """The file is read whole first: if it is not good, the index stays as it was."""
         with open(path, "rb") as fh:
-            if fh.read(len(_MAGIC)) != _MAGIC:
-                raise RuntimeError(f"{path!r} is not an hnsw_lite usearch-compat file")
-            (hlen,) = struct.unpack("<Q", fh.read(8))
-            meta = json.loads(fh.read(hlen).decode("utf-8"))
-            v3_bytes = fh.read(int(meta["v3_len"]))
-            v4_bytes = fh.read(int(meta["v4_len"]))
-
-        self.ndim = int(meta["ndim"])
-        self.metric_kind, self._hl_metric = _METRIC_ALIASES[meta["metric"]]
-        self.dtype, self._codec = _DTYPE_ALIASES[meta["dtype"]]
-        self.connectivity = int(meta["connectivity"])
-        self.expansion_add = int(meta["expansion_add"])
-        self.expansion_search = int(meta["expansion_search"])
-        self._next_key = int(meta["next_key"])
-        self._live = set(int(x) for x in meta["live"])
-
-        if mmap_view and v4_bytes and hasattr(HnswIndex, "open_mmap"):
-            fd, tmp_v4 = tempfile.mkstemp(prefix="hl_us_view_", suffix=".hnswm")
-            os.close(fd)
-            with open(tmp_v4, "wb") as tf:
-                tf.write(v4_bytes)
-            self._mmap_tmp = tmp_v4
-            self._index = HnswIndex.open_mmap(tmp_v4, verify_checksum=False)
-        else:
-            fd, tmp_v3 = tempfile.mkstemp(prefix="hl_us_load_", suffix=".hnsw")
-            os.close(fd)
-            try:
-                with open(tmp_v3, "wb") as tf:
-                    tf.write(v3_bytes)
-                self._index = HnswIndex.load(tmp_v3)
-            finally:
-                if os.path.exists(tmp_v3):
-                    os.unlink(tmp_v3)
+            raw = fh.read()
+        if not raw.startswith(_MAGIC):
+            raise RuntimeError(f"{path!r} is not an hnsw_lite usearch-compat file")
+        mapping = None
+        with damaged(repr(os.fspath(path))):
+            meta, rest = unpack(_MAGIC, raw)
+            plain, mapped = rest[:int(meta["v3_len"])], rest[int(meta["v3_len"]):]
+            if len(mapped) != int(meta["v4_len"]):
+                raise ValueError("cut short")
+            values = {k: int(meta[k]) for k in ("ndim", "connectivity", "expansion_add", "expansion_search")}
+            metric, dtype = _METRIC_ALIASES[meta["metric"]], _DTYPE_ALIASES[meta["dtype"]]
+            next_key, live = int(meta["next_key"]), set(int(x) for x in meta["live"])
+            if mmap_view and mapped:
+                fd, mapping = tempfile.mkstemp(prefix="hl_us_view_", suffix=".hnswm")
+                try:
+                    with os.fdopen(fd, "wb") as tf:
+                        tf.write(mapped)
+                    index = HnswIndex.open_mmap(mapping, verify_checksum=False)
+                except BaseException:
+                    os.unlink(mapping)
+                    raise
+            else:
+                index = index_from(HnswIndex, plain)
+        self._cleanup_mmap()
+        self._index, self._mmap_tmp, self._live, self._next_key = index, mapping, live, next_key
+        (self.metric_kind, self._hl_metric), (self.dtype, self._codec) = metric, dtype
+        for name, value in values.items():
+            setattr(self, name, value)
 
     def load(self, path: str) -> None:
         self._load_common(path, mmap_view=False)

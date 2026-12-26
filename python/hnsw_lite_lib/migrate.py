@@ -11,6 +11,7 @@ Examples::
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 from typing import Optional, Sequence
 
@@ -72,14 +73,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_c.add_argument("chroma_dir", help="Path to ChromaDB PersistentClient directory")
     p_c.add_argument("collection", help="Chroma collection name")
     p_c.add_argument("output_dir", help="Destination durable hnsw-lite Collection directory")
+    p_c.add_argument("--mixed-as-text", action="store_true",
+                     help="Store metadata fields that hold different types in different documents as text (default: refuse them)")
     p_c.add_argument("--batch", type=int, default=1000, help="Migration batch size (default: 1000)")
 
     return parser
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    parser = build_parser()
-    args = parser.parse_args(argv)
+    """0, or 1 after one line on stderr saying what is wrong."""
+    args = build_parser().parse_args(argv)
+    try:
+        return _run(args)
+    except Exception as e:
+        reason = " ".join(str(e).split()) or type(e).__name__
+        print(f"hnsw-lite-migrate: {reason}", file=sys.stderr)
+        return 1
+
+
+def _run(args: argparse.Namespace) -> int:
+    source = args.chroma_dir if args.source == "chroma" else args.input
+    if not os.path.exists(source):
+        raise FileNotFoundError(f"{source}: no such file or directory")
 
     if args.source == "hnswlib":
         idx = importers.from_hnswlib(
@@ -107,17 +122,19 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         try:
             import chromadb as _real_chroma
         except ImportError as exc:
-            raise SystemExit("chromadb must be installed to migrate a ChromaDB directory") from exc
+            raise ImportError("chromadb must be installed to migrate a ChromaDB directory: pip install chromadb") from exc
+        if not os.path.isfile(os.path.join(args.chroma_dir, "chroma.sqlite3")):  # (the client would make a new one there)
+            raise ValueError(f"{args.chroma_dir}: not a ChromaDB directory (it has no chroma.sqlite3)")
         client = _real_chroma.PersistentClient(path=args.chroma_dir)
         src_col = client.get_collection(args.collection)
-        dst_col = importers.from_chroma(src_col, batch=args.batch, path=args.output_dir)
+        dst_col = importers.from_chroma(src_col, batch=args.batch, path=args.output_dir,
+                                        mixed="text" if args.mixed_as_text else "error")
         count = len(dst_col)
         dst_col.close()
         print(f"Migrated {count} documents from Chroma '{args.collection}' -> {args.output_dir}")
         return 0
 
-    parser.error(f"Unknown source: {args.source}")
-    return 2
+    raise ValueError(f"Unknown source: {args.source}")
 
 
 if __name__ == "__main__":

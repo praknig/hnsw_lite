@@ -13,7 +13,9 @@ own graph: results match the source closely (exactly, for exact indexes), not bi
 
 from __future__ import annotations
 
+import json
 import os
+import shutil
 import struct
 from typing import Optional
 
@@ -129,38 +131,110 @@ def from_faiss(index_or_path, *, metric: Optional[Metric] = None, M: int = 16, e
 _CHROMA_SPACES = {"l2": "l2", "ip": "ip", "cosine": "cosine"}
 
 
-def from_chroma(collection, *, batch: int = 1000, **options) -> Collection:
+def _chroma_space(collection) -> str:
+    """The distance a Chroma collection uses. Chroma 1 says so in the configuration, wherever
+    it was set; before that it was the metadata that counted."""
+    configuration = getattr(collection, "configuration_json", None)
+    if isinstance(configuration, dict):
+        for index in ("hnsw", "spann"):
+            space = (configuration.get(index) or {}).get("space")
+            if space:
+                return str(space).lower()
+    return str((getattr(collection, "metadata", None) or {}).get("hnsw:space", "l2")).lower()
+
+
+def _kind(value) -> Optional[str]:
+    if value is None or (isinstance(value, float) and value != value):
+        return None  # (stored as missing)
+    for kind, name in ((bool, "bool"), (int, "int"), (float, "float"), (str, "text")):
+        if isinstance(value, kind):
+            return name
+    return "list"
+
+
+def _as_text(value):
+    if isinstance(value, (list, tuple)):
+        return [_as_text(v) for v in value]
+    return value if isinstance(value, str) else json.dumps(value)
+
+
+def from_chroma(collection, *, batch: int = 1000, mixed: str = "error", **options) -> Collection:
     """A Collection with a Chroma collection's IDs (as string keys), embeddings, documents
-    (as text) and metadata, read `batch` at a time. The metric follows the collection's
-    "hnsw:space" setting (Chroma's default is "l2"); other Collection options may be passed."""
+    (as text) and metadata, read `batch` at a time, with the same distance. Other Collection
+    options may be passed.
+
+    Documents and metadata are read once before anything is written. A field with integers and
+    floats becomes a float field. Chroma also lets one field hold, say, numbers in some
+    documents and text in others, which a Collection does not: `mixed="error"` refuses such
+    fields by name, `mixed="text"` stores their values as text. If anything goes wrong, a new
+    `path` is removed again."""
     if batch <= 0:
         raise ValueError("from_chroma: batch must be positive")
-    space = (getattr(collection, "metadata", None) or {}).get("hnsw:space", "l2")
+    if mixed not in ("error", "text"):
+        raise ValueError("from_chroma: mixed must be 'error' or 'text'")
+    space = _chroma_space(collection)
     if space not in _CHROMA_SPACES:
         raise ValueError(f"from_chroma: unsupported space {space!r}")
+
+    def pages(*include):
+        offset = 0
+        while True:
+            page = collection.get(include=list(include), limit=batch, offset=offset)
+            ids = [str(i) for i in page.get("ids") or []]
+            if not ids:
+                return
+            none = [None] * len(ids)
+            yield ids, page.get("embeddings"), page.get("documents") or none, page.get("metadatas") or none
+            offset += len(ids)
+
+    text, kinds = False, {}
+    for ids, _, documents, metadatas in pages("documents", "metadatas"):
+        text = text or any(d is not None for d in documents)
+        for metadata in metadatas:
+            for name, value in (metadata or {}).items():
+                kinds.setdefault(name, set()).add(_kind(value))
+    for found in kinds.values():
+        found.discard(None)
+    floats = {name: float for name, found in kinds.items() if found == {"int", "float"}}
+    texts = {name: "list" in found for name, found in kinds.items() if len(found) > 1 and name not in floats}  # with lists?
+    if texts and mixed == "error":
+        raise ValueError("from_chroma: these metadata fields hold different types in different documents: "
+                         + ", ".join(f"{name!r} ({', '.join(sorted(kinds[name]))})" for name in sorted(texts))
+                         + "; mixed='text' (hnsw-lite-migrate: --mixed-as-text) stores their values as text")
+
+    def fit(metadata):
+        out = {}
+        for name, value in (metadata or {}).items():
+            if name in texts and _kind(value) is not None:
+                value = _as_text(value)
+                if texts[name] and not isinstance(value, list):
+                    value = [value]
+            out[name] = value
+        return out
+
+    path = options.get("path")
+    new = path is not None and (not os.path.exists(path) or (os.path.isdir(path) and not os.listdir(path)))
     out = None
-    offset = 0
-    while True:
-        page = collection.get(include=["embeddings", "documents", "metadatas"], limit=batch, offset=offset)
-        ids = list(page.get("ids") or [])
-        if not ids:
-            break
-        embeddings = page.get("embeddings")
-        if embeddings is None or len(embeddings) != len(ids):
-            raise ValueError("from_chroma: the collection returned no embeddings")
-        vectors = np.asarray(embeddings, dtype=np.float32)
-        documents = page.get("documents") or [None] * len(ids)
-        metadatas = page.get("metadatas") or [None] * len(ids)
+    try:
+        for ids, embeddings, documents, metadatas in pages("embeddings", "documents", "metadatas"):
+            if embeddings is None or len(embeddings) != len(ids):
+                raise ValueError("from_chroma: the collection returned no embeddings")
+            vectors = np.asarray(embeddings, dtype=np.float32)
+            if out is None:
+                settings = dict(dim=vectors.shape[1], metric=_CHROMA_SPACES[space], string_ids=True, text=text)
+                settings.update(options)
+                if floats:
+                    settings["schema"] = {**floats, **(settings.get("schema") or {})}
+                out = Collection(**settings)
+            out.upsert_many(ids, vectors, documents if out._core.options.text else None, None, [fit(m) for m in metadatas])
         if out is None:
-            settings = dict(dim=vectors.shape[1], metric=_CHROMA_SPACES[space], string_ids=True,
-                            text=any(d is not None for d in documents))
-            settings.update(options)
-            out = Collection(**settings)
-        out.upsert_many([str(i) for i in ids], vectors, documents if out._core.options.text else None, None,
-                        [dict(m) if m else {} for m in metadatas])
-        offset += len(ids)
-    if out is None:
-        raise ValueError("from_chroma: the collection is empty (its dimension is unknown)")
+            raise ValueError("from_chroma: the collection is empty (its dimension is unknown)")
+    except BaseException:
+        if out is not None:
+            out.close()
+        if new and os.path.isdir(path):
+            shutil.rmtree(path)
+        raise
     return out
 
 

@@ -366,27 +366,33 @@ Kept on purpose, so switching changes no numbers: hnswlib's `BFIndex` with "cosi
 
 | Module | Covers | Does not |
 |---|---|---|
-| `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index` | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
+| `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index`, `serialize_index`, `clone_index`, pickling | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
 | `annoy` | `AnnoyIndex` | |
 | `voyager` | `Index` | its 8-bit storage formats (both become hnsw-lite's SQ8) |
 | `usearch` | `Index` | several vectors a key (`multi=True`), metrics of your own |
-| `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document` | servers, tenants, a default embedding model (pass an `embedding_function`) |
-| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters, `query_points`, `scroll`, `count` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
+| `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document`, `errors` | servers, tenants, a default embedding model (pass an `embedding_function`) |
+| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
 
-What is not covered raises an error rather than being ignored; so does opening a directory or file written by the library itself. `test_dropin_fixes.py` runs random operations and filters through each module and the real library side by side.
+What is not covered raises an error rather than being ignored; so does opening a directory or file written by the library itself. CI runs about 300 unusual cases, and random operations and filters, through each module and the real library side by side (`test_dropin_edges.py`, `test_dropin_fixes.py`).
+
+Every module saves to a temporary file that then replaces the old one, so a full disk or a killed process leaves the old file; a damaged file is one clear error (`RuntimeError`; `OSError` for `annoy`); and threads may share an index.
 
 `chromadb` and `qdrant` keep each collection in a directory of its own inside the path given:
 
 - **A change is applied whole or not at all**: a batch with one wrong vector, a full disk or a killed process leaves the collection as it was before the change, or with all of it.
 - **Every change writes the whole collection** (0.1 s at 20,000 documents of 64 dimensions), so add documents in large batches. For steady small writes use [`Collection`](#collection), which appends to a log.
-- **One process at a time** may write to a directory.
+- **Several clients and processes may use one directory**: changes wait for each other (a lock on the file `.lock`), and each client reads the changes of the others at its next call. On a file system without locks (some network ones), one process at a time may write.
 - **One key may hold different types** in different documents, and payloads for `qdrant` may be nested (`"user.name"`, `"items[].price"` in filters). A range over lists or over integers beyond 2^53 is checked document by document.
 
 Where the results are not the same as the real library's:
 
 - `chromadb` compares a fraction as it is: `{"$lt": 2.5}` matches 2. ChromaDB 1.5.9 cuts the bound to 2 when the stored number is an integer.
 - `qdrant` accepts any string as a point's id, not only UUIDs.
-- `faiss`: `remove_ids` also works on HNSW indexes, which keep the other ids.
+- `chromadb` also accepts lists of mixed types and empty lists in `where`, and `query(ids=)` leaves out an id that is not there instead of failing.
+- `faiss`: `remove_ids` also works on HNSW indexes, which keep the other ids; `k=0` is allowed.
+- `usearch`: adding a stored key replaces its vector instead of raising an error, and the distance to a missing key is a `KeyError`.
+- `annoy`: searching before `build()` and adding after it are errors.
+- NaN and infinity are refused everywhere, in vectors and in queries.
 - Approximate searches build another graph, so they can miss other neighbors.
 
 ## Arrow, Parquet and importers
@@ -410,7 +416,7 @@ copy.upsert_arrow(table)                     # or from any Arrow table
 |---|---|---|
 | `from_hnswlib(path, space)` → `HnswIndex` | An hnswlib index file, directly: labels, vectors, `M` and `ef_construction`; elements marked deleted are left out. `space` is the one the file was built with (hnswlib does not store it). `read_hnswlib(path)` returns the raw labels, vectors and settings. | Nothing |
 | `from_faiss(index_or_path, metric=None)` → `HnswIndex` | A FAISS index or file: its vectors, and its IDs through `IndexIDMap`; IVF indexes are reconstructed through a direct map. Indexes storing compressed codes give their reconstructions. Pass `metric=Metric.COSINE` for vectors normalized for cosine. | `faiss-cpu` |
-| `from_chroma(collection, batch=1000)` → `Collection` | A Chroma collection, page by page: IDs as string keys, embeddings, documents as text, metadata; the metric from its `hnsw:space`. | A Chroma client |
+| `from_chroma(collection, batch=1000, mixed="error")` → `Collection` | A Chroma collection, page by page: IDs as string keys, embeddings, documents as text, metadata; the metric from its configuration. All metadata is read once first: a field with whole numbers and fractions becomes a float field; one that mixes other types is refused by name, or stored as text with `mixed="text"` (`hnsw-lite-migrate chroma --mixed-as-text`). | A Chroma client |
 | `read_vectors(path, limit=0, first=0)`, `read_ivecs(path, ...)` → arrays | `.fvecs`, `.bvecs`, `.ivecs` and `.fbin` files, the formats of public test data; `write_vectors(path, array)` and `write_ivecs(path, array)` write them. | Nothing |
 
 Checked against the libraries themselves: vectors read from hnswlib's own files equal its `get_items`, and hnswlib loads files written in the layout the reader expects; four FAISS index types give exactly FAISS's exact neighbors after import. A damaged or hostile hnswlib file (truncated, a flipped header byte, a header claiming terabytes) is refused with `ValueError` before anything is allocated.

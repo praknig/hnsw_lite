@@ -109,7 +109,7 @@ def test_chroma_reset_is_off_by_default_and_deletes_only_collections(tmp_path):
     assert client.get_collection("docs").count() == 1
     client = chroma(root, settings=C.Settings(allow_reset=True))
     assert client.reset() and client.list_collections() == []
-    assert sorted(p.name for p in root.iterdir()) == ["folder", "notes.txt"]
+    assert sorted(p.name for p in root.iterdir()) == [".lock", "folder", "notes.txt"]
     assert (root / "folder" / "a.txt").read_text() == "mine"
 
 
@@ -318,7 +318,7 @@ def test_only_the_files_in_use_are_kept(tmp_path):
     col = client.create_collection("docs")
     for i in range(5):
         col.add(ids=[str(i)], embeddings=X[i:i + 1])
-    folder, = tmp_path.iterdir()
+    folder, = (p for p in tmp_path.iterdir() if p.is_dir())
     assert len(list(folder.iterdir())) == 2
     (folder / "index-left-by-a-crash.hnsw").write_bytes(b"half")
     col = chroma(tmp_path).get_collection("docs")
@@ -329,7 +329,7 @@ def test_only_the_files_in_use_are_kept(tmp_path):
 
 def test_a_damaged_state_is_reported(tmp_path):
     chroma(tmp_path).create_collection("docs")
-    folder, = tmp_path.iterdir()
+    folder, = (p for p in tmp_path.iterdir() if p.is_dir())
     (folder / "state.json").write_text("{")
     with pytest.raises(ValueError, match="damaged"):
         chroma(tmp_path)

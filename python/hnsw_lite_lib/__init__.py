@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import json
 import math
+import threading
+import weakref
 from typing import Iterator, Any, Iterable, Mapping, Optional, Sequence, Union
 
 import numpy as np
@@ -340,19 +342,38 @@ def _free_ids(index, n: int) -> np.ndarray:
     return np.arange(start, start + n, dtype=np.uint64)
 
 
+_choosing = threading.Lock()
+_choosers: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()  # index -> its lock for choosing IDs
+
+
+def _add_choosing(self, vectors, metadata, threads: int) -> np.ndarray:
+    """Adds vectors under free IDs. Of several threads doing so one chooses at a time; an ID
+    that another one adds by number meanwhile is chosen again."""
+    with _choosing:
+        lock = _choosers.setdefault(self, threading.Lock())
+    with lock:
+        while True:
+            ids = _free_ids(self, 1 if vectors.ndim == 1 else vectors.shape[0])
+            try:
+                self._add(ids, vectors, metadata, threads)
+                return ids
+            except ValueError:
+                if not any(int(i) in self for i in ids):
+                    raise
+
+
 def _index_add(self, ids, vectors=None, metadata=None, threads: int = 0) -> Optional[np.ndarray]:
     """Adds one vector (an int id and a 1-D vector) or many (ids and a 2-D array).
     When ``vectors`` is omitted, ``ids`` is taken as the vectors, which get consecutive free
     IDs (0, 1, 2, ... in an index filled this way); these are returned.
     Everything is checked first: on any error nothing is added."""
-    assigned = None
-    if vectors is None:
+    choose = vectors is None
+    if choose:
         vectors = np.asarray(ids, dtype=np.float32)
         if vectors.ndim not in (1, 2):
             raise ValueError(f"vectors: expected a 1-D or 2-D array, got {vectors.ndim}-D")
         if vectors.ndim == 1 and isinstance(metadata, Mapping):
             metadata = [metadata]
-        assigned = ids = _free_ids(self, 1 if vectors.ndim == 1 else vectors.shape[0])
     else:
         vectors = np.asarray(vectors, dtype=np.float32)
         if np.isscalar(ids) or isinstance(ids, (np.integer,)):
@@ -361,8 +382,10 @@ def _index_add(self, ids, vectors=None, metadata=None, threads: int = 0) -> Opti
                 metadata = [metadata]
     if metadata is not None:
         metadata = [_clean(m) for m in metadata]
+    if choose:
+        return _add_choosing(self, vectors, metadata, threads)
     self._add(_ids(ids), vectors, metadata, threads)
-    return assigned
+    return None
 
 
 HnswIndex.add = _index_add

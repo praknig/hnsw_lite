@@ -52,11 +52,15 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 - Python: modules with the core of the APIs of Faiss, Annoy, Voyager, USearch, ChromaDB (in memory
   and on disk) and Qdrant's local client: `from hnsw_lite_lib import faiss, annoy, voyager,
-  usearch, chromadb, qdrant`. What they lack raises an error. See
+  usearch, chromadb, qdrant`. What they lack raises an error. Several clients and processes may use
+  one `chromadb` or `qdrant` directory at once, threads may share any index, and a save that fails
+  leaves the old file. See
   [docs/python.md](docs/python.md#coming-from-other-libraries).
 - Python: metrics by name (`HnswIndex(384, "cosine")`), and `add(vectors)` without IDs, which gives
   the vectors free ones and returns them.
-- `hnsw-lite-migrate` converts hnswlib and Faiss files and Chroma collections.
+- `hnsw-lite-migrate` converts hnswlib and Faiss files and Chroma collections, keeping a Chroma
+  collection's metric wherever it was set. Metadata fields of mixed types are refused by name, or
+  stored as text with `--mixed-as-text`.
 - A `Dockerfile` for `hnsw-lite serve`, and an image for each release.
 
 ### Fixed

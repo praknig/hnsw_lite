@@ -21,13 +21,14 @@ Kept on purpose, to change no numbers when switching: hnswlib's ``BFIndex`` with
 
 from __future__ import annotations
 
-import os
-import tempfile
+import io
+import threading
 from typing import Callable, Optional
 
 import numpy as np
 
 from . import FlatIndex, HnswIndex, HnswParams, Metric
+from ._compat import damaged, finite_rows, index_bytes, index_from, locked, put_rows, replace_file
 
 __all__ = ["Index", "BFIndex"]
 
@@ -75,6 +76,7 @@ class _Base:
         self._index = None
         self._max = 0
         self._live: set[int] = set()
+        self._lock = threading.RLock()
 
     def _check_init(self):
         if self._index is None:
@@ -127,36 +129,35 @@ class _Base:
     # marked-deleted vectors, max_elements and the search settings).
     _kind = None  # HnswIndex or FlatIndex
 
+    @locked
     def save_index(self, path: str):
         self._check_init()
-        with tempfile.TemporaryDirectory() as tmp:
-            inner = os.path.join(tmp, "index.idx")
-            self._index.save(inner)
-            with open(inner, "rb") as f:
-                body = f.read()
+        body = index_bytes(self._index)
         deleted_map = getattr(self, "_deleted", {})
         deleted = np.array(sorted(deleted_map), dtype=np.uint64)
         vectors = np.array([deleted_map[int(x)] for x in deleted], dtype=np.float32).reshape(len(deleted), self.dim)
         header = np.array([self._max, getattr(self, "ef", 0), getattr(self, "M", 0), getattr(self, "ef_construction", 0)], dtype=np.int64)
-        with open(path, "wb") as f:
-            f.write(_MAGIC)
-            np.savez(f, body=np.frombuffer(body, dtype=np.uint8), header=header, live=np.array(sorted(self._live), dtype=np.uint64),
-                     deleted=deleted, vectors=vectors, space=np.array(self.space))
+        f = io.BytesIO()
+        f.write(_MAGIC)
+        np.savez(f, body=np.frombuffer(body, dtype=np.uint8), header=header, live=np.array(sorted(self._live), dtype=np.uint64),
+                 deleted=deleted, vectors=vectors, space=np.array(self.space))
+        replace_file(path, [f.getbuffer()])
 
+    @locked
     def load_index(self, path: str, max_elements: int = 0, allow_replace_deleted: bool = False):
         with open(path, "rb") as f:
-            if f.read(len(_MAGIC)) != _MAGIC:
-                raise RuntimeError("Not an index saved by hnsw_lite_lib.hnswlib (hnswlib's own files are not readable)")
+            raw = f.read()
+        if not raw.startswith(_MAGIC):
+            raise RuntimeError("Not an index saved by hnsw_lite_lib.hnswlib (hnswlib's own files are not readable)")
+        with damaged(repr(path)):
+            f = io.BytesIO(raw)
+            f.seek(len(_MAGIC))
             data = np.load(f)
             body, header, live = data["body"].tobytes(), data["header"], data["live"]
             deleted, vectors, space = data["deleted"], data["vectors"], str(data["space"])
+            index = index_from(self._kind, body)
         if space != self.space:
             raise RuntimeError(f"The index was saved with space {space!r}, not {self.space!r}")
-        with tempfile.TemporaryDirectory() as tmp:
-            inner = os.path.join(tmp, "index.idx")
-            with open(inner, "wb") as f:
-                f.write(body)
-            index = self._kind.load(inner)
         if index.dim != self.dim:
             raise RuntimeError(f"The index has dimension {index.dim}, not {self.dim}")
         self._index = index
@@ -192,6 +193,7 @@ class Index(_Base):
     def _ef(self) -> int:
         return self.ef
 
+    @locked
     def init_index(self, max_elements: int, M: int = 16, ef_construction: int = 200, random_seed: int = 100,
                    allow_replace_deleted: bool = False):
         params = HnswParams()
@@ -211,6 +213,7 @@ class Index(_Base):
     def set_num_threads(self, num_threads: int):
         self.num_threads = int(num_threads)
 
+    @locked
     def add_items(self, data, ids=None, num_threads: int = -1, replace_deleted: bool = False):
         """Adds vectors; an existing label is replaced (and undeleted, as in hnswlib). With
         replace_deleted (allowed by init_index), each new label takes a deleted element's
@@ -221,25 +224,18 @@ class Index(_Base):
             raise RuntimeError("Replacement of deleted elements is disabled in constructor")
         vectors = _as_2d(data, self.dim)
         labels = _labels(ids, vectors.shape[0], self.get_current_count())
-        fresh = [i for i, label in enumerate(labels) if int(label) not in self._live and int(label) not in self._deleted]
-        if len(set(int(x) for x in labels)) != len(labels):
+        labels = labels.tolist()
+        fresh = sum(label not in self._live and label not in self._deleted for label in labels)
+        if len(set(labels)) != len(labels):
             raise RuntimeError("Duplicate labels in one call")
-        reused = min(len(fresh), len(self._deleted)) if replace_deleted else 0
-        if self.get_current_count() - reused + len(fresh) > self._max:
+        reused = min(fresh, len(self._deleted)) if replace_deleted else 0
+        if self.get_current_count() - reused + fresh > self._max:
             raise RuntimeError("The number of elements exceeds the specified limit")
+        put_rows(self._index, self._live, labels, finite_rows(vectors, self.dim), num_threads)
         for label in sorted(self._deleted)[:reused]:  # their places taken (hnswlib takes whichever it finds first)
             del self._deleted[label]
-        if fresh:
-            self._index.add(labels[fresh], vectors[fresh])
-            self._live.update(int(labels[i]) for i in fresh)
-        for i, label in enumerate(labels):
-            label = int(label)
-            if label in self._live and i not in fresh:
-                self._index.upsert(label, vectors[i])
-            elif label in self._deleted:
-                del self._deleted[label]
-                self._index.add(label, vectors[i])
-                self._live.add(label)
+        for label in labels:
+            self._deleted.pop(label, None)
 
     def _raw_search(self, query, k, ef):
         return self._index.search(query, k, ef)
@@ -247,6 +243,7 @@ class Index(_Base):
     def _raw_batch(self, queries, k, num_threads):
         return self._index.search_batch(queries, k, max(self.ef, k), threads=max(0, int(num_threads)))
 
+    @locked
     def mark_deleted(self, label: int):
         self._check_init()
         label = int(label)
@@ -258,13 +255,15 @@ class Index(_Base):
         self._index.remove(label)
         self._live.discard(label)
 
+    @locked
     def unmark_deleted(self, label: int):
         self._check_init()
         label = int(label)
         if label not in self._deleted:
             raise RuntimeError("The requested to undelete element is not deleted" if label in self._live else "Label not found")
-        self._index.add(label, self._deleted.pop(label))
+        self._index.add(label, self._deleted[label])
         self._live.add(label)
+        del self._deleted[label]
 
     def resize_index(self, new_size: int):
         if int(new_size) < self.get_current_count():
@@ -304,11 +303,13 @@ class BFIndex(_Base):
 
     _kind = FlatIndex
 
+    @locked
     def init_index(self, max_elements: int):
         self._index = FlatIndex(self.dim, self._metric)
         self._max = int(max_elements)
         self._live.clear()
 
+    @locked
     def add_items(self, data, ids=None):
         self._check_init()
         vectors = _as_2d(data, self.dim)
@@ -316,6 +317,7 @@ class BFIndex(_Base):
         fresh = [i for i, label in enumerate(labels) if int(label) not in self._live]
         if len(self._live) + len(fresh) > self._max:
             raise RuntimeError("The number of elements exceeds the specified limit")
+        vectors = finite_rows(vectors, self.dim)  # all of them, before the first is stored
         for i, label in enumerate(labels):
             self._index.upsert(int(label), vectors[i])
             self._live.add(int(label))
@@ -328,6 +330,7 @@ class BFIndex(_Base):
         norms = np.linalg.norm(queries.astype(np.float64), axis=1, keepdims=True)
         return (1.0 - norms * (1.0 - distances.astype(np.float64))).astype(np.float32)
 
+    @locked
     def delete_vector(self, label: int):
         self._check_init()
         if not self._index.remove(int(label)):

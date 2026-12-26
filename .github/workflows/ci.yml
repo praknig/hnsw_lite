@@ -532,11 +532,17 @@ jobs:
       - name: Test
         run: python -m pytest -q
 
-      # The adapters, with LangChain's own tests of vector stores, and the importers.
-      - name: Test with LangChain, LlamaIndex, Arrow, hnswlib and FAISS
+      # The adapters, with LangChain's own tests of vector stores, the importers, and every
+      # compatible module side by side with its library. Fixed versions: a release of one of
+      # them must not fail an unrelated change. No test may be skipped here.
+      - name: Test with LangChain, LlamaIndex, Arrow and the seven libraries
         if: runner.os == 'Linux' && matrix.python == '3.13'
+        env:
+          HNSW_LITE_NO_SKIPS: "1"
+          ANONYMIZED_TELEMETRY: "False"
         run: |
-          python -m pip install ".[test-adapters]" pyarrow hnswlib faiss-cpu
+          python -m pip install ".[test-adapters]" pandas pyarrow
+          python -m pip install annoy==1.17.3 chromadb==1.5.9 faiss-cpu==1.16.1 hnswlib==0.8.0 qdrant-client==1.21.0 usearch==2.26.6 voyager==2.2.4
           python -m pytest -q
 
   # The Rust, Go and Node.js bindings (bindings/), each built and tested as its users do.
