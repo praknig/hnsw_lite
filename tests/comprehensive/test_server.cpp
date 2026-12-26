@@ -42,7 +42,8 @@ struct Dir {
     }
 };
 
-/// A blocking connection to a server on this machine; gives up after 20 seconds.
+/// A blocking connection to a server on this machine; gives up after 2 minutes: an emulated
+/// CPU on a busy machine needs more than 20 seconds to add 2000 large vectors.
 class Client {
 public:
     explicit Client(std::uint16_t port) {
@@ -52,10 +53,10 @@ public:
         a.sin_port = htons(port);
         (void)inet_pton(AF_INET, "127.0.0.1", &a.sin_addr);
 #if defined(_WIN32)
-        const DWORD wait = 20000;
+        const DWORD wait = 120000;
         (void)setsockopt(s_, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&wait), sizeof wait);
 #else
-        const timeval wait{20, 0};
+        const timeval wait{120, 0};
         (void)setsockopt(s_, SOL_SOCKET, SO_RCVTIMEO, &wait, sizeof wait);
 #endif
         connected = ::connect(s_, reinterpret_cast<const sockaddr*>(&a), sizeof a) == 0;
