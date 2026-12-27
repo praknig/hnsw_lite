@@ -5,6 +5,7 @@
  */
 #pragma once
 #include <algorithm>
+#include <array>
 #include <mutex>
 #include <chrono>
 #include <atomic>
@@ -238,11 +239,14 @@ public:
     /// matches() (and liveness): an `and` with unindexed parts returns a superset.
     std::optional<std::vector<NodeId>> candidates() const { return candidates_of(root_); }
 
-    /// Packs live matching slots in [0, rows) into a 1-bit-per-slot bitset (1 = eligible).
-    /// Uses posting lists when available, otherwise vectorized matches_all().
-    void fill_bitset(NodeId rows, const IdMap& ids, NodeId exclude,
-                     std::vector<std::uint64_t>& bits) const;
+    /// Packs live matching slots in [0, rows) into a 1-bit-per-slot bitset (1 = eligible);
+    /// returns how many there are. Reads the posting lists of an equality, `in` or tag
+    /// condition on an indexed field, otherwise vectorized matches_all().
+    std::size_t fill_bitset(NodeId rows, const IdMap& ids, std::vector<std::uint64_t>& bits) const;
 
+    /// The compiled filter as bytes: equal for two filters of one unchanged index only if
+    /// they match the same rows (field and string numbers are the index's own).
+    std::string key() const;
 
 private:
     enum class K { True, False, Num, NumBetween, NumIn, Key, KeyIn, Bool, Tag, AnyTag, AllTags, Exists, And, Or, Not, GeoRadius, GeoBox, IntCmp, FloatCmp };
@@ -638,6 +642,76 @@ struct Page {
     std::optional<std::uint64_t> next;
 };
 
+/// The live rows matching a filter, one bit each, and how many there are.
+struct FilterBits {
+    std::vector<std::uint64_t> words;
+    std::size_t matches = 0;
+};
+
+/**
+ * @brief The match lists of the filters an index was searched with last, so that searches
+ *        repeating a filter do not go over every row again each time.
+ *
+ * Each list is good for one state of the index, given as IndexLock::writes(), which every
+ * change raises: any change drops them all. Bounded: kEntries lists of one bit per row, the
+ * least recently used leaving first. Thread-safe; a list in use outlives its entry.
+ */
+class FilterBitsCache {
+public:
+    static constexpr std::size_t kEntries = 8;
+    static constexpr std::size_t kMaxKey = std::size_t(1) << 16;  ///< longer filters (long `in` lists) are not kept
+
+    /// The list kept for `key`, or null.
+    std::shared_ptr<const FilterBits> find(const std::string& key, std::uint64_t writes) {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        if (writes != writes_) return nullptr;
+        for (Entry& e : entries_)
+            if (e.bits && e.key == key) {
+                e.used = ++clock_;
+                return e.bits;
+            }
+        return nullptr;
+    }
+    void put(std::string key, std::uint64_t writes, std::shared_ptr<const FilterBits> bits) {
+        if (key.size() > kMaxKey) return;
+        const std::lock_guard<std::mutex> guard(mutex_);
+        if (writes != writes_) {
+            for (Entry& e : entries_) e = Entry{};
+            writes_ = writes;
+        }
+        Entry* slot = &entries_[0];
+        for (Entry& e : entries_) {
+            if (e.bits && e.key == key) {  // another search made it meanwhile
+                slot = &e;
+                break;
+            }
+            if (e.used < slot->used) slot = &e;
+        }
+        *slot = Entry{std::move(key), std::move(bits), ++clock_};
+    }
+    void clear() noexcept {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        for (Entry& e : entries_) e = Entry{};
+    }
+    /// Lists held now (tests).
+    std::size_t size() const {
+        const std::lock_guard<std::mutex> guard(mutex_);
+        std::size_t n = 0;
+        for (const Entry& e : entries_) n += e.bits != nullptr;
+        return n;
+    }
+
+private:
+    struct Entry {
+        std::string key;
+        std::shared_ptr<const FilterBits> bits;
+        std::uint64_t used = 0;
+    };
+    mutable std::mutex mutex_;
+    std::array<Entry, kEntries> entries_;
+    std::uint64_t writes_ = 0, clock_ = 0;
+};
+
 /**
  * @brief "May this slot appear in results?": live, passes the compiled filter
  *        and passes the predicate (checked in that order, cheapest first).
@@ -649,12 +723,18 @@ struct Eligibility {
     NodeId exclude = kEmpty;  // a node to leave out (the old version during an update)
 
     const std::vector<NodeId>* rows = nullptr;  ///< SearchOptions::among, as rows: an exact search of these only
-    /// Optional 1-bit/slot pre-evaluated filter bitset (already incorporates liveness and exclude).
+    /// Optional 1-bit/slot pre-evaluated filter bitset (already incorporates liveness, not
+    /// `exclude`), and how many bits are set.
     const std::uint64_t* filter_bits = nullptr;
+    std::size_t filter_matches = 0;
+    void use(const FilterBits& bits) {
+        filter_bits = bits.words.data();
+        filter_matches = bits.matches;
+    }
     /// Linking only: a batch's pending nodes are candidates (for readers they do not exist).
     bool include_pending = false;
     bool operator()(NodeId n) const {
-        if (filter_bits) return (filter_bits[n >> 6] >> (n & 63)) & 1u;
+        if (filter_bits) return n != exclude && ((filter_bits[n >> 6] >> (n & 63)) & 1u);
         if (n == exclude || (include_pending ? ids->is_retired_unchecked(n) : ids->is_deleted_unchecked(n))) return false;
         if (filter && !filter->matches(n)) return false;
         if (predicate && !(*predicate)(ids->external_unchecked(n))) return false;

@@ -28,7 +28,7 @@ These are deliberate for the current stage:
 - **One process per durable directory**, enforced with a lock file; a checkpoint holds changes (not searches) while its snapshot is written.
 - **Filters are limited to 256 levels of nesting.** Combine many conditions with `in()`, `has_any_tag()` or a balanced tree instead.
 - **Dynamic metadata fields are never removed**, even when no vector uses them: field names are the schema, and removing one automatically would silently forget its type. Unused strings, by contrast, are reclaimed.
-- **Filter-aware graph construction is not implemented.** Very selective filters go to exact search; between roughly 1% and 10% selectivity the planner's thresholds matter most, and may need tuning per dataset.
+- **Filter-aware graph construction is not implemented.** Very selective filters go to exact search; between roughly 3% and 10% selectivity (from 1% for custom predicates, which are sampled rather than counted, and for more than 50,000 matches) the planner's thresholds matter most, and may need tuning per dataset.
 - **HNSW range search is approximate**, like k-nearest search; use `Strategy::ForceExact` when every vector in the radius must be found.
 - **Custom predicates must be thread-safe** when used with batch search, and the planner can only estimate them by sampling.
 - **Inner product costs more per search than L2 and cosine.** It is not a true distance: on data with very different lengths, a healthy graph needs more distance computations per query (measured on 500,000 recommendation-like vectors at `ef` 64: 1.35 times as many, and half the queries per second), and building took 2.3 times as long.

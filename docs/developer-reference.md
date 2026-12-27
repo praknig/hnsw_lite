@@ -694,6 +694,7 @@ struct SearchOptions {
 **How filtered searches are planned.** A filter that matches few vectors would make a graph search walk through many non-matching ones. So the planner estimates how many vectors match (exactly, from a [payload index](#46-searching), or from a sample of `sample_size` vectors) and:
 
 - **scans exactly** when at most `max_exact_matches` vectors (2000) **or** at most `max_exact_fraction` of them (1%) are expected to match;
+- **counts** when the sample says that fewer than `acorn_below` match, since 256 vectors cannot tell 1% from 2%, and scans exactly up to **3 times `max_exact_fraction` (3%) and 25 times `max_exact_matches` (50,000)** known matches: ACORN would miss some of so few and take as long. (Filters only: a custom `predicate` is never called for every vector to count, so its estimate remains the sample's.)
 - otherwise, below `acorn_below` (20%) matching, searches the graph **the ACORN way**: only matching vectors are scored and enter the beam, and a neighbor that fails the filter is looked through to its own neighbors (two hops) without computing its distance, which keeps the graph connected as the filter sees it. Its beam is `ef` × `acorn_ef_multiplier` (4). If it finds fewer than k matches (they lie beyond two hops of where it went), it falls back to the next strategy, so results are never worse than without it;
 - otherwise **searches the graph**, scoring every vector it visits, with `ef` multiplied by 1/selectivity, up to `max_ef_multiplier` (32) times.
 - **Exact fallback:** a graph or ACORN search the planner chose stops once it has computed more distances than `fallback_factor` (1) times the estimated matches (at least 4 × `ef`), and scans the matches exactly instead (`PlanReason::ExactFallback`, `strategy` `ForceExact`). This bounds filters correlated with the vectors, whose matches sit in a few regions the graph search reaches only after crossing much of the graph: measured on 30,000 clustered vectors of 16 dimensions (30 clusters, as test `pl20`) with a filter matching 3 of the clusters (10%) and 200 queries far from them, an average of 24,040 distances per query became 5,280 (4.6 times fewer), recall@10 unchanged (0.980). Results are the exact search's. Forced strategies are never changed; `fallback_factor = 0` turns it off.
@@ -706,7 +707,9 @@ Measured on 20,000 clustered 32-dimensional vectors, recall@10 against exact sea
 | 10% | 17× fewer, recall 1.000 | 1.6× fewer, recall 0.997 |
 | 20% | 3.8× fewer, recall 1.000 | 1.4× fewer, recall 0.997 |
 
-ACORN applies by default only where the exact scan would cost more than 2,000 distances and between 1% and 20% match, so on indexes of about 10,000 vectors or more.
+ACORN applies by default only where the exact scan would cost more than 2,000 distances and between 3% and 20% match (from 1% with more than 50,000 matches, or with a predicate), so on indexes of about 10,000 vectors or more.
+
+**Repeated filters.** Counting, ACORN and batch searches use a list of the filter's matches, one bit per vector. An `HnswIndex` keeps the lists of the last 8 filters (1 MB in all for a million vectors) until anything in it changes, so searches repeating a filter do not go over its columns again; `kept_filter_lists()` says how many it holds. The plan never depends on what is kept.
 
 ```cpp
 struct PlannerParams {
@@ -2118,6 +2121,7 @@ class HnswIndex {
     PlannerParams planner_params() const;
     const MetadataStore& metadata() const;
     std::size_t pooled_visited_lists() const;
+    std::size_t kept_filter_lists() const;
     CompactStats compact(const OperationOptions& options = {});
     CompactStats reorder(const OperationOptions& options = {});
     void save(const std::string& path, const OperationOptions& options = {}) const;

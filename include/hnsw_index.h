@@ -475,6 +475,8 @@ public:
     const MetadataStore& metadata() const { return metadata_; }
     /// Visited lists kept for reuse by searches (released by compact()).
     std::size_t pooled_visited_lists() const { return visited_pool_.idle_count(); }
+    /// Filters whose match lists are kept for the next searches (dropped by any change).
+    std::size_t kept_filter_lists() const { return filter_bits_.size(); }
 
     /// Rebuilds the index from the live vectors only, with dense internal
     /// numbers and no free slots. User IDs are kept. The new index is built
@@ -910,6 +912,10 @@ private:
     /// The ef and strategy a search uses, given SearchOptions::target_recall.
     std::pair<std::size_t, Strategy> effort(const SearchOptions& options, std::size_t k, std::size_t ef) const;
     mutable VisitedListPool visited_pool_;
+    mutable FilterBitsCache filter_bits_;
+    /// The filter's match list, kept from an earlier search or made (null instead, if
+    /// `only_kept`). The caller is inside a read of this index.
+    std::shared_ptr<const FilterBits> filter_bits(const CompiledFilter& filter, bool only_kept = false) const;
     mutable SharedPool pool_;
     IndexLock lock_;  // reads share it, changes take it alone (see IndexLock)
 };

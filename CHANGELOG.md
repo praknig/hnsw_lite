@@ -65,6 +65,9 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Fixed
 
+- **Filters matching about 1% to 3% of a large `HnswIndex` missed results** when the field had no payload index (and, at 2% to 3%, with one): SIFT1M at 1%, recall@10 0.75 at `ef` 16 and 0.95 at 256. The planner now counts a filter's matches when its sample finds few, and scans up to 3% of the vectors (50,000 at most) exactly: recall 1.00, in less time. Custom predicates are still sampled.
+- **Searches repeating a filter listed its matches again each time.** An `HnswIndex` now keeps the lists of the last 8 filters until it changes: with 10% of a million vectors matching, a search takes 0.7 ms instead of 3.0 (`ef` 16), or instead of 5.6 with a payload index. Same results.
+
 - **Adding vectors past 262,144 could write past the end of a visited list** (one byte, or up to 256 in a batch; most likely just after loading). Introduced after 0.4.1 with the smaller visited lists, so in no release.
 - **A collection's changes could wait forever behind searches.** Under searches overlapping without a pause, `add()`, `upsert()` and the like never got their turn. The collection's lock is now fair both ways: a waiting change goes before the searches that come after it, and the searches waiting for a change go before the next one.
 - **A reloaded collection no longer forgets its codec's maintenance.** After `load()`, or `open()` of an existing directory, `options().hnsw` held default values, so `maintain()` never checked the codec for drift. The graph's settings now come back with it.

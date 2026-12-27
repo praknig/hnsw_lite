@@ -2381,6 +2381,7 @@ std::vector<Candidate> HnswIndex::exact_scan(const float* query, std::size_t k, 
             while (bits != 0) {
                 const NodeId row = static_cast<NodeId>(w * 64 + static_cast<std::size_t>(std::countr_zero(bits)));
                 bits &= bits - 1;
+                if (row == eligible.exclude) continue;
                 ++stats.distance_computations;
                 top.push({dist(row), row});
             }
@@ -2413,8 +2414,18 @@ std::vector<Candidate> HnswIndex::exact_scan(const float* query, std::size_t k, 
     return top.take_sorted();
 }
 
+std::shared_ptr<const FilterBits> HnswIndex::filter_bits(const CompiledFilter& filter, bool only_kept) const {
+    const std::uint64_t writes = lock_.writes();  // the caller holds the lock: no change until it is done
+    std::string key = filter.key();
+    if (auto kept = filter_bits_.find(key, writes); kept || only_kept) return kept;
+    auto made = std::make_shared<FilterBits>();
+    made->matches = filter.fill_bitset(static_cast<NodeId>(storage_.size()), storage_.ids(), made->words);
+    filter_bits_.put(std::move(key), writes, made);
+    return made;
+}
+
 std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t k, std::size_t ef,
-                                                 const Eligibility& eligible, Strategy strategy,
+                                                 const Eligibility& asked, Strategy strategy,
                                                  const PlannerParams& params, SearchStats& stats,
                                                  VisitedList* reused_visited) const {
     if (k == 0 || live_ == 0) return {};
@@ -2423,15 +2434,30 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     const std::size_t asked_ef = ef;                  // before a plan widens it
 
     // Plan: no filter means a plain graph search unless exact search is forced.
+    Eligibility eligible = asked;               // with the filter's match list, once there is one
+    std::shared_ptr<const FilterBits> matching;  // keeps it
+    const bool listable = eligible.filter && !eligible.predicate && !eligible.rows && storage_.size() > 0;
     Strategy run = strategy == Strategy::ForceExact ? Strategy::ForceExact : Strategy::ForceGraph;
     stats.reason = strategy == Strategy::Auto ? PlanReason::NoFilter : PlanReason::Forced;
     if (eligible.rows) {  // a list of candidates (SearchOptions::among): scored exactly, whatever was asked
         run = Strategy::ForceExact;
         stats.reason = PlanReason::Forced;
     } else if (eligible.filtered()) {
-        const std::optional<std::size_t> counted =
-            (eligible.filter && !eligible.predicate) ? eligible.filter->exact_count() : std::nullopt;
-        const PlanDecision d = plan_search(storage_.size(), live_, eligible, counted, ef, strategy, params);
+        const std::optional<std::size_t> counted = listable ? eligible.filter->exact_count() : std::nullopt;
+        // A list kept from an earlier search only answers faster: what is planned must not
+        // depend on which searches came before.
+        if (listable && !counted && !eligible.filter_bits && (matching = filter_bits(*eligible.filter, true))) eligible.use(*matching);
+        PlanDecision d = plan_search(storage_.size(), live_, eligible, counted, ef, strategy, params);
+        if (listable && !d.exact_count && strategy == Strategy::Auto && d.strategy != Strategy::ForceGraph) {
+            // Few matches, by a sample too small to tell 1% from 2%, which decides between an
+            // exact scan and ACORN. Either is about to go over the filter's columns, so do
+            // that now and plan again with the count.
+            if (!eligible.filter_bits) {
+                matching = filter_bits(*eligible.filter);
+                eligible.use(*matching);
+            }
+            d = plan_search(storage_.size(), live_, eligible, eligible.filter_matches, ef, strategy, params);
+        }
         run = d.strategy;
         stats.reason = d.reason;
         stats.selectivity = d.selectivity;
@@ -2511,28 +2537,20 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
             ef = std::min(storage_.size(), clamped_count(double(asked_ef) * 2.0 * params.acorn_ef_multiplier, storage_.size()));
         }
     }
-    // Pre-evaluate a compact 1-bit/slot bitset for filtered ACORN traversal when its
-    // one-time cost beats per-visit filter checks: always for indexed filters (O(matches)
-    // posting scatter), and for unindexed filters when selectivity <= 20% (where 2-hop
-    // ACORN probes far more edges than a full column scan). Batch searches build it once
-    // in search_batch() and share it across all queries.
-    Eligibility run_eligible = eligible;
-    thread_local std::vector<std::uint64_t> tl_filter_bits;
-    if (run == Strategy::ForceAcorn &&
-        eligible.filter && !eligible.predicate && !eligible.filter_bits &&
-        storage_.size() > 0 && (stats.exact_count || stats.selectivity <= 0.20)) {
-        eligible.filter->fill_bitset(static_cast<NodeId>(storage_.size()), storage_.ids(),
-                                     eligible.exclude, tl_filter_bits);
-        run_eligible.filter_bits = tl_filter_bits.data();
+    // ACORN asks about far more nodes than match: from the match list, made once for all
+    // searches with this filter (search_batch() passes it).
+    if (run == Strategy::ForceAcorn && listable && !eligible.filter_bits && (stats.exact_count || stats.selectivity <= 0.20)) {
+        matching = filter_bits(*eligible.filter);
+        eligible.use(*matching);
     }
     if (run == Strategy::ForceAcorn) {
         stats.ef = ef;
         const std::span<const Candidate> starts = seeds.empty() ? std::span<const Candidate>(&*start, 1) : std::span<const Candidate>(seeds);
         if (reused_visited) {
-            found = acorn_level0(query, starts, ef, *reused_visited, run_eligible, &stats, budget, &over_budget);
+            found = acorn_level0(query, starts, ef, *reused_visited, eligible, &stats, budget, &over_budget);
         } else {
             auto visited = visited_pool_.acquire(storage_.size());
-            found = acorn_level0(query, starts, ef, *visited, run_eligible, &stats, budget, &over_budget);
+            found = acorn_level0(query, starts, ef, *visited, eligible, &stats, budget, &over_budget);
         }
         if (!over_budget && found.size() < k) {
             // The matches are scattered beyond two hops of where the search went:
@@ -2548,7 +2566,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
         const std::size_t sorted = rerank || paired ? 0 : k;
         auto run_level0 = [&](VisitedList& visited) {
             const Candidate first_entry[1] = {current};
-            found = search_level(query, first_entry, ef, 0, visited, kEmpty, run_eligible, &stats, nullptr, budget, &over_budget, sorted);
+            found = search_level(query, first_entry, ef, 0, visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted);
             if (!over_budget && found.size() < k) {
                 // The descent ended where few eligible nodes are reachable (possible
                 // after many removals without repair, or with a selective filter; links
@@ -2556,7 +2574,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
                 // always live.
                 const Candidate retry_entries[2] = {current, {distance_to(query, entry_), entry_}};
                 found = search_level(query, retry_entries, ef, 0,
-                                     visited, kEmpty, run_eligible, &stats, nullptr, budget, &over_budget, sorted);
+                                     visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted);
             }
         };
         if (reused_visited) {
@@ -2721,11 +2739,10 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
     const PlannerParams& params = options.planner ? *options.planner : planner_;
     std::vector<std::vector<SearchResult>> results(nq);
     if (nq == 0 || k == 0 || live_ == 0) return results;
-    std::vector<std::uint64_t> batch_bits;
+    std::shared_ptr<const FilterBits> matching;
     if (eligible.filter && !eligible.predicate && !eligible.rows && storage_.size() > 0 && nq >= 2) {
-        eligible.filter->fill_bitset(static_cast<NodeId>(storage_.size()), storage_.ids(),
-                                     eligible.exclude, batch_bits);
-        eligible.filter_bits = batch_bits.data();
+        matching = filter_bits(*eligible.filter);
+        eligible.use(*matching);
     }
     const std::pair<std::size_t, Strategy> how = effort(options, k, ef);  // (a pair: Clang 15 cannot capture structured bindings)
     std::atomic<bool> any_stopped{false};
@@ -2957,6 +2974,7 @@ CompactStats HnswIndex::reorder_unlocked(const OperationOptions& options) {
     live_ = order.size();
     free_slots_.clear();
     visited_pool_.clear();
+    filter_bits_.clear();
     return {live_, reclaimed};
 }
 
@@ -3078,6 +3096,7 @@ CompactStats HnswIndex::compact_unlocked(const OperationOptions& options) {
     removals_since_upkeep_ = 0;  // a rebuilt graph carries no churn
     updates_since_upkeep_ = 0;
     visited_pool_.clear();  // pooled lists were sized for the old, larger index
+    filter_bits_.clear();
     return {live_, reclaimed};
 }
 

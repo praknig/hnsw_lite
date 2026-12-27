@@ -441,9 +441,11 @@ A predicate may **search** the index it filters, including a batch search, but m
 
 A filtered HNSW search either scans the matching vectors exactly, or walks the graph while skipping vectors that fail the filter. A **query planner** chooses per query by estimating how many vectors match:
 
-- **Few matches:** exact scan. This is the default when at most 2,000 vectors, or at most 1%, match.
+- **Few matches:** exact scan. This is the default when at most 2,000 vectors, or at most 1%, match; and up to 3% (and 50,000 vectors) once a filter's matches are counted, which the planner does whenever its sample finds few.
 - **A middle range** (by default up to 20% matching): **ACORN** graph search. Only matching vectors are scored; when a neighbor fails the filter, the search looks through it to its own neighbors (two hops) without computing its distance, which keeps the graph connected as the filter sees it. Its beam is 4 times the requested `ef`.
 - **Many matches:** graph search, automatically searching wider (a larger `ef`) because some of the vectors it visits do not count.
+
+Searches that repeat a filter are faster than the first with it: the index remembers which vectors the last 8 filters match, until it changes.
 
 Measured on 20,000 clustered 32-dimensional vectors, recall@10 against exact search, ACORN against the widened graph search:
 
