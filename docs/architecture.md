@@ -81,6 +81,7 @@ hnsw-lite/
 │   └── scripts/
 │       ├── check_links.py      # CI: every link and anchor in the documentation resolves
 │       ├── classify_changes.sh # CI: documentation-only changes skip the builds
+│       ├── emulate.sh          # Runs a program on an emulated CPU (QEMU), at a bearable speed on every host
 │       ├── fuzz.sh             # Fuzzing every file loader with libFuzzer
 │       ├── gen_signatures.py   # CI: the developer reference's signature appendix, from the headers
 │       ├── rerun_unstarted.sh  # Which jobs those are

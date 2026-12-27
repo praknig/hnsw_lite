@@ -524,6 +524,7 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 150. **A timing test failed under emulation** (`sc11`, blocks 3.07 times slower than allowed 3 for): shuffle instructions are loops there. It checks the time on real CPUs only, the results everywhere.
 151. **Two nightly jobs could fail unseen.** The report waited for three of the five kinds of job: neither the long race and adversarial runs nor the vcpkg port could open an issue. It now waits for all.
 152. **A hang left no trace of where.** The runner's output was buffered when written to a pipe, so a job stopped by its time limit lost the names of the last tests. Each is now written as it finishes.
+153. **Emulated jobs took anything from 5 to 80 minutes, by the machine they landed on.** QEMU's translated code uses the full AVX registers, then calls helpers compiled to older SSE instructions without clearing the registers' upper halves. Recent Intel servers (Sapphire Rapids, Granite Rapids) punish that around every fused multiply-add: 129 ns each instead of 22, and `hf04` took 28 minutes instead of 1 to 7. [emulate.sh](../.github/scripts/emulate.sh) gives QEMU the same instruction followed by the clearing it omits; results are the same bits.
 
 ## Adversarial tests
 
@@ -635,7 +636,7 @@ A second workflow, [nightly.yml](../.github/workflows/nightly.yml), runs every n
 
 | Job | What it adds to the pull-request checks |
 |---|---|
-| Emulated Nehalem and Haswell, full suite | The two exhaustive file-corruption sweeps and the stress group, which pull requests skip under emulation. In 2 and 8 shards: some of GitHub's machines emulate AVX2 many times slower than others |
+| Emulated Nehalem and Haswell, full suite | The two exhaustive file-corruption sweeps and the stress group, which pull requests skip under emulation. In 2 and 8 shards, through [emulate.sh](../.github/scripts/emulate.sh), without which some of GitHub's machines emulate AVX2 many times slower than others |
 | ASan + UBSan, full suite | The same as on pull requests, but checking `master` itself every night |
 | ThreadSanitizer, full suite | Every test group, where pull requests check only the threaded groups |
 | vcpkg port | The port in `ports/` installed from the checkout (debug and release, with vcpkg's own checks), then `test_package` built through vcpkg's toolchain |

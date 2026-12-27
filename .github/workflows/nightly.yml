@@ -37,9 +37,8 @@ jobs:
           # Nehalem has no AVX: the plain C++ kernels.
           # Haswell: AVX2. Its TSX (hle, rtm) is switched off: QEMU cannot emulate it and
           # warns at every thread start, burying the output; hnsw-lite does not use it.
-          # Emulating AVX2 is fast on some runner hosts and up to 8 times slower on others
-          # (the same commit took 25 minutes one night and over 2 hours the next; in four
-          # shards, the slowest still took 68), so each shard is kept far from the limit.
+          # Emulating AVX2 was up to 20 times slower on some runner hosts than on others,
+          # until emulate.sh; the 8 shards keep each one far from the limit on any of them.
           - {cpu: Nehalem, qemu_cpu: Nehalem, shard: 1/2}
           - {cpu: Nehalem, qemu_cpu: Nehalem, shard: 2/2}
           - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 1/8}
@@ -68,7 +67,7 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
-          qemu-x86_64 -cpu ${{ matrix.qemu_cpu }} ./build/test_comprehensive --shard ${{ matrix.shard }} 2>&1 | tee test.log
+          bash .github/scripts/emulate.sh ${{ matrix.qemu_cpu }} ./build/test_comprehensive --shard ${{ matrix.shard }} 2>&1 | tee test.log
 
       - name: Summary
         if: always()
