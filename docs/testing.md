@@ -522,6 +522,8 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 148. **Every search listed its filter's matches again.** For ACORN that took most of the search: 2.6 ms of 3.1 at 10% of a million vectors. The last 8 lists are now kept until the index changes. Tests `pl24` to `pl27`, `c23`.
 149. **A CI job hung until its time limit, in QEMU rather than in the library.** `du14` forks children to kill them; under QEMU's user-mode emulation (8.2) a child forked just after a thread was joined can wait for ever for a lock of QEMU's own. A program of a thread and a fork, without this library, hung in 5 of 7 tries there and in none of 85,691 on a real CPU. `du14` is skipped under emulation, and everywhere a child silent for a minute fails the test and says where it stands.
 150. **A timing test failed under emulation** (`sc11`, blocks 3.07 times slower than allowed 3 for): shuffle instructions are loops there. It checks the time on real CPUs only, the results everywhere.
+151. **Two nightly jobs could fail unseen.** The report waited for three of the five kinds of job: neither the long race and adversarial runs nor the vcpkg port could open an issue. It now waits for all.
+152. **A hang left no trace of where.** The runner's output was buffered when written to a pipe, so a job stopped by its time limit lost the names of the last tests. Each is now written as it finishes.
 
 ## Adversarial tests
 
@@ -606,7 +608,7 @@ It does not run on pushes to a branch without a pull request; that would run eve
 |---|---|---|
 | Linux / GCC | Release | Full test suite, plus both benchmarks as a smoke test |
 | Linux / Clang | Release | Full test suite with a second compiler |
-| macOS ARM / Apple Clang | Release | Full test suite on **real ARM hardware** (Apple Silicon, the `macos-15` runner: GitHub retired macOS 14 images on 2026-11-02), using the NEON kernels; then the Python package, as in the Python row, on the same machine. "CI passed" tolerates this job if GitHub had no macOS machine for it (it is then abandoned without running, and a warning says so) |
+| macOS ARM / Apple Clang | Release | Full test suite on **real ARM hardware** (Apple Silicon, the `macos-15` runner: GitHub retired macOS 14 images on 2026-11-02), using the NEON kernels; then the Python package and the bindings, as in their rows, on the same machine. "CI passed" tolerates this job if GitHub had no macOS machine for it (it is then abandoned without running, a warning says so, and [rerun-unstarted.yml](../.github/workflows/rerun-unstarted.yml) runs it again, up to three times) |
 | Windows / MSVC | Release | Full test suite with Microsoft's compiler, including the MSVC-specific CPU detection |
 | Windows / MinGW GCC | Release | Full test suite with the MinGW toolchain, including the out-of-memory tests on Windows |
 | Linux / ASan + UBSan | Debug | Memory errors, leaks and undefined behavior (out-of-memory tests report SKIP) |
@@ -617,6 +619,7 @@ It does not run on pushes to a branch without a pull request; that would run eve
 | Linux / ThreadSanitizer | RelWithDebInfo | Data races in the concurrency, helpers, deletion, add_batch, codec, sq8, matryoshka, lean, review, codes_only, binary, pq, ivf, disk, health, upkeep, rebuild, wal, durable, sparse, collection, maintenance, presets, features, scoring, reorder, server, observe, multivector, tenants, named, mapped and tuning groups (33), plus the race tests and the adversarial concurrency tests |
 | Linux / Fuzzing | Clang, libFuzzer | Every file loader fuzzed for 60 seconds ([fuzz.sh](../.github/scripts/fuzz.sh)) |
 | Python (Linux, Windows, macOS; Python 3.9 and 3.13) | Release | The package built from source and its 51 pytest tests; on macOS these are steps of the macOS job, so that one scarce macOS machine is enough |
+| Bindings (Rust, Go, Node.js) | Release | Each built and tested as its users do, Go with its race detector ([action.yml](../.github/actions/bindings/action.yml)); on macOS these are steps of the macOS job |
 | Packaging | Release | `cmake --install` into a prefix, then `test_package` built against it with `find_package` (the build tree deleted first); `conan create` with C++20, which builds and runs `test_package` |
 | Linux / Coverage | Debug | Line and branch coverage; fails if it drops below 99% of lines or 97% of branches, and uploads an HTML report |
 
@@ -624,17 +627,19 @@ Each job fails on its own, so one broken platform never hides the results of the
 
 **Protecting `master`.** To make passing CI a requirement for merging: on GitHub, open **Settings → Branches → Add branch protection rule** for `master`, enable **Require status checks to pass before merging**, and select the CI jobs. Together with **Require a pull request before merging**, nothing reaches `master` without passing every platform.
 
+**Jobs that never started.** GitHub cancels a job that gets no machine within about 15 minutes, which happens to macOS jobs. After each run of CI or Wheels, `rerun-unstarted.yml` runs such a job again ([rerun_unstarted.sh](../.github/scripts/rerun_unstarted.sh)), unless any job really failed, or the branch has a newer run. A job that failed is never run again by itself: failures are for people to look at.
+
 ### Nightly run
 
 A second workflow, [nightly.yml](../.github/workflows/nightly.yml), runs every night at 02:00 UTC on `master`, and on demand from the Actions tab (**Nightly**, then **Run workflow**). It runs what pull requests skip to stay fast:
 
 | Job | What it adds to the pull-request checks |
 |---|---|
-| Emulated Nehalem and Haswell, full suite | The two exhaustive file-corruption sweeps and the stress group, which pull requests skip under emulation |
+| Emulated Nehalem and Haswell, full suite | The two exhaustive file-corruption sweeps and the stress group, which pull requests skip under emulation. In 2 and 8 shards: some of GitHub's machines emulate AVX2 many times slower than others |
 | ASan + UBSan, full suite | The same as on pull requests, but checking `master` itself every night |
 | ThreadSanitizer, full suite | Every test group, where pull requests check only the threaded groups |
 | vcpkg port | The port in `ports/` installed from the checkout (debug and release, with vcpkg's own checks), then `test_package` built through vcpkg's toolchain |
 
-**The report:** each run's page shows a table of job results, and for each job the distance code used, the totals, any failed tests and the first lines of any sanitizer report (made by [summarize_tests.sh](../.github/scripts/summarize_tests.sh)). Each job's full test log is attached as an artifact for 14 days. If any job fails, an issue labelled `nightly-failure` is opened, or, if one is already open, commented on, so a recurring failure produces one issue rather than one per night. Watching the repository on GitHub turns these into email notifications.
+**The report:** each run's page shows a table of job results, and for each job the distance code used, the totals, any failed tests, the first lines of any sanitizer report and, if the run stopped early, the last test that finished (made by [summarize_tests.sh](../.github/scripts/summarize_tests.sh)). Each job's full test log is attached as an artifact for 14 days. If any job fails, whichever it is, an issue labelled `nightly-failure` is opened, or, if one is already open, commented on, so a recurring failure produces one issue rather than one per night. Watching the repository on GitHub turns these into email notifications.
 
 GitHub pauses scheduled workflows on public repositories after 60 days without activity (and emails a warning first); any commit restarts them.

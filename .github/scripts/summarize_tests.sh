@@ -20,6 +20,10 @@ if [ -n "$totals" ]; then
     echo "**$totals**"
 else
     echo "**The run stopped before printing its totals** (a crash, a sanitizer report or a timeout). See the log artifact."
+    last=$(grep -oE '^  (PASS|FAIL|SKIP)  [^ ]+' "$log" | tail -1 | awk '{print $2}' || true)
+    [ -n "$last" ] && echo && echo "Last test to finish, just before the one that stopped it: \`$last\`"
+    deadlock=$(grep -m1 '^DEADLOCK:' "$log" || true)
+    [ -n "$deadlock" ] && echo && echo "\`$deadlock\`"
 fi
 failed=$(sed -n '/^Failed tests:/,$p' "$log" | grep -E '^  [a-z0-9_]+\.' || true)
 if [ -n "$failed" ]; then

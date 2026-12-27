@@ -179,6 +179,11 @@ jobs:
           python -m pip install ".[test]"
           python -m pytest -q
 
+      # The bindings on macOS, here for the same reason.
+      - name: Rust, Go and Node.js bindings (macOS)
+        if: ${{ !cancelled() && runner.os == 'macOS' }}
+        uses: ./.github/actions/bindings
+
   # Older x86 CPUs, emulated with QEMU. GitHub's machines all support AVX2 or
   # better, so without this the plain C++ distance code never runs in CI. The
   # build uses runtime dispatch (no -march), so the same binary runs on both.
@@ -551,57 +556,17 @@ jobs:
           python -m pip install annoy==1.17.3 chromadb==1.5.9 faiss-cpu==1.16.1 hnswlib==0.8.0 qdrant-client==1.21.0 usearch==2.26.6 voyager==2.2.4
           python -m pytest -q
 
-  # The Rust, Go and Node.js bindings (bindings/), each built and tested as its users do.
+  # The Rust, Go and Node.js bindings (bindings/). On macOS they are steps of the macOS job.
   bindings:
-    name: Bindings (Rust, Go, Node.js) / ${{ matrix.os }}
+    name: Bindings (Rust, Go, Node.js) / ubuntu-24.04
     needs: changes
     if: needs.changes.outputs.code == 'true'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, macos-15]
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v5
 
-      - uses: actions/setup-go@v6
-        with:
-          go-version: stable
-          cache: false
-
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 22
-
-      - name: "Rust"
-        working-directory: bindings/rust
-        run: |
-          cargo test
-          cargo run --example search
-
-      - name: "Go: install the shared library, then test with the race detector"
-        run: |
-          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON -DHNSW_LITE_BUILD_TESTS=OFF \
-            -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF -DHNSW_LITE_BUILD_TOOLS=OFF
-          cmake --build build --parallel 4
-          cmake --install build --prefix "$PWD/prefix"
-          command -v pkg-config || brew install pkgconf
-          cd bindings/go
-          export PKG_CONFIG_PATH="$OLDPWD/prefix/lib/pkgconfig" CGO_LDFLAGS="-Wl,-rpath,$OLDPWD/prefix/lib"
-          go vet ./...
-          go test -race ./...
-
-      - name: "Node.js"
-        working-directory: bindings/node
-        run: |
-          npm install
-          npm test
-
-      - name: "TypeScript types"
-        if: runner.os == 'Linux'
-        working-directory: bindings/node
-        run: npx -y -p typescript@5 tsc --noEmit --strict --target es2022 --lib es2023,dom index.d.ts
+      - uses: ./.github/actions/bindings
 
   ci-passed:
     name: CI passed
@@ -637,6 +602,6 @@ jobs:
               exit 1
             fi
             cut -f1 never-ran.tsv | while read -r name; do
-              echo "::warning title=Not run: $name::GitHub had no macOS machine for this job, so it did not run. Re-run failed jobs to check it."
+              echo "::warning title=Not run: $name::GitHub had no macOS machine for this job, so it did not run. It is run again by itself, up to three times (rerun-unstarted.yml)."
             done
           fi

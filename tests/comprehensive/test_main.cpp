@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
             current_group = t->group;
             std::printf("[%s]\n", current_group.c_str());
         }
+        std::fflush(stdout);  // into a file or pipe too: if this test hangs, the log shows how far the run got
         g_failures = 0;
         alloc_hook::disarm();
         std::string error, skip_reason;
