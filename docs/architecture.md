@@ -194,7 +194,7 @@ hnsw-lite/
 ├── bindings/                   # Rust, Go and Node.js, on the C interface
 ├── tests/
 │   ├── data/                   # Golden files of format versions 1 to 3 (flat, HNSW, IVF, codecs), for compatibility
-│   ├── comprehensive/          # All 1,129 tests, one file per group, with a built-in runner (test_main.cpp)
+│   ├── comprehensive/          # All 1,135 tests, one file per group, with a built-in runner (test_main.cpp)
 │   ├── test_adversarial.cpp    # Tries to break it: absurd sizes, leaks, unbounded growth
 │   ├── test_races.cpp          # Threads deliberately colliding on every kind of operation
 │   ├── test_c_abi.c            # The C interface, used from C
@@ -610,7 +610,10 @@ A search computes thousands of distances, and each one has three possible paths:
 A filtered HNSW search can either scan the matching vectors exactly, or search the graph while treating non-matching vectors like removed ones (traveled through, never returned). The planner chooses per query:
 
 1. **Estimate the number of matches:** exactly from the payload index when the filter allows it (and there is no predicate), exactly by checking every slot when the index is smaller than the sample size, otherwise from a deterministic sample of 256 live vectors.
-2. **Choose:** exact search if the expected matches are at most `max_exact_matches` (default 2,000) **or** their fraction is at most `max_exact_fraction` (default 1%); otherwise **ACORN** below `acorn_below` (20%), with the beam multiplied by `acorn_ef_multiplier` (4); otherwise graph search, with `ef` widened by 1 / selectivity, up to `max_ef_multiplier` (32) times.
+2. **Choose:** exact search if the expected matches are at most `max_exact_matches` (default 2,000) **or** their fraction is at most `max_exact_fraction` (default 1%), or if the matches, **counted**, are at most 3 and 25 times these limits (3%, 50,000); otherwise **ACORN** below `acorn_below` (20%), with the beam multiplied by `acorn_ef_multiplier` (4); otherwise graph search, with `ef` widened by 1 / selectivity, up to `max_ef_multiplier` (32) times.
+3. **Count when it matters:** if the sample says ACORN or exact search, `search_impl` makes the filter's match list (`CompiledFilter::fill_bitset`, one bit per slot, from posting lists or the columns) and plans again with the exact count. Both strategies need the list anyway. Not for predicates, which may be slow.
+
+**Kept match lists.** `FilterBitsCache` holds the lists of the last 8 filters, by the compiled filter's bytes (`CompiledFilter::key()`) and by `IndexLock::writes()`, a number every change of the index raises: a list made before any change is never used after it. Searches hold the lock while they read, so the number cannot move under them.
 
 **The exact fallback.** The estimate cannot see correlation between a filter and the vectors: a filter matching whole clusters looks like any other of its size, but a graph search finds its matches only after crossing much of the graph (measured on 30,000 clustered vectors, a filter matching 3 of 30 clusters and queries far from them: 24,040 distances per query for about 3,000 matches, 5,280 with the fallback). So a graph or ACORN search the planner chose carries a budget of distances (`fallback_factor` times the estimated matches, at least 4 × ef), checked as `search_level` and `acorn_level0` expand nodes; past it, `search_impl` runs the exact scan instead, whose results it returns. The cost is at most (fallback_factor + 1) times the exact scan's, recall never lower.
 

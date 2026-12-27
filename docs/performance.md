@@ -120,7 +120,8 @@ Cosine and L2 need the least work per search. Inner product is not a true distan
 
 ### Filters
 
-- The planner's defaults (exact scan for at most 2,000 matches or 1% of vectors) suit most data. On very large indexes, lower `max_exact_fraction`: 1% of 100 million vectors is a million distance computations.
+- Repeat filters where you can: an index keeps the match lists of the last 8 until it changes, so that only the first search with a filter reads its columns. Measured on a million vectors of 128 dimensions (SIFT1M, `ef` 16, one thread), before and with the lists: 10% matching, 3.0 → 0.7 ms a search; 1%, 3.0 → 0.5 ms (and recall@10 0.75 → 1.00, being counted and scanned). A filter used once costs what it did, about 6 ms there for a range on a field without a payload index.
+- The planner's defaults (exact scan for at most 2,000 matches or 1% of vectors, or 3% and 50,000 once counted) suit most data. On very large indexes, lower `max_exact_fraction`: 1% of 100 million vectors is a million distance computations.
 - Call `create_payload_index(field)` for keyword, boolean or tag fields you filter or facet on often: the planner counts matches exactly, and selective filters and facets read only the matching rows. **Posting lists** (with `create_payload_index`): for each value of an indexed keyword, boolean or tag field, the sorted rows holding it, kept with the counts. Filters of equality, `in` and tag conditions (and their `and`/`or`) read them instead of every row: measured on 300,000 documents with a filter matching 0.1%, counting matches 555× faster, a filtered search 158×, facets with the filter 65×, facets over everything 1,532×.
 - Prefer `in` and `has_any_tag` over long chains of `||`: they are evaluated in one step.
 - `SearchStats` shows what the planner chose and how much work the search did; use it to check a slow query.

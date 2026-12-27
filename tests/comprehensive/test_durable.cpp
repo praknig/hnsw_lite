@@ -399,11 +399,35 @@ TEST(durable, du13_an_operation_unfinished_at_a_crash) {
     std::filesystem::remove_all(copy);
 }
 
+#ifndef _WIN32
+namespace {
+/// What each thread of a process is waiting for, as Linux tells it (nothing elsewhere).
+void print_threads_of(pid_t process) {
+    const std::filesystem::path tasks = "/proc/" + std::to_string(process) + "/task";
+    std::error_code none;
+    for (const auto& task : std::filesystem::directory_iterator(tasks, none)) {
+        std::printf("      thread %s:", task.path().filename().c_str());
+        for (const char* what : {"stat", "wchan", "syscall"}) {
+            std::ifstream in(task.path() / what);
+            std::string line;
+            if (std::getline(in, line)) std::printf(" %s=%.80s", what, line.c_str());
+        }
+        std::printf("\n");
+    }
+    std::fflush(stdout);
+}
+}  // namespace
+#endif
+
 TEST(durable, du14_real_process_kills) {
 #ifdef _WIN32
     SKIP("needs fork (POSIX)");
 #else
     if constexpr (!HNSW_ALLOC_HOOK) SKIP("fork under sanitizers is unreliable");
+    // QEMU 8.2 (user mode) copies locks of its own that a thread just joined may still hold: the
+    // child then waits for ever before running a line of ours. A program of nothing but a joined
+    // thread and a fork hangs the same way there, and never in 85,000 forks on a real CPU.
+    if (emulated_cpu()) SKIP("fork after a thread hangs in QEMU itself");
     // A child writes a known sequence, telling the parent after each acknowledged
     // addition; the parent kills it (SIGKILL) at a random moment and recovers. Every
     // acknowledged addition must be there, and nothing but a prefix of the sequence.
@@ -433,7 +457,21 @@ TEST(durable, du14_real_process_kills) {
             ::close(pipe_fd[1]);
             const auto kill_after = static_cast<std::uint32_t>(20 + rng() % 400);
             std::uint32_t acked = 0, value = 0;
-            while (acked < kill_after && ::read(pipe_fd[0], &value, sizeof value) == sizeof value) acked = value;
+            // Each addition takes milliseconds: a child silent for a minute is stuck. Say where, and
+            // fail, rather than wait for ever (a CI job once did, until it was cancelled: QEMU, above).
+            pollfd ready{pipe_fd[0], POLLIN, 0};
+            bool stuck = false;
+            while (acked < kill_after && !stuck) {
+                const int events = ::poll(&ready, 1, 60000);
+                if (events < 0 && errno == EINTR) continue;
+                if (events == 0) stuck = true;
+                else if (::read(pipe_fd[0], &value, sizeof value) == sizeof value) acked = value;
+                else break;
+            }
+            if (stuck) {
+                std::printf("    the child is stuck: durability mode %d, round %d, %u additions acknowledged\n", int(mode), round, unsigned(acked));
+                print_threads_of(child);
+            }
             ::kill(child, SIGKILL);
             int status = 0;
             ::waitpid(child, &status, 0);
@@ -443,13 +481,13 @@ TEST(durable, du14_real_process_kills) {
             auto h = HnswIndex::open_durable(dir, 8, Metric::L2, {}, Schema::dynamic(), {}, &st);
             bool prefix = h->size() >= acked && h->size() <= acked + 1;  // an addition being made may be in the log
             for (std::uint64_t i = 0; i < h->size() && prefix; ++i) prefix = h->get_vector(i) && *h->get_vector(i) == data[i];
-            ok = ok && prefix;
+            ok = ok && prefix && !stuck;
             ++runs;
             h.reset();
             std::filesystem::remove_all(dir);
         }
     }
-    std::printf("    %d kills (3 modes x 3), every acknowledged addition recovered\n", runs);
+    if (ok) std::printf("    %d kills (3 modes x 3), every acknowledged addition recovered\n", runs);
     CHECK(ok && runs == 9);
 #endif
 }

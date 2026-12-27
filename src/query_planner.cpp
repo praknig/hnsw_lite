@@ -3,7 +3,9 @@
  * @brief Compiled filters and the query planner (see filter.h for the design).
  */
 #include <algorithm>
+#include <bit>
 #include <cmath>
+#include <cstring>
 #include <random>
 
 #include <iterator>
@@ -252,43 +254,68 @@ void CompiledFilter::matches_all(NodeId rows, std::vector<std::uint8_t>& out) co
     if (rows > 0) eval_all(root_, rows, out.data());
 }
 
-void CompiledFilter::fill_bitset(NodeId rows, const IdMap& ids, NodeId exclude,
-                                 std::vector<std::uint64_t>& bits) const {
+std::string CompiledFilter::key() const {
+    std::string out;
+    const auto put = [&out](const auto& x) { out.append(reinterpret_cast<const char*>(&x), sizeof x); };
+    for (const CNode& c : nodes_) {  // every field that eval() reads, lists after their length
+        put(c.kind), put(c.field), put(c.field2), put(c.op);
+        out.push_back(static_cast<char>(c.field_is_int | c.field2_is_int << 1 | c.lit_is_int << 2 | c.lit2_is_int << 3 | c.b << 4));
+        put(c.i), put(c.i2), put(c.f), put(c.f2), put(c.id);
+        for (const double g : c.g) put(g);
+        put(c.nums.size());
+        for (const Value& v : c.nums) put(v.type), put(v.i), put(v.f);
+        put(c.ids.size());
+        for (const std::uint32_t id : c.ids) put(id);
+        put(c.children.size());
+        for (const int child : c.children) put(child);
+    }
+    put(root_);
+    return out;
+}
+
+std::size_t CompiledFilter::fill_bitset(NodeId rows, const IdMap& ids, std::vector<std::uint64_t>& bits) const {
     const std::size_t words = (std::size_t(rows) + 63) / 64;
     bits.assign(words, 0);
-    // Direct posting-list scatter for single indexed equality/tag filters (no temp vector allocation).
+    // The posting lists of one condition on an indexed field, scattered: O(matches).
     const CNode& root = nodes_[static_cast<std::size_t>(root_)];
     const MetadataStore& s = *store_;
-    std::span<const NodeId> posting;
-    bool direct = false;
-    if (root.kind == K::Bool && root.op == CompareOp::Eq && s.is_indexed(root.field)) {
-        posting = s.posting(root.field, root.b ? 1u : 0u);
-        direct = true;
-    } else if (root.kind == K::Key && root.op == CompareOp::Eq && s.is_indexed(root.field)) {
-        posting = s.posting(root.field, root.id);
-        direct = true;
-    } else if (root.kind == K::Tag && s.is_indexed(root.field)) {
-        posting = s.posting(root.field, root.ids[0]);
-        direct = true;
-    }
-    if (direct) {
-        for (NodeId slot : posting)
-            if (slot < rows && slot != exclude && !ids.is_deleted_unchecked(slot))  // GCOVR_EXCL_BR_LINE: posting slots are always < rows
-                bits[slot >> 6] |= std::uint64_t{1} << (slot & 63);
-        return;
+    const std::uint32_t one = root.kind == K::Bool ? (root.b ? 1u : 0u) : root.id;
+    std::span<const std::uint32_t> values;
+    if ((root.kind == K::Bool || root.kind == K::Key) && root.op == CompareOp::Eq) values = {&one, 1};
+    else if (root.kind == K::KeyIn || root.kind == K::Tag || root.kind == K::AnyTag) values = root.ids;
+    std::size_t matches = 0;
+    if (!values.empty() && s.is_indexed(root.field)) {
+        for (const std::uint32_t value : values)
+            for (const NodeId slot : s.posting(root.field, value))
+                if (slot < rows && !ids.is_deleted_unchecked(slot))  // GCOVR_EXCL_BR_LINE: posting slots are always < rows
+                    bits[slot >> 6] |= std::uint64_t{1} << (slot & 63);
+        for (const std::uint64_t w : bits) matches += static_cast<std::size_t>(std::popcount(w));  // (a row with two of the tags once)
+        return matches;
     }
     // General path: vectorized column evaluation packed into 1 bit per slot.
     thread_local std::vector<std::uint8_t> tl_bytes;
     matches_all(rows, tl_bytes);
     const std::uint8_t* m = tl_bytes.data();
     for (std::size_t w = 0; w < words; ++w) {
-        const NodeId base = static_cast<NodeId>(w << 6);
-        const NodeId end = static_cast<NodeId>(std::min<std::size_t>(std::size_t(base) + 64, rows));
+        const std::size_t base = w << 6, end = std::min<std::size_t>(base + 64, rows);
         std::uint64_t word = 0;
-        for (NodeId r = base; r < end; ++r)
-            if (m[r] && r != exclude && !ids.is_deleted_unchecked(r)) word |= std::uint64_t{1} << (r - base);
+        if (std::endian::native == std::endian::little && end - base == 64) {
+            for (std::size_t b = 0; b < 8; ++b) {  // eight bytes of 0 or 1 at once: their low bits gathered in the top byte
+                std::uint64_t eight;
+                std::memcpy(&eight, m + base + 8 * b, sizeof eight);
+                word |= ((eight * 0x0102040810204080ull) >> 56) << (8 * b);
+            }
+        } else {
+            for (std::size_t r = base; r < end; ++r) word |= std::uint64_t{m[r]} << (r - base);
+        }
+        for (std::uint64_t left = word; left != 0; left &= left - 1) {  // the matches that are live
+            const int bit = std::countr_zero(left);
+            if (ids.is_deleted_unchecked(static_cast<NodeId>(base + static_cast<std::size_t>(bit)))) word &= ~(std::uint64_t{1} << bit);
+        }
+        matches += static_cast<std::size_t>(std::popcount(word));
         bits[w] = word;
     }
+    return matches;
 }
 
 void CompiledFilter::eval_all(int index, NodeId rows, std::uint8_t* out) const {
@@ -546,6 +573,13 @@ void validate(const PlannerParams& p) {
     if (p.seeds < 1) throw std::invalid_argument("PlannerParams::seeds must be at least 1");
 }
 
+namespace {
+// A filter known (counted, not estimated) to match this many times the planner's exact
+// limits, both of them, is still scanned exactly rather than searched the ACORN way: by
+// default up to 3% of the vectors and 50,000 matches.
+constexpr double kNarrowFraction = 3.0, kNarrowMatches = 25.0;
+}  // namespace
+
 PlanDecision plan_search(std::size_t capacity, std::size_t live, const Eligibility& eligible,
                          std::optional<std::size_t> exact_matches, std::size_t ef, Strategy forced,
                          const PlannerParams& params) {
@@ -589,6 +623,13 @@ PlanDecision plan_search(std::size_t capacity, std::size_t live, const Eligibili
         d.strategy = Strategy::ForceExact;
         d.reason = PlanReason::MatchCount;
     } else if (d.selectivity <= params.max_exact_fraction) {
+        d.strategy = Strategy::ForceExact;
+        d.reason = PlanReason::MatchFraction;
+    } else if (d.exact_count && d.selectivity < params.acorn_below && d.selectivity <= kNarrowFraction * params.max_exact_fraction &&
+               double(d.estimated_matches) <= kNarrowMatches * double(params.max_exact_matches)) {
+        // Few enough that too few matches lie within ACORN's two hops of each other: it
+        // misses some whatever its beam (measured on SIFT1M at 1% of matches: recall 0.95 at
+        // ef 256, at 2% 0.88 to 0.99), and takes as long as reading them all.
         d.strategy = Strategy::ForceExact;
         d.reason = PlanReason::MatchFraction;
     } else if (d.selectivity < params.acorn_below) {

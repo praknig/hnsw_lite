@@ -14,8 +14,12 @@ TEST(planner, pl01_sampled_selectivity_is_accurate) {
         SearchStats st;
         SearchOptions o = with_filter(Filter::lt("bucket", pct));
         o.stats = &st;
+        o.strategy = Strategy::ForceGraph;  // nothing depends on it: the sample's estimate
         fx.hnsw->search(fx.queries[0], 10, 64, o);
         CHECK(!st.exact_count && std::fabs(st.selectivity - pct / 100.0) < 0.08);
+        o.strategy = Strategy::Auto;  // few enough for an exact scan: counted
+        fx.hnsw->search(fx.queries[0], 10, 64, o);
+        CHECK(st.exact_count && st.estimated_matches == std::size_t(30 * pct));
     }
 }
 
@@ -342,7 +346,10 @@ TEST(planner, pl17_exact_counts_for_every_filter_kind) {
     SearchOptions o = with_filter(Filter::in("category", {"tech"}));
     o.stats = &st;
     plain.search(data[0], 5, 64, o);
-    CHECK(!st.exact_count && std::fabs(st.selectivity - 0.2) < 0.08);  // no payload index: sampled
+    CHECK(st.exact_count && st.estimated_matches == reference_ids(600, *o.filter).size());  // no payload index: few by a sample, so counted
+    o.strategy = Strategy::ForceGraph;
+    plain.search(data[0], 5, 64, o);
+    CHECK(!st.exact_count && std::fabs(st.selectivity - 0.2) < 0.08);  // sampled only
     CHECK(h.metadata().value_count(*h.metadata().find_field("category"), 999999) == 0);  // unknown value ID
 }
 
@@ -478,4 +485,244 @@ TEST(planner, pl22_filters_that_follow_the_data) {
     PlannerParams none;
     none.seeds = 0;
     CHECK_THROWS_AS(std::invalid_argument, validate(none));
+}
+
+TEST(planner, pl23_narrow_filters_are_counted_and_scanned) {
+    // A sample of 256 cannot tell 1% of matches from 2%, and ACORN misses some of so few. A
+    // filter on fields without an index is counted instead, and up to three times the exact
+    // limits scanned: right answers, whichever side of the limit the matches fall.
+    const std::size_t n = 6000;
+    const auto data = clustered(n, 16, 20, 2301);
+    HnswIndex h(16, Metric::L2);
+    for (std::uint64_t i = 0; i < n; ++i)
+        h.add(i, data[i], Metadata().set("u", std::int64_t(i % 200)).set("t", "t" + std::to_string(i % 200)));
+    h.create_payload_index("t");
+    PlannerParams p;
+    p.max_exact_matches = 20;  // so that the fraction decides at this size: 1%, and 3% (or 500 matches) if counted
+    p.fallback_factor = 0;     // the decision itself
+    const auto run = [&](const Filter& f, const PlannerParams& params, Strategy s = Strategy::Auto) {
+        SearchStats st;
+        SearchOptions o = with_filter(f, s);
+        o.planner = params;
+        o.stats = &st;
+        CHECK(h.search(data[7], 10, 64, o).size() == 10);
+        return st;
+    };
+    const auto text = [](int k) {
+        std::vector<Value> v;
+        for (int i = 0; i < k; ++i) v.push_back(Value::of_keyword("t" + std::to_string(i)));
+        return Filter::in("t", v);
+    };
+    for (const int k : {1, 2, 3, 5, 7, 20}) {  // 0.5% of the vectors each
+        for (const Filter& f : {Filter::lt("u", std::int64_t(k)), text(k)}) {
+            const SearchStats st = run(f, p);
+            CHECK(st.exact_count && st.estimated_matches == std::size_t(k) * 30);
+            CHECK(st.strategy == (k <= 5 ? Strategy::ForceExact : Strategy::ForceAcorn));
+            CHECK(st.reason == (k <= 5 ? PlanReason::MatchFraction : PlanReason::Acorn));
+        }
+    }
+    const Filter narrow = Filter::lt("u", std::int64_t(3));  // 90 matches, 1.5%
+    PlannerParams few = p;
+    few.max_exact_matches = 3;  // at most 75 matches beyond the 1%: the cost on a huge index stays bounded
+    CHECK(run(narrow, few).strategy == Strategy::ForceAcorn);
+    few.max_exact_matches = 4;
+    CHECK(run(narrow, few).strategy == Strategy::ForceExact);
+    few.max_exact_matches = 0;  // turned off
+    CHECK(run(narrow, few).strategy == Strategy::ForceAcorn);
+    PlannerParams off = p;
+    off.max_exact_fraction = 0;
+    CHECK(run(narrow, off).strategy == Strategy::ForceAcorn);
+    off = p;
+    off.acorn_below = 0;  // no ACORN to replace: the graph search, as asked
+    CHECK(run(narrow, off).strategy == Strategy::ForceGraph);
+    CHECK(run(narrow, p, Strategy::ForceAcorn).strategy == Strategy::ForceAcorn);
+    CHECK(run(narrow, p, Strategy::ForceGraph).strategy == Strategy::ForceGraph);
+    CHECK(!run(Filter::lt("u", std::int64_t(100)), p).exact_count);  // half of them: a sample will do
+
+    // The answers: exactly the nearest matches at every width up to 2.5%, alone and in a batch.
+    bool right = true, same = true;
+    for (const int k : {1, 2, 3, 5}) {
+        SearchOptions o = with_filter(Filter::lt("u", std::int64_t(k)));
+        o.planner = p;
+        std::vector<bool> out(n);
+        for (std::size_t i = 0; i < n; ++i) out[i] = int(i % 200) >= k;
+        std::vector<float> flat;
+        Vectors queries(data.begin() + 100, data.begin() + 120);
+        for (const auto& q : queries) flat.insert(flat.end(), q.begin(), q.end());
+        const auto batch = h.search_batch(flat, 10, 16, 2, o);
+        for (std::size_t q = 0; q < queries.size(); ++q) {
+            const auto got = h.search(queries[q], 10, 16, o);
+            right = right && same_up_to_ties(got, reference_search(data, out, queries[q], Metric::L2, 10, 0));
+            same = same && same_results(got, batch[q]);
+        }
+    }
+    CHECK(right && same);
+
+    // What is planned does not depend on the searches before: a list kept meanwhile (by a
+    // batch) changes neither the plan nor the results of a search that had sampled.
+    SearchOptions half = with_filter(Filter::lt("u", std::int64_t(100)));
+    half.planner = p;
+    SearchStats before, after;
+    half.stats = &before;
+    const auto first = h.search(data[9], 10, 32, half);
+    half.stats = nullptr;
+    (void)h.search_batch(flatten({data[1], data[2]}), 10, 32, 1, half);
+    half.stats = &after;
+    CHECK(same_results(first, h.search(data[9], 10, 32, half)) && !after.exact_count && before.ef == after.ef &&
+          before.estimated_matches == after.estimated_matches && before.distance_computations == after.distance_computations);
+}
+
+TEST(planner, pl24_match_lists_against_every_row) {
+    // The packed list and its count against matches() a row at a time, for random filters over
+    // indexed and other fields, with removed rows, at sizes around whole words; and filters
+    // with one key must match the same rows.
+    std::mt19937 rng(2401);
+    bool lists = true, keys = true;
+    std::size_t repeated = 0;
+    for (const std::size_t n : {1u, 63u, 64u, 65u, 700u}) {
+        const auto data = random_vectors(n, 4, 2402);
+        HnswIndex h(4, Metric::L2, HnswParams{}, Schema::strict(search_fields()));
+        for (std::size_t i = 0; i < n; ++i) h.add(i, data[i], meta_for(i));
+        for (std::uint64_t i = 0; i < n; i += 7)
+            if (n > 1) h.remove(i);
+        std::vector<Filter> filters{Filter()};
+        for (const char* c : kCategories) filters.push_back(Filter::eq("category", c)), filters.push_back(Filter::ne("category", c));
+        filters.push_back(Filter::in("category", {Value::of_keyword("news"), Value::of_keyword("tech"), Value::of_keyword("nowhere")}));
+        filters.push_back(Filter::in("category", {Value::of_keyword("tech"), Value::of_keyword("news")}));  // the same rows
+        for (int i = 0; i < 150; ++i) filters.push_back(random_filter(rng, 3));
+        for (const bool indexed : {false, true}) {
+            if (indexed)
+                for (const FieldSpec& s : search_fields())
+                    if (s.type == FieldType::Keyword || s.type == FieldType::Bool || s.type == FieldType::Tags) h.create_payload_index(s.name);
+            std::map<std::string, std::vector<std::uint64_t>> by_key;
+            for (const Filter& f : filters) {
+                const CompiledFilter c(f, h.metadata());
+                std::vector<std::uint64_t> bits, expected((n + 63) / 64, 0);
+                const std::size_t count = c.fill_bitset(static_cast<NodeId>(n), h.storage().ids(), bits);
+                std::size_t matching = 0;
+                for (NodeId r = 0; r < n; ++r)
+                    if (!h.storage().ids().is_deleted(r) && c.matches(r)) expected[r / 64] |= std::uint64_t{1} << (r % 64), ++matching;
+                lists = lists && bits == expected && count == matching;
+                const auto [at, fresh] = by_key.emplace(c.key(), bits);
+                keys = keys && at->second == bits;
+                repeated += !fresh;
+            }
+        }
+    }
+    CHECK(lists && keys && repeated > 0);
+}
+
+TEST(planner, pl25_kept_match_lists_follow_every_change) {
+    // Searches repeating a filter reuse its list of matches. After every kind of change the
+    // answers must be those of the index as it is now, never of the list as it was.
+    const std::size_t n = 1500;
+    auto data = clustered(n + 200, 8, 10, 2501);
+    HnswIndex h(8, Metric::L2);
+    FlatIndex f(8, Metric::L2);
+    const auto meta = [](std::uint64_t i) { return Metadata().set("u", std::int64_t(i % 50)).set("t", i % 50 == 3 ? "yes" : "no"); };
+    for (std::uint64_t i = 0; i < n; ++i) h.add(i, data[i], meta(i)), f.add(i, data[i], meta(i));
+    PlannerParams p;
+    p.max_exact_matches = 10;  // 2% of matches: counted, and scanned from the list
+    h.set_planner_params(p);
+    const std::vector<Filter> asked{Filter::eq("u", std::int64_t(3)), Filter::eq("t", "yes"), !Filter::ne("u", std::int64_t(4))};
+    const auto agree = [&] {
+        bool ok = true;
+        for (int again = 0; again < 2; ++again)  // the second time from the lists kept
+            for (const Filter& one : asked)
+                for (const std::size_t q : {0u, 77u, 1033u})
+                    ok = ok && same_up_to_ties(h.search(data[q], 10, 32, with_filter(one)), f.search(data[q], 10, with_filter(one)));
+        return ok;
+    };
+    CHECK(h.kept_filter_lists() == 0 && agree() && h.kept_filter_lists() == asked.size());
+    const auto step = [&](const char* what, const auto& change) {
+        change();
+        const bool ok = agree();
+        if (!ok) std::printf("    wrong after %s\n", what);
+        CHECK(ok && h.kept_filter_lists() <= asked.size());  // the old lists are gone
+    };
+    const auto both = [&](const auto& change) { change(h), change(f); };
+    const Metadata in = Metadata().set("u", std::int64_t(3)).set("t", "yes"), out = Metadata().set("u", std::int64_t(9)).set("t", "no");
+    step("add", [&] { both([&](auto& x) { x.add(n, data[0], in); }); });
+    step("set_metadata, out", [&] { both([&](auto& x) { x.set_metadata(n, out); }); });
+    step("set_metadata, in", [&] { both([&](auto& x) { x.set_metadata(n, in); }); });
+    step("remove", [&] { both([&](auto& x) { x.remove(n); }); });
+    step("add into the slot", [&] { both([&](auto& x) { x.add(n + 1, data[0], out); }); });
+    step("update", [&] { both([&](auto& x) { x.update(n + 1, data[77], in); }); });
+    step("upsert", [&] { both([&](auto& x) { x.upsert(3, data[1033], out); }); });
+    step("add_batch", [&] {
+        std::vector<Metadata> many(100, in);
+        Vectors v(data.begin() + n + 50, data.begin() + n + 150);
+        both([&](auto& x) { x.add_batch(id_range(n + 50, 100), flatten(v), many); });
+    });
+    step("remove_batch", [&] { both([&](auto& x) { x.remove_batch(id_range(n + 50, 97)); }); });
+    step("set_metadata_where", [&] { both([&](auto& x) { x.set_metadata_where(Filter::eq("u", std::int64_t(4)), out); }); });
+    step("remove_where", [&] { both([&](auto& x) { x.remove_where(Filter::eq("u", std::int64_t(30))); }); });
+    step("a payload index", [&] { both([&](auto& x) { x.create_payload_index("t"); }); });
+    step("upkeep", [&] { h.upkeep(); });
+    step("reorder", [&] { h.reorder(); });
+    step("compact", [&] { h.compact(); });
+    step("rebuild", [&] { h.rebuild(); });
+
+    // More filters than are kept, in turns; the list of one search in use while others leave.
+    bool ok = true;
+    for (int turn = 0; turn < 3; ++turn)
+        for (std::int64_t u = 0; u < 20; ++u)
+            ok = ok && same_up_to_ties(h.search(data[5], 10, 32, with_filter(Filter::eq("u", u))), f.search(data[5], 10, with_filter(Filter::eq("u", u))));
+    CHECK(ok && h.kept_filter_lists() == FilterBitsCache::kEntries);
+
+    // One list serves searches leaving out different vectors (search_by_id).
+    std::size_t itself = 0, found = 0;
+    for (std::uint64_t id = 53; id < n; id += 50) {  // all of them match
+        const auto without = h.search_by_id(id, 5, 32, with_filter(asked[0]));
+        const auto with = h.search_by_id(id, 5, 32, with_filter(asked[0]), true);
+        CHECK(without && with && without->size() == 5 && with->size() == 5);
+        for (const auto& r : *without) itself += r.id == id;
+        for (const auto& r : *with) found += r.id == id;
+    }
+    CHECK(itself == 0 && found == 29);
+}
+
+TEST(planner, pl26_the_list_cache_itself) {
+    FilterBitsCache cache;
+    const auto bits = [](std::size_t m) { return std::make_shared<const FilterBits>(FilterBits{{m}, m}); };
+    CHECK(!cache.find("a", 0) && cache.size() == 0);
+    cache.put("a", 1, bits(1));
+    CHECK(cache.find("a", 1)->matches == 1 && !cache.find("a", 2) && !cache.find("b", 1));  // another state, another filter
+    cache.put("a", 1, bits(5));  // made twice at once: one entry
+    CHECK(cache.size() == 1 && cache.find("a", 1)->matches == 5);
+    for (std::size_t i = 1; i < FilterBitsCache::kEntries; ++i) cache.put("x" + std::to_string(i), 1, bits(i));
+    const auto held = cache.find("x1", 1);
+    (void)cache.find("a", 1);
+    for (std::size_t i = 2; i < FilterBitsCache::kEntries; ++i) (void)cache.find("x" + std::to_string(i), 1);
+    cache.put("new", 1, bits(9));  // x1 was used least recently
+    CHECK(!cache.find("x1", 1) && cache.find("a", 1) && cache.find("new", 1) && held->matches == 1 && cache.size() == FilterBitsCache::kEntries);
+    cache.put("later", 2, bits(3));  // the index changed: the others are worthless
+    CHECK(cache.size() == 1 && cache.find("later", 2) && !cache.find("a", 1));
+    cache.put(std::string(FilterBitsCache::kMaxKey + 1, 'k'), 2, bits(4));  // too long to be worth keeping
+    CHECK(cache.size() == 1);
+    cache.clear();
+    CHECK(cache.size() == 0 && !cache.find("later", 2));
+}
+
+TEST(planner, pl27_out_of_memory_while_making_a_match_list) {
+    if constexpr (!HNSW_ALLOC_HOOK) SKIP("allocation failures need the test's own operator new");
+    const std::size_t n = 1200;
+    const auto data = clustered(n, 8, 6, 2701);
+    HnswIndex h(8, Metric::L2);
+    FlatIndex f(8, Metric::L2);
+    for (std::uint64_t i = 0; i < n; ++i) {
+        const Metadata m = Metadata().set("u", std::int64_t(i % 50));
+        h.add(i, data[i], m);
+        f.add(i, data[i], m);
+    }
+    PlannerParams p;
+    p.max_exact_matches = 10;
+    h.set_planner_params(p);
+    const SearchOptions o = with_filter(Filter::eq("u", std::int64_t(3)));
+    const auto truth = f.search(data[5], 10, o);
+    bool right = true;
+    // The change drops the list, so every round makes it again, failing one allocation later.
+    CHECK(sweep_allocation_failures([&] { h.set_metadata(4, Metadata().set("u", std::int64_t(4))); (void)h.search(data[5], 10, 32, o); },
+                                    [&] { right = right && same_up_to_ties(h.search(data[5], 10, 32, o), truth); }) > 0);
+    CHECK(right && h.kept_filter_lists() == 1);
 }

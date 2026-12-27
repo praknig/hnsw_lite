@@ -57,11 +57,11 @@ For collections, presets pick these together: `CollectionOptions::preset(dim, Pr
 
 Searches often come with conditions: only documents in English, only products in stock. Checking the filter on each result after a normal search fails when few vectors match: the `k` closest vectors may all be filtered out. Checking it during the walk has the opposite problem: when matches are rare, the walk crosses many non-matching nodes for each useful one, and can get stuck in a region with none.
 
-So hnsw-lite has a **query planner**. It first estimates how many vectors match: exactly, from a payload index on the filtered field if there is one; otherwise by testing every vector if there are at most 256, or else a fixed sample of 256, so the same query always plans the same way. Then it chooses:
+So hnsw-lite has a **query planner**. It first estimates how many vectors match: exactly, from a payload index on the filtered field if there is one; otherwise by testing every vector if there are at most 256, or else a fixed sample of 256, so the same query always plans the same way. If the sample finds few, it counts a filter's matches (and keeps the list of them for the next searches with that filter). Then it chooses:
 
 | Matching vectors | Strategy | Why |
 |---|---|---|
-| At most 2,000, or at most 1% | **Exact scan** of the matching vectors | Few enough to compare them all: exact and fast |
+| At most 2,000, or at most 1% (3%, up to 50,000, when counted) | **Exact scan** of the matching vectors | Few enough to compare them all: exact and fast |
 | Fewer than 20% | **ACORN** | Scores only matching nodes and looks through non-matching neighbors to theirs (two hops), so the walk stays connected; beam 4 times wider |
 | 20% or more | **Graph search** that skips non-matching results | Beam widened by 1 / the matching fraction (at most 32 times), since the walk meets that many nodes per useful one |
 

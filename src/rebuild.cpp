@@ -144,6 +144,7 @@ RebuildStats HnswIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
     removals_since_upkeep_ = 0;  // a rebuilt graph carries no churn
     updates_since_upkeep_ = 0;
     visited_pool_.clear();
+    filter_bits_.clear();
     changed_.reset();
     st.kept = live_;
     timed.items = st.kept;

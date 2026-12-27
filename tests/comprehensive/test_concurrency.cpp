@@ -613,6 +613,43 @@ TEST(concurrency, c16_metadata_and_settings_change_during_filtered_searches) {
     CHECK(p.total() == 0 && wrong == 0);
 }
 
+TEST(concurrency, c23_kept_match_lists_during_changes) {
+    // Threads repeating a few filters share their match lists while a writer keeps changing
+    // which vectors match. IDs below 1,000 never do, and the last state must be the one found.
+    const std::size_t n = 2000;
+    const auto data = clustered(n, 8, 8, 2310);
+    HnswIndex h(8, Metric::L2);
+    for (std::uint64_t i = 0; i < n; ++i) h.add(i, data[i], Metadata().set("on", std::int64_t(i >= 1000 && i % 20 == 0)).set("w", std::int64_t(i % 10)));
+    PlannerParams p;
+    p.max_exact_matches = 10;
+    h.set_planner_params(p);
+    const Filter narrow = Filter::eq("on", std::int64_t(1)), wide = Filter::eq("w", std::int64_t(0));  // scanned; ACORN
+    std::atomic<bool> stop{false};
+    std::atomic<long> wrong{0};
+    with_watchdog(180, "c23", [&] {
+        std::thread writer([&] {
+            for (int round = 0; round < 8; ++round)
+                for (std::uint64_t i = 1000; i < n; i += 5) h.set_metadata(i, Metadata().set("on", std::int64_t((i / 5 + std::uint64_t(round)) % 8 == 0)).set("w", std::int64_t(i % 10)));
+            stop = true;
+        });
+        run_threads(3, [&](std::size_t t) {
+            std::size_t q = t;
+            do {
+                for (const auto& r : h.search(data[q % n], 10, 32, with_filter(narrow))) wrong += r.id < 1000 || r.id % 5 != 0;
+                for (const auto& r : h.search(data[q % n], 10, 32, with_filter(wide))) wrong += r.id % 10 != 0;
+                q += 7;
+            } while (!stop);
+        });
+        writer.join();
+    });
+    std::vector<bool> out(n);
+    for (std::uint64_t i = 0; i < n; ++i) out[i] = i < 1000 || i % 5 != 0 || (i / 5 + 7) % 8 != 0;
+    bool right = true;
+    for (std::size_t q = 0; q < 50; ++q)
+        right = right && same_up_to_ties(h.search(data[q], 10, 32, with_filter(narrow)), reference_search(data, out, data[q], Metric::L2, 10, 0));
+    CHECK(wrong == 0 && right);
+}
+
 TEST(concurrency, c17_exceptions_release_the_lock) {
     // Failed changes and failed searches must leave the lock free.
     auto data = clustered(300, 8, 4, 614);

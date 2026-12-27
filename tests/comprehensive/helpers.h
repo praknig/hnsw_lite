@@ -4,6 +4,9 @@
  */
 #pragma once
 #include "harness.h"
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+#include <cpuid.h>
+#endif
 
 constexpr float kInf = std::numeric_limits<float>::infinity();
 
@@ -18,6 +21,18 @@ using Vectors = std::vector<std::vector<float>>;
 using Results = std::vector<SearchResult>;
 
 inline const Metric kMetrics[] = {Metric::L2, Metric::InnerProduct, Metric::Cosine};
+
+/// True under QEMU's emulation of an x86 CPU (its CPUID leaf 0x40000000 says so), where
+/// timings of single instructions mean nothing.
+inline bool emulated_cpu() {
+#if (defined(__x86_64__) || defined(__i386__)) && (defined(__GNUC__) || defined(__clang__))
+    unsigned a = 0, b = 0, c = 0, d = 0;
+    __cpuid(0x40000000, a, b, c, d);
+    return b == 0x54474354u && c == 0x43544743u && d == 0x47435447u;  // "TCGTCGTCGTCG"
+#else
+    return false;
+#endif
+}
 
 /// True if `p` is 64-byte aligned.
 inline bool aligned(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % kAlign == 0; }
