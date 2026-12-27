@@ -187,7 +187,7 @@ jobs:
     if: needs.changes.outputs.code == 'true'
     name: Linux / emulated ${{ matrix.cpu }} (${{ matrix.kernel }}, ${{ matrix.shard }}/${{ matrix.shards }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 90  # one test alone takes 11 minutes, and 50 on the slowest hosts
     strategy:
       fail-fast: false
       matrix:
@@ -197,11 +197,15 @@ jobs:
           # AVX2 without AVX-512. Haswell's TSX (hle, rtm) is switched off: QEMU
           # cannot emulate it and warns at every thread start, burying the output;
           # hnsw-lite does not use it. Emulating AVX2 is up to ~8x slower on some
-          # runner hosts (matching nightly.yml), so Haswell runs across 4 shards.
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 1, shards: 4}
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 2, shards: 4}
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 3, shards: 4}
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 4, shards: 4}
+          # runner hosts, so Haswell runs across 8 shards.
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 1, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 2, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 3, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 4, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 5, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 6, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 7, shards: 8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", kernel: AVX2 kernels, shard: 8, shards: 8}
     steps:
       - uses: actions/checkout@v5
 
@@ -227,13 +231,15 @@ jobs:
         env:
           HEAVY: --exclude pq06_ --exclude pq12_ --exclude uk01_ --exclude uk06_ --exclude dk15_ --exclude dk30_ --exclude dk34_
         # CTest's own entries (shards included, read from `ctest -N -V`, so they
-        # follow CMakeLists.txt), sharded entries first and strided across runners
-        # so heavy groups spread evenly; stress is left out. Any failure fails the step.
+        # follow CMakeLists.txt), strided across runners: first the groups that take
+        # longest under emulation (minutes each), so that no two of them share a runner,
+        # then the sharded ones; stress is left out. Any failure fails the step.
         run: |
           set -o pipefail
           ctest --test-dir build -N -V | sed -n 's/^[0-9]*: Test command: [^ ]*test_comprehensive //p' | tr -d '"' |
             grep -vx -- '--group stress' |
-            awk '/--shard/ {print; next} {rest = rest $0 "\n"} END {printf "%s", rest}' |
+            awk '/^--group (vamana|small_codes|half|multivector|lean)$/ {print; next}
+                 /--shard/ {sharded = sharded $0 "\n"; next} {rest = rest $0 "\n"} END {printf "%s%s", sharded, rest}' |
             awk -v s="${{ matrix.shard }}" -v n="${{ matrix.shards }}" '(NR - 1) % n == (s - 1)' |
             xargs -P 4 -L 1 qemu-x86_64 -cpu ${{ matrix.qemu_cpu }} ./build/test_comprehensive --exclude p20_ --exclude p21_ $HEAVY
 
