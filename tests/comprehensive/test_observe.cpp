@@ -609,9 +609,13 @@ TEST(observe, ob09_metrics_and_logs) {
     const auto metrics = std::make_shared<Metrics>();
     std::vector<std::string> lines;
     const auto write = [&](const std::string& s) { lines.push_back(s); };
+    // Nothing here counts as slow, even if a busy machine stops the test for a moment (a CI
+    // run on Windows logged a call that took over 100 ms, rightly, and failed).
+    CHECK(LogObserver::Options().slow_search == std::chrono::milliseconds(100) && LogObserver::Options().slow_change == std::chrono::milliseconds(100));
+    const LogObserver::Options patient{std::chrono::hours(1), std::chrono::hours(1)};
     HnswIndex h(8, Metric::L2);
     h.observe(std::make_shared<ObserverList>(std::vector<std::shared_ptr<Observer>>{std::make_shared<MetricsObserver>(metrics), std::make_shared<MetricsObserver>(metrics),
-                                                                                    std::make_shared<LogObserver>(write)}),
+                                                                                    std::make_shared<LogObserver>(write, patient)}),
               {"a \"b\"", 2});
     for (std::uint64_t i = 0; i < 50; ++i) h.add(i, random_rows(rng, 8));
     for (int i = 0; i < 6; ++i) (void)h.search(random_rows(rng, 8), 3);
