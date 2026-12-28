@@ -27,25 +27,28 @@ jobs:
   # The whole suite on emulated older x86 CPUs, with nothing skipped (pull
   # requests skip the two file-corruption sweeps and the stress group here).
   emulated:
-    name: Emulated ${{ matrix.cpu }}, full suite${{ matrix.shard != '1/1' && format(' ({0})', matrix.shard) || '' }}
+    name: Emulated ${{ matrix.cpu }}, full suite (${{ matrix.shard }})
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - cpu: Nehalem  # no AVX: the plain C++ kernels
-            qemu_cpu: Nehalem
-            shard: 1/1
-          # AVX2. Haswell's TSX (hle, rtm) is switched off: QEMU cannot emulate it and
+          # Nehalem has no AVX: the plain C++ kernels.
+          # Haswell: AVX2. Its TSX (hle, rtm) is switched off: QEMU cannot emulate it and
           # warns at every thread start, burying the output; hnsw-lite does not use it.
-          # Emulating AVX2 is fast on some runner hosts and up to 8 times slower on others
-          # (the same commit took 25 minutes one night and over 2 hours the next), so the
-          # suite runs in four shards: each stays well within the limit on a slow host.
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 1/4}
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 2/4}
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 3/4}
-          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 4/4}
+          # Emulating AVX2 was up to 20 times slower on some runner hosts than on others,
+          # until emulate.sh; the 8 shards keep each one far from the limit on any of them.
+          - {cpu: Nehalem, qemu_cpu: Nehalem, shard: 1/2}
+          - {cpu: Nehalem, qemu_cpu: Nehalem, shard: 2/2}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 1/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 2/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 3/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 4/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 5/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 6/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 7/8}
+          - {cpu: Haswell, qemu_cpu: "Haswell,-hle,-rtm", shard: 8/8}
     steps:
       - uses: actions/checkout@v5
 
@@ -64,7 +67,7 @@ jobs:
       - name: Test
         run: |
           set -o pipefail
-          qemu-x86_64 -cpu ${{ matrix.qemu_cpu }} ./build/test_comprehensive --shard ${{ matrix.shard }} 2>&1 | tee test.log
+          bash .github/scripts/emulate.sh ${{ matrix.qemu_cpu }} ./build/test_comprehensive --shard ${{ matrix.shard }} 2>&1 | tee test.log
 
       - name: Summary
         if: always()
@@ -160,7 +163,7 @@ jobs:
   # The overall report, plus an issue when anything failed.
   report:
     name: Nightly report
-    needs: [emulated, address-sanitizer, thread-sanitizer]
+    needs: [emulated, address-sanitizer, thread-sanitizer, sanitizers, vcpkg]  # every other job
     if: always()
     runs-on: ubuntu-24.04
     permissions:

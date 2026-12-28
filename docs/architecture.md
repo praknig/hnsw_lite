@@ -78,18 +78,22 @@ flowchart TB
 ```
 hnsw-lite/
 ├── .github/
+│   ├── actions/bindings/       # CI: testing the Rust, Go and Node.js bindings, on Linux and macOS
 │   ├── workflows/
 │   │   ├── ci.yml              # Every pull request: Linux, Windows (MSVC, MinGW), macOS; emulated CPUs, sanitizers, coverage, fuzzing, Python, docs
 │   │   ├── wheels.yml          # Python wheels: built and tested; published to PyPI on version tags
 │   │   ├── benchmark.yml       # Nightly stress and load test, charts on the benchmarks branch
 │   │   ├── docker.yml          # The server's Docker image: built, tested and published
 │   │   ├── nightly.yml         # Nightly long-running checks
+│   │   ├── rerun-unstarted.yml # Runs jobs again that never got a machine
 │   │   └── real-benchmarks.yml # Comparison with other libraries on real datasets
 │   └── scripts/
 │       ├── check_links.py      # CI: every link and anchor in the documentation resolves
 │       ├── classify_changes.sh # CI: documentation-only changes skip the builds
+│       ├── emulate.sh          # Runs a program on an emulated CPU (QEMU), at a bearable speed on every host
 │       ├── fuzz.sh             # Fuzzing every file loader with libFuzzer
 │       ├── gen_signatures.py   # CI: the developer reference's signature appendix, from the headers
+│       ├── rerun_unstarted.sh  # Which jobs those are
 │       └── summarize_tests.sh  # The nightly run's summary of results
 ├── .gitignore                  # Ignores IDE settings and build output
 ├── .gitattributes, .dockerignore  # Line endings of test data; what the Docker build leaves out
