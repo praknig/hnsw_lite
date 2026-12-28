@@ -397,12 +397,19 @@ std::size_t pq_parts(const DiskIndexParams& params, std::size_t dim) {
     return params.pq_subspaces == 0 ? std::max<std::size_t>(1, dim / 2) : params.pq_subspaces;
 }
 
+/// What open() accepts: checked before the work, not after.
+void check_sizes(std::size_t dim, std::size_t R) {
+    if (dim > (1u << 20)) throw std::invalid_argument("DiskIndex: at most 1,048,576 dimensions");
+    if (R > (1u << 16)) throw std::invalid_argument("DiskIndex: VamanaParams::R must be at most 65,536");
+}
+
 }  // namespace
 
 void DiskIndex::build(const std::string& path, std::span<const std::uint64_t> ids, std::span<const float> vectors, std::size_t dim,
                       Metric metric, const DiskIndexParams& params, std::span<const Metadata> metadata, Schema schema) {
     if (dim == 0 || vectors.size() != ids.size() * dim || ids.empty())
         throw std::invalid_argument("DiskIndex::build: one vector of dim values per ID, at least one");
+    check_sizes(dim, params.graph.R);
     const MetadataStore store = checked_metadata(ids, metadata, std::move(schema));
     const VamanaGraph g = VamanaGraph::build(vectors, dim, metric, params.graph);  // checks the vectors and settings
     const std::size_t n = g.size();
@@ -456,6 +463,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
     const std::size_t n = load_le<std::uint32_t>(head), dim = load_le<std::uint32_t>(head + 4);
     if (n == 0 || dim == 0 || src.size() != 8 + std::uint64_t(n) * dim * 4)
         throw std::invalid_argument("not a vectors file (its size does not match its count and dimension)");
+    check_sizes(dim, params.index.graph.R);
     std::vector<std::uint64_t> own_ids;
     if (ids_in.empty()) {
         own_ids.resize(n);
@@ -914,6 +922,10 @@ DiskIndex::Node DiskIndex::read_node(NodeId node) const {
     return out;
 }
 
+void DiskIndex::verify() const {
+    for (NodeId i = 0; i < size(); ++i) (void)read_node(i);
+}
+
 // ---------------------------------------------------------------- search
 
 std::vector<SearchResult> DiskIndex::search(std::span<const float> query, std::size_t k, const DiskSearchParams& params,
@@ -923,8 +935,7 @@ std::vector<SearchResult> DiskIndex::search(std::span<const float> query, std::s
 
 std::vector<SearchResult> DiskIndex::search_now(std::span<const float> query, std::size_t k, const DiskSearchParams& params,
                                             const SearchOptions& options, DiskSearchStats* stats) const {
-    if (options.among) throw std::invalid_argument("SearchOptions::among: HnswIndex and SparseIndex only, not DiskIndex");
-    if (options.target_recall) throw std::invalid_argument("SearchOptions::target_recall: HnswIndex only, not DiskIndex");
+    refuse_unused(options, "DiskIndex", true, true);
     if (params.L < 1 || params.beam_width < 1) throw std::invalid_argument("DiskSearchParams: L and beam_width must be at least 1");
     const detail::SearchStopScope stop(options, options.stats);  // deadline and cancel flag
     PreparedVector q(dim_);

@@ -144,7 +144,7 @@ int main(int argc_in, char** argv_in) {
         std::fprintf(stderr, "usage: bench_baseline --files <base.fvecs> <query.fvecs> <truth.ivecs> [l2|cosine] [queries] [M] [ef_construction]\n");
         return 1;
     }
-    const int a = files ? 4 : 0;  // offset of the shared arguments
+    const int a = files ? 2 : 0;  // offset of the shared arguments
     const Metric metric = (argc > a + 3 && std::string(argv[a + 3]) == "cosine") ? Metric::Cosine : Metric::L2;
     std::size_t nq = argc > a + 4 ? std::strtoull(argv[a + 4], nullptr, 10) : 1000;
     HnswParams params;

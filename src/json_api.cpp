@@ -808,10 +808,13 @@ const Entry kOperations[] = {
          if (const Value* x = m.take("filter")) f = filter(*x);
          if (const Value* ids = m.take("ids")) {
              if (f) throw std::invalid_argument("facets: give a filter or ids, not both");
-             std::vector<std::uint64_t> at;
-             for (const Name& n : names(*ids, m.at("ids"))) at.push_back(n.key ? Collection::id_of(*n.key) : n.id);
-             m.done();
-             return text_of(c.facets_for(at, requests));
+             const std::vector<Name> asked = names(*ids, m.at("ids"));
+             return scoped(c, m, [&](auto& t) {
+                 m.done();
+                 std::vector<std::uint64_t> at;
+                 for (const Name& n : asked) at.push_back(n.key ? t.id_of(*n.key) : n.id);  // a tenant's keys are its own
+                 return text_of(t.facets_for(at, requests));
+             });
          }
          return scoped(c, m, [&](auto& t) {
              m.done();

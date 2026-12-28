@@ -1519,3 +1519,34 @@ TEST(collection, co28_a_group_too_large_to_scan) {
         CHECK(same * 10 >= want.size() * 9);  // both are searches of a graph
     }
 }
+
+TEST(collection, co29_a_document_changed_while_it_is_being_removed_stays) {
+    // remove_where finds the documents under one lock and removes them under another: one
+    // changed in between so that it matches no longer was removed all the same.
+    CollectionOptions o;
+    o.dim = 2;
+    Collection c(o);
+    Document stale, kept;
+    stale.vector = kept.vector = {1.0f, 0.0f};
+    stale.metadata.set("state", "stale");
+    kept.metadata.set("state", "kept");
+    for (std::uint64_t id = 10; id < 3000; ++id) c.add(id, kept);  // the search for matches takes a while
+    std::size_t lost = 0, strangers = 0;
+    for (int round = 0; round < 150; ++round) {
+        c.upsert(1, stale);
+        c.upsert(2, stale);
+        std::atomic<bool> go{false};
+        std::thread remover([&] {
+            while (!go) std::this_thread::yield();
+            c.remove_where(Filter::eq("state", "stale"));
+        });
+        go = true;
+        for (volatile int wait = 0; wait < round * 200; ++wait) {}
+        c.upsert(1, kept);
+        remover.join();
+        lost += c.contains(1) ? 0 : 1;
+        strangers += c.contains(2) ? 1 : 0;
+    }
+    CHECK(lost == 0 && strangers == 0);
+    CHECK(c.size() == 2991);
+}

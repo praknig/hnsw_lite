@@ -60,8 +60,8 @@ TEST(small_codes, sc01_kernels_are_exact_on_every_instruction_set) {
             std::int64_t four = 0, two = 0;
             const std::size_t plane = n + 3;  // rows need not be exactly as long as the code
             for (std::size_t i = 0; i < n; ++i) {
-                for (std::size_t p = 0; p < 2 && 2 * plane <= w.size(); ++p) four += ((code[1 + i] >> (4 * p)) & 15) * w[1 + p * plane + i];
-                for (std::size_t p = 0; p < 4 && 4 * plane <= w.size(); ++p) two += ((code[1 + i] >> (2 * p)) & 3) * w[1 + p * plane + i];
+                for (std::size_t p = 0; p < 2 && 2 * plane <= w.size(); ++p) four += std::int64_t((code[1 + i] >> (4 * p)) & 15) * w[1 + p * plane + i];
+                for (std::size_t p = 0; p < 4 && 4 * plane <= w.size(); ++p) two += std::int64_t((code[1 + i] >> (2 * p)) & 3) * w[1 + p * plane + i];
             }
             std::uint32_t want[32] = {};
             for (std::size_t b = 0; b < n; ++b)

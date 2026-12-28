@@ -412,6 +412,75 @@ HnswIndex.search = _hnsw_search
 FlatIndex.search = _flat_search
 
 
+def _dated(md):
+    """Metadata with its dates as to_ms() gives them and without missing values (None stays:
+    set_metadata() clears the field). The rest is the C++ core's to check."""
+    if not isinstance(md, Mapping):
+        return md
+    return {k: to_ms(v) if _is_date(v) and not _missing(v) else v for k, v in md.items() if v is None or not _missing(v)}
+
+
+def _wrapped(cls) -> None:
+    """The methods that take metadata or a filter, given the forms the rest of the module
+    takes: dates and missing values in metadata, and dicts as filters."""
+    upsert, update, remove_where, count_where = cls.upsert, cls.update, cls.remove_where, cls.count_where
+    set_metadata, set_metadata_where, search_batch = cls.set_metadata, cls.set_metadata_where, cls.search_batch
+
+    def _upsert(self, id, vector, metadata=None) -> bool:
+        """Adds or replaces (keeping metadata unless given); True if added."""
+        return upsert(self, id, vector, _dated(metadata))
+
+    def _update(self, id, vector, metadata=None) -> bool:
+        """Replaces a stored vector (keeping metadata unless given); False if not stored."""
+        return update(self, id, vector, _dated(metadata))
+
+    def _remove_where(self, filter) -> int:
+        """Removes every vector matching filter; returns how many."""
+        return remove_where(self, _needed(filter))
+
+    def _count_where(self, filter) -> int:
+        """How many vectors match filter."""
+        return count_where(self, _needed(filter))
+
+    def _set_metadata(self, id, metadata) -> bool:
+        """Changes only the given fields; a value of None clears one. False if not stored."""
+        return set_metadata(self, id, _dated(metadata))
+
+    def _set_metadata_where(self, filter, changes) -> int:
+        """As set_metadata(), for every vector matching filter; returns how many."""
+        return set_metadata_where(self, _needed(filter), _dated(changes))
+
+    if cls is HnswIndex:
+        search_by_id = cls.search_by_id
+
+        def _search_batch(self, queries, k: int = 10, ef: int = 64, filter=None, threads: int = 0, target_recall: Optional[float] = None):
+            """(ids, distances) of every query, each of shape (queries, k)."""
+            return search_batch(self, queries, k, ef, as_filter(filter), threads, target_recall)
+
+        def _search_by_id(self, id, k: int = 10, ef: int = 64, filter=None):
+            """The nearest to a stored vector, itself left out; None if it is not stored."""
+            return search_by_id(self, id, k, ef, as_filter(filter))
+        cls.search_by_id = _search_by_id
+        _search_by_id.__name__ = "search_by_id"
+    else:
+        def _search_batch(self, queries, k: int = 10, filter=None, threads: int = 0):
+            """(ids, distances) of every query, each of shape (queries, k)."""
+            return search_batch(self, queries, k, as_filter(filter), threads)
+    for method in (_upsert, _update, _remove_where, _count_where, _set_metadata, _set_metadata_where, _search_batch):
+        method.__name__ = method.__name__[1:]
+        setattr(cls, method.__name__, method)
+
+
+def _needed(filter) -> Filter:
+    if filter is None:  # never "everything" by accident
+        raise TypeError("filter: expected a Filter or a dict (Filter.all() for everything)")
+    return as_filter(filter)
+
+
+_wrapped(HnswIndex)
+_wrapped(FlatIndex)
+
+
 def _facet_fields(fields):
     """The requests, refusing a field asked for twice (results are keyed by field)."""
     if isinstance(fields, (str, bytes)):
@@ -730,9 +799,9 @@ class _Documents:
         meta = []
         if with_metadata:
             kinds = {"int": pa.int64(), "float": pa.float64(), "bool": pa.bool_(), "keyword": pa.string(), "tags": pa.list_(pa.string())}
-            taken = {f.name for f in fields}
+            taken = {f.name for f in fields} | {"id", "key", "expires_at", "vector", "sparse", "vectors", "text"}  # upsert_arrow() reads these as its own
             for name, kind in self.schema().items():
-                column = name if name not in taken else f"metadata_{name}"  # as to_pandas() renames
+                column = name if name not in taken else f"metadata_{name}"  # upsert_arrow() renames them back
                 fields.append(pa.field(column, kinds[kind]))
                 meta.append((name, column))
         return pa.schema(fields), meta
@@ -742,7 +811,7 @@ class _Documents:
         """The documents as pyarrow RecordBatches of up to `batch` rows, one schema for all:
         "id", "key" and "expires_at" when used, "vector" (fixed-size list of float32) and
         "sparse" (struct of indices and values) for the sides the collection has, "text",
-        then one column per metadata field (renamed metadata_<name> on a clash). Memory
+        then one column per metadata field (metadata_<name> for one named as any of these). Memory
         stays bounded by `batch`."""
         pa = _pyarrow()
         schema, meta = self._arrow_schema(with_vectors, with_text, with_metadata)

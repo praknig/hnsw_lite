@@ -335,6 +335,14 @@ struct PlannerParams {
 /// Throws std::invalid_argument for settings outside their valid range.
 void validate(const PlannerParams& p);
 
+/// Whether the settings added after the first four are as they come: files and logs hold
+/// them only if not.
+inline bool acorn_defaults(const PlannerParams& p) {
+    const PlannerParams d;
+    return p.acorn_below == d.acorn_below && p.acorn_ef_multiplier == d.acorn_ef_multiplier && p.fallback_factor == d.fallback_factor &&
+           p.correlation_below == d.correlation_below && p.seeds == d.seeds;
+}
+
 /// What a search did, for tests, benchmarks and tuning.
 struct SearchStats {
     Strategy strategy = Strategy::Auto;  // ForceExact, ForceGraph or ForceAcorn: what actually ran
@@ -399,6 +407,13 @@ struct MatchBoost {
     double bonus = 0.0;
 };
 
+/// Candidates retrieved for `k` results that are re-scored, diversified or fused: max(4 * k, 20),
+/// and everything for a k so large that 4 * k would overflow.
+inline std::size_t default_pool(std::size_t k) {
+    constexpr std::size_t all = std::numeric_limits<std::size_t>::max();
+    return k > all / 4 ? all : std::max<std::size_t>(4 * k, 20);
+}
+
 struct ScoreModifiers {
     std::vector<RecencyDecay> decays;
     std::vector<FieldMultiplier> multipliers;
@@ -408,7 +423,7 @@ struct ScoreModifiers {
     std::size_t pool = 0;
 
     bool empty() const { return decays.empty() && multipliers.empty() && boosts.empty(); }
-    std::size_t pool_for(std::size_t k) const { return pool ? std::max(pool, k) : std::max<std::size_t>(4 * k, 20); }
+    std::size_t pool_for(std::size_t k) const { return pool ? std::max(pool, k) : default_pool(k); }
     /// Throws std::invalid_argument for an empty field name, a half-life that is not
     /// positive and finite, a non-finite origin, bonus or factor, a negative missing
     /// factor or minimum, a floor outside [0, 1], or min above max.
@@ -452,6 +467,19 @@ struct SearchOptions {
     /// ranking; lower values trade relevance for variety (see mmr_order). In [0, 1].
     std::optional<double> diversity;
 };
+
+/// For a search that re-scores nothing (batches, ranges, disk): throws std::invalid_argument for
+/// the options it would otherwise ignore, naming `call`. A list of permitted IDs that is
+/// ignored, above all, would return what the caller must not see.
+inline void refuse_unused(const SearchOptions& options, const char* call, bool among, bool target_recall) {
+    const auto refuse = [&](const char* option) {
+        throw std::invalid_argument(std::string("SearchOptions::") + option + " does not apply to " + call);
+    };
+    if (among && options.among) refuse("among");
+    if (target_recall && options.target_recall) refuse("target_recall");
+    if (options.modifiers && !options.modifiers->empty()) refuse("modifiers");
+    if (options.diversity) refuse("diversity");
+}
 
 /// What each beam width finds, measured by HnswIndex::tune_ef().
 struct EfCurve {

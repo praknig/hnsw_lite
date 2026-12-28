@@ -3,10 +3,10 @@
  * @brief The lock of an object made of several indexes (Collection, MultiVectorIndex).
  *
  * Such an object calls its indexes while holding its own lock, so it cannot use IndexLock,
- * which refuses changes from a thread inside any index. The rules are the same, though, per
- * object: from inside one of its searches (a predicate), a change is refused rather than
- * deadlocking on the lock this thread holds for reading, and reads use that lock instead of
- * taking it again (a recursive shared lock can deadlock once a writer waits).
+ * which refuses changes from a thread inside any index. The rules are the same, though: from
+ * inside a search (a predicate), a change is refused rather than deadlocking, and reads of the
+ * object being searched use the lock this thread holds instead of taking it again (a
+ * recursive shared lock can deadlock once a writer waits).
  */
 #pragma once
 #include <algorithm>
@@ -46,9 +46,12 @@ inline std::shared_lock<SharedMutex> read_lock(SharedMutex& m, const void* c) {
     return l;
 }
 
-/// A write lock; refused from inside a search of this object.
+/// A write lock; refused from inside a search of any object or index, as IndexLock does: two
+/// searches whose predicates change each other's object would wait for each other for ever.
 inline std::unique_lock<SharedMutex> write_lock(SharedMutex& m, const void* c, const char* name) {
     if (inside(c)) throw std::logic_error(std::string(name) + ": changes from inside its own search (a predicate) are refused");
+    if (!searching_here().empty() || IndexLock::inside_any())
+        throw std::logic_error(std::string(name) + ": changes from inside a search (a predicate) are refused");
     return std::unique_lock<SharedMutex>(m);
 }
 

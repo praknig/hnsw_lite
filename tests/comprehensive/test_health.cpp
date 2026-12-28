@@ -408,3 +408,25 @@ TEST(health, he17_every_codec_and_every_switch) {
     CHECK(!d.recall && !d.codec_error && d.live == 600 && d.unreachable == 0);
     std::filesystem::remove(path);
 }
+
+TEST(health, he18_links_to_removed_are_those_of_the_lowest_level) {
+    HnswParams p;
+    p.M = 4;
+    p.repair_on_remove = false;
+    HnswIndex x(4, Metric::L2, p);
+    x.add_batch(id_range(0, 800), flatten(random_vectors(800, 4, 1771)));
+    for (std::uint64_t id = 0; id < 800; id += 4) x.remove(id);
+    const GraphStorage& g = x.storage().graph();
+    const IdMap& ids = x.storage().ids();
+    std::size_t lowest = 0, above = 0;
+    for (NodeId n = 0; n < x.storage().size(); ++n) {
+        if (ids.is_deleted(n)) continue;
+        for (int l = 0; l <= g.level(n); ++l) {
+            const auto links = g.links(n, l);
+            for (std::size_t i = 0; i < GraphStorage::count(links); ++i)
+                if (ids.is_deleted(links[i])) ++(l == 0 ? lowest : above);
+        }
+    }
+    CHECK(above > 0);  // or this would show nothing
+    CHECK(x.health().links_to_removed == lowest);
+}

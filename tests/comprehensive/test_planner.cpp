@@ -726,3 +726,17 @@ TEST(planner, pl27_out_of_memory_while_making_a_match_list) {
                                     [&] { right = right && same_up_to_ties(h.search(data[5], 10, 32, o), truth); }) > 0);
     CHECK(right && h.kept_filter_lists() == 1);
 }
+
+TEST(planner, pl28_why_a_plain_search_went_as_it_did) {
+    HnswIndex x(4, Metric::L2);
+    x.add_batch(id_range(0, 200), flatten(random_vectors(200, 4, 3301)));
+    for (const Strategy s : {Strategy::Auto, Strategy::ForceGraph, Strategy::ForceExact}) {
+        SearchStats st;
+        SearchOptions o;
+        o.strategy = s;
+        o.stats = &st;
+        (void)x.search(std::vector<float>(4, 0.1f), 5, 50, o);
+        CHECK(st.reason == (s == Strategy::Auto ? PlanReason::NoFilter : PlanReason::Forced));
+        CHECK(st.strategy == (s == Strategy::ForceExact ? Strategy::ForceExact : Strategy::ForceGraph));
+    }
+}

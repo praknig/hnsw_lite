@@ -439,7 +439,7 @@ class Index:
                 try:
                     with os.fdopen(fd, "wb") as tf:
                         tf.write(mapped)
-                    index = HnswIndex.open_mmap(mapping, verify_checksum=False)
+                    index = HnswIndex.open_mmap(mapping)  # checked: the file came from outside
                 except BaseException:
                     os.unlink(mapping)
                     raise

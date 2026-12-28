@@ -380,6 +380,14 @@ void HnswIndex::write_conf(Writer& w) const {
     w.put<std::uint64_t>(params_.quantization.truncate_to);  // version 3: Matryoshka truncation
     write_kept(w, params_.quantization);
     w.put<std::uint8_t>(codes_only() ? 0 : 1);  // vector values follow in NODE (0: codes only)
+    // Only where one differs from its default: other files stay as before, and older versions read them.
+    if (!acorn_defaults(planner_)) {
+        w.put<double>(planner_.acorn_below);
+        w.put<double>(planner_.acorn_ef_multiplier);
+        w.put<double>(planner_.fallback_factor);
+        w.put<double>(planner_.correlation_below);
+        w.put<std::uint64_t>(planner_.seeds);
+    }
 }
 
 void HnswIndex::save_unlocked(std::ostream& out, const OperationOptions& options) const {
@@ -444,6 +452,13 @@ std::pair<std::unique_ptr<HnswIndex>, bool> HnswIndex::read_conf(Reader& r) {
         params.quantization.truncate_to = static_cast<std::size_t>(r.get<std::uint64_t>());
         read_kept(r, params.quantization);
         values = read_flag(r, "vector-values flag");
+    }
+    if (r.section_left() > 0) {  // see write_conf
+        planner.acorn_below = r.get<double>();
+        planner.acorn_ef_multiplier = r.get<double>();
+        planner.fallback_factor = r.get<double>();
+        planner.correlation_below = r.get<double>();
+        planner.seeds = static_cast<std::size_t>(r.get<std::uint64_t>());
     }
     validate(planner);
     auto index = std::make_unique<HnswIndex>(dim, metric, params);  // checks the settings, including the truncation

@@ -340,3 +340,39 @@ TEST(maintenance, mt08_status_read_while_checkpointing) {
     }
     std::filesystem::remove_all(dir);
 }
+
+TEST(maintenance, mt09_options_while_the_policy_changes) {
+    // The policy is part of options(): read while another thread sets it, it was a data race
+    // (for ThreadSanitizer to find).
+    CollectionOptions o;
+    o.dim = 2;
+    Collection c(o);
+    std::atomic<bool> done{false};
+    std::thread reader([&] {
+        while (!done) {
+            const std::size_t every = c.options().maintenance.checkpoint_records;
+            CHECK(every == 5 || every == 7 || every == MaintenancePolicy{}.checkpoint_records);
+        }
+    });
+    MaintenancePolicy p;
+    for (int i = 0; i < 20000; ++i) {
+        p.checkpoint_records = i % 2 ? 5 : 7;
+        c.set_maintenance(p);
+    }
+    done = true;
+    reader.join();
+    CHECK(c.options().maintenance.checkpoint_records == 5);
+    // From inside a search it is refused, and the policy stays.
+    Document d;
+    d.vector = {1.0f, 0.0f};
+    c.add(1, d);
+    CollectionQuery q;
+    q.vector = {1.0f, 0.0f};
+    CollectionSearchOptions s;
+    s.predicate = [&](std::uint64_t) {
+        c.set_maintenance({});
+        return true;
+    };
+    CHECK_THROWS_AS(std::logic_error, (void)c.search(q, 1, s));
+    CHECK(c.options().maintenance.checkpoint_records == 5);
+}

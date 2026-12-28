@@ -323,6 +323,7 @@ public:
     std::size_t count_where(const Filter& filter) const;
     CollectionPage scan(const CollectionScanOptions& options = {}) const;
     std::vector<FacetResult> facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter = std::nullopt) const;
+    std::vector<FacetResult> facets_for(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests) const;
     std::vector<CollectionHit> search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options = {}) const;
     std::vector<CollectionGroup> search_groups(const CollectionQuery& query, const GroupBy& group_by, const CollectionSearchOptions& options = {}) const;
     std::vector<CollectionHit> recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options = {}) const;
@@ -546,8 +547,10 @@ private:
     void check_tenant_unchanged(const Metadata& changes, std::span<const NodeId> slots) const;
     /// add and upsert, by ID or by key; with `only`, refusing to touch another tenant's document.
     bool write(std::uint64_t id, Prepared& p, bool may_replace, const std::string_view* key, const std::string* only);
+    std::vector<FacetResult> count_these(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests, const std::string* only) const;
     /// Removes those stored: with `only`, of that tenant's documents; with `key`, of those stored under it.
-    std::size_t remove_some(std::span<const std::uint64_t> ids, const std::string* only, const std::string_view* key = nullptr);
+    std::size_t remove_some(std::span<const std::uint64_t> ids, const std::string* only, const std::string_view* key = nullptr,
+                            const Filter* still = nullptr);  // still: only those that match it now
     std::size_t forget_tenants(std::vector<std::uint64_t>& known);
     void check_query(const CollectionQuery& query, const CollectionSearchOptions& options) const;  // search's validation
     void check_scope(const CollectionSearchOptions& options) const;  // tenant and all_tenants, as options_ needs them
@@ -607,6 +610,7 @@ private:
     void stop_maintenance();
     std::atomic<std::uint64_t> checkpoint_lsn_{1};      // the last snapshot's LSN
     std::atomic<std::int64_t> checkpoint_time_{0};      // and when it was taken (steady clock, ns)
+    void start_maintenance(const MaintenancePolicy& policy);
     std::mutex maintenance_mutex_;                      // one round at a time
     mutable std::mutex report_mutex_;
     std::optional<MaintenanceReport> last_report_;

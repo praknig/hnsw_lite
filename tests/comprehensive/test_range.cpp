@@ -247,3 +247,15 @@ TEST(range, rg16_range_search_next_to_removed_nodes) {
     }
     CHECK(complete);
 }
+
+TEST(range, rg17_no_steps_outside_still_crosses_the_region) {
+    // With range_expand_outside 0, the search goes on from every vector inside the radius.
+    const Fixture& fx = fixture(Metric::L2);
+    SearchStats st;
+    SearchOptions o;
+    o.range_expand_outside = 0;
+    o.stats = &st;
+    const auto found = fx.hnsw->search_range(fx.queries[0], kInf, kNoLimit, o);
+    CHECK(found.size() == 3000);
+    CHECK(st.nodes_visited >= found.size());
+}

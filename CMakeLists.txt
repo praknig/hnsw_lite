@@ -208,7 +208,7 @@ if(HNSW_LITE_BUILD_TESTS)
           add_batch bulk records control codec sq8 matryoshka lean review codes_only
           binary pq ivf edges vamana disk health upkeep rebuild wal durable sparse
           collection maintenance presets acorn reorder scoring features half facets
-          stress e2e metrics mapped layout small_codes tuning multivector named tenants observe json c_api vector_files)
+          stress e2e metrics mapped layout small_codes tuning multivector named tenants observe json c_api vector_files matrix models)
   if(HNSW_LITE_BUILD_SERVER)
     list(APPEND HNSW_LITE_TEST_GROUPS server)
   endif()

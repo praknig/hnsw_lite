@@ -1,4 +1,5 @@
 """Tests of the Python bindings: conversions, indexes, filters, collections, pandas."""
+import datetime
 import os
 import threading
 
@@ -314,8 +315,8 @@ def test_collection_timeout_and_presets():
 
 def test_dates_in_metadata_and_filters():
     import datetime as dt
-    assert hl.to_ms("2024-05-17T09:30:00+02:00") == hl.to_ms(dt.datetime(2024, 5, 17, 7, 30, tzinfo=dt.timezone.utc))
-    assert hl.to_ms(dt.date(2024, 5, 17)) == hl.parse_date("2024-05-17") == hl.to_ms(dt.datetime(2024, 5, 17))  # naive: UTC
+    assert hl.to_ms("2024-05-17T09:30:00+02:00") == hl.to_ms(datetime.datetime(2024, 5, 17, 7, 30, tzinfo=datetime.timezone.utc))
+    assert hl.to_ms(datetime.date(2024, 5, 17)) == hl.parse_date("2024-05-17") == hl.to_ms(datetime.datetime(2024, 5, 17))  # naive: UTC
     assert hl.to_ms(np.datetime64("2024-05-17T00:00:00")) == hl.parse_date("2024-05-17") == hl.to_ms(pd.Timestamp("2024-05-17"))
     assert hl.format_date(hl.parse_date("2024-05-17T09:30:15.250Z")) == "2024-05-17T09:30:15.250Z" and hl.now_ms() > hl.parse_date("2024-01-01")
     with pytest.raises(ValueError):
@@ -324,10 +325,10 @@ def test_dates_in_metadata_and_filters():
         hl.to_ms(True)
     c = hl.Collection(dim=2, metric="l2", maintenance="manual")
     for i in range(10):
-        c.add(i, vector=[i, 0], metadata={"published": dt.date(2024, 1, 1 + i)})
+        c.add(i, vector=[i, 0], metadata={"published": datetime.date(2024, 1, 1 + i)})
     assert c.get(3)["metadata"]["published"] == hl.parse_date("2024-01-04")
-    assert c.count_where({"published": dt.date(2024, 1, 5)}) == 1
-    assert c.count_where(hl.Filter.between("published", hl.to_ms("2024-01-03"), hl.to_ms(dt.date(2024, 1, 6)))) == 4
+    assert c.count_where({"published": datetime.date(2024, 1, 5)}) == 1
+    assert c.count_where(hl.Filter.between("published", hl.to_ms("2024-01-03"), hl.to_ms(datetime.date(2024, 1, 6)))) == 4
 
 
 def test_score_modifiers():
@@ -369,7 +370,7 @@ def test_expiry_keys_and_diversity(tmp_path):
     import time
     data = rng.random((40, 8)).astype(np.float32)
     c = hl.Collection(dim=8, metric="l2", maintenance="manual", ttl=True)
-    c.add(1, vector=data[1], expires_at=dt.datetime.now(dt.timezone.utc) - dt.timedelta(seconds=5))
+    c.add(1, vector=data[1], expires_at=dt.datetime.now(datetime.timezone.utc) - dt.timedelta(seconds=5))
     c.add(2, vector=data[2], expires_at="2999-01-01")
     c.add(3, vector=data[3])
     assert 1 not in c and c.get(1) is None and c.get(2)["expires_at"] == hl.parse_date("2999-01-01") and "expires_at" not in c.get(3)
@@ -885,3 +886,73 @@ def test_empty_and_zero_size_inputs(tmp_path):
     assert i.get_ids_list() == []
     with pytest.raises(RuntimeError):
         i.knn_query(np.zeros(2, np.float32), k=1)              # nothing stored: as hnswlib
+
+# ---------------------------------------------------------------- index methods take what add() and search() take
+
+@pytest.mark.parametrize("cls", [hl.HnswIndex, hl.FlatIndex])
+def test_index_methods_convert_dates_and_missing_values(cls):
+    day = datetime.datetime(2024, 5, 17, 12, tzinfo=datetime.timezone.utc)
+    ms = hl.to_ms(day)
+    dates = [np.datetime64("2024-05-17T12:00", "ns"), np.datetime64("2024-05-17T12:00", "s"), day]
+    x = cls(2, hl.Metric.L2)
+    for i, d in enumerate(dates):  # nanoseconds were stored as they are, a million times too large
+        assert x.upsert(i, [i, 0], {"at": d, "none": float("nan"), "n": np.int32(4)})
+        assert x.get_metadata(i) == {"at": ms, "n": 4}
+        assert x.update(i, [i, 1], {"at": d})
+        assert x.get_metadata(i) == {"at": ms}
+        assert x.set_metadata(i, {"seen": d})
+        assert x.get_metadata(i) == {"at": ms, "seen": ms}
+    assert x.set_metadata_where(hl.Filter.all(), {"seen": None, "again": dates[0]}) == 3  # None clears
+    assert x.get_metadata(0) == {"at": ms, "again": ms}
+    assert not x.upsert(0, [5, 5]) and x.get_metadata(0) == {"at": ms, "again": ms}  # kept unless given
+    assert not x.upsert(0, [5, 5], {}) and x.get_metadata(0) == {}
+    assert not x.update(99, [0, 0]) and not x.set_metadata(99, {"a": 1})
+    with pytest.raises(TypeError):
+        x.set_metadata(1, {"tags": [1, 2]})
+
+
+@pytest.mark.parametrize("cls", [hl.HnswIndex, hl.FlatIndex])
+def test_index_methods_take_dict_filters(cls):
+    x = cls(2, hl.Metric.L2)
+    x.add(np.arange(10), np.arange(20, dtype=np.float32).reshape(10, 2),
+          [{"n": i, "at": datetime.date(2024, 1, 1 + i)} for i in range(10)])
+    late = {"at": {"$gte": np.datetime64("2024-01-08", "ns")}}
+    assert x.count_where(late) == x.count_where(hl.as_filter(late)) == 3
+    ids, _ = x.search_batch(np.zeros((2, 2), dtype=np.float32), k=3, filter=late)
+    assert ids.tolist() == [[7, 8, 9]] * 2
+    assert x.set_metadata_where({"n": [1, 2]}, {"few": True}) == 2 and x.count_where({"few": True}) == 2
+    if cls is hl.HnswIndex:
+        assert sorted(x.search_by_id(0, k=5, filter=late)[0].tolist()) == [7, 8, 9]
+        assert x.search_by_id(77) is None
+        assert x.search_batch(np.zeros((1, 2), dtype=np.float32), 2, 50, None, 1, 0.9)[0].tolist() == [[0, 1]]
+    for method in (x.count_where, x.remove_where, lambda f: x.set_metadata_where(f, {"a": 1})):
+        with pytest.raises(TypeError):  # never everything, by accident
+            method(None)
+        with pytest.raises((TypeError, ValueError)):
+            method({"n": {"$near": 1}})
+    assert x.remove_where({"n": {"$lt": 4}}) == 4 and len(x) == 6
+    for name in ("upsert", "update", "remove_where", "count_where", "set_metadata", "set_metadata_where", "search_batch"):
+        assert getattr(cls, name).__name__ == name and getattr(cls, name).__doc__
+
+
+def test_arrow_keeps_fields_named_as_its_columns(tmp_path):
+    pytest.importorskip("pyarrow")
+    c = hl.Collection(dim=2, metric="l2")
+    fields = {name: f"my {name}" for name in ("key", "expires_at", "sparse", "vectors", "text", "vector", "id")}
+    c.add(1, vector=[1, 0], text="words", metadata=fields)
+    c.add(2, vector=[2, 0], metadata={"plain": 3})
+    table = c.to_arrow()
+    assert table.column("metadata_key").to_pylist() == ["my key", None]
+    d = hl.Collection(dim=2, metric="l2")
+    assert d.upsert_arrow(table) == 2
+    assert d.get(1)["metadata"] == fields and d.get(1)["text"] == "words" and d.get(2)["metadata"] == {"plain": 3}
+    c.write_parquet(tmp_path / "x.parquet")
+    e = hl.Collection(dim=2, metric="l2")
+    assert e.upsert_parquet(tmp_path / "x.parquet") == 2 and e.get(1)["metadata"] == fields
+
+
+def test_batches_refuse_a_filter_of_another_form():
+    x = hl.HnswIndex(2, hl.Metric.L2)
+    x.add(1, [0, 0])
+    with pytest.raises(TypeError):
+        x.search_batch([[0, 0]], filter="n = 1")

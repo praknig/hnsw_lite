@@ -415,3 +415,17 @@ TEST(json, js10_operations_of_an_index) {
     CHECK(has(json::call(f, "info", J()), R"("lists_trained":)") && json::call(f, "train_lists", J()) == "{}" && has(json::call(f, "info", J()), R"("lists_trained":true)"));
     CHECK_THROWS_AS(std::invalid_argument, json::call(f, "compact", J()));
 }
+
+TEST(json, js11_facets_of_given_documents_of_a_tenant) {
+    Collection c = make(R"({"dim":2,"metric":"l2","maintenance":"manual","string_ids":true,"tenant_field":"org"})");
+    (void)ask(c, "upsert", R"({"tenant":"a","documents":[{"id":"x","vector":[1,0],"metadata":{"n":1}},{"id":"y","vector":[2,0],"metadata":{"n":1}}]})");
+    (void)ask(c, "upsert", R"({"tenant":"b","document":{"id":"x","vector":[5,0],"metadata":{"n":2}}})");
+    // A key means this tenant's document of that name; other tenants' are not counted, not even by ID.
+    CHECK(has(ask(c, "facets", R"({"tenant":"a","fields":["n"],"ids":["x","y","z"]})"), R"("values":[{"value":1,"count":2}])"));
+    CHECK(has(ask(c, "facets", R"({"tenant":"b","fields":["n"],"ids":["x","y"]})"), R"("values":[{"value":2,"count":1}])"));
+    const std::string theirs = std::to_string(c.tenant("b").id_of("x"));
+    CHECK(has(ask(c, "facets", R"({"tenant":"b","fields":["n"],"ids":[)" + theirs + "]}"), R"("total":1)"));
+    CHECK(has(ask(c, "facets", R"({"tenant":"a","fields":["n"],"ids":[)" + theirs + "]}"), R"("total":0)"));
+    CHECK(has(ask(c, "facets", R"({"tenant":"nobody","fields":["n"],"ids":[)" + theirs + "]}"), R"("total":0)"));
+    CHECK(has(ask(c, "facets", R"({"fields":["n"],"ids":[)" + theirs + "]}"), R"("total":1)"));
+}

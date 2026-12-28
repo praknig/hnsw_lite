@@ -8,6 +8,8 @@
 #include <map>
 
 #include "helpers.h"
+
+#include <iostream>
 #include "observe.h"
 
 namespace {
@@ -774,4 +776,31 @@ TEST(observe, ob12_names_sizes_and_what_is_not_finite) {
     const std::string all = metrics->prometheus();
     CHECK(has(all, "outcome=\"ok\",strategy=\"none\"") && has(all, "outcome=\"ok\",strategy=\"exact\"") && has(all, "outcome=\"stopped\",strategy=\"acorn\"") && has(all, "outcome=\"ok\",strategy=\"graph\"") && lines.size() == 6);
     for (const std::string& s : lines) CHECK(Json::valid(s));
+}
+
+TEST(observe, ob13_every_metric_is_described_and_counts_work_of_all_kinds) {
+    auto m = std::make_shared<Metrics>();
+    MultiVectorIndex x(4, Metric::Cosine);
+    for (std::uint64_t id = 0; id < 300; ++id) x.add(id, flatten(random_vectors(3, 4, unsigned(id) + 1)));
+    x.observe(std::make_shared<MetricsObserver>(m), {"docs", 0});
+    x.add(1000, std::vector<float>(4, 1.0f));
+    SearchStats st;
+    SearchOptions o;
+    o.stats = &st;
+    o.strategy = Strategy::ForceGraph;
+    CHECK(x.search(std::vector<float>(8, 0.5f), 5, o).size() == 5);
+    CHECK(st.nodes_visited > 0 && st.nodes_visited <= 2 * 901 && st.distance_computations > 0);  // of two vectors' searches
+    const std::string page = m->prometheus();
+    std::set<std::string> described;
+    std::istringstream lines(page);
+    for (std::string line; std::getline(lines, line);) {
+        if (line.rfind("# HELP ", 0) == 0) described.insert(line.substr(7, line.find(' ', 7) - 7));
+        if (line.empty() || line[0] == '#') continue;
+        std::string name = line.substr(0, line.find_first_of("{ "));
+        for (const char* end : {"_bucket", "_sum", "_count"})
+            if (const std::string e = end; name.size() > e.size() && name.compare(name.size() - e.size(), e.size(), e) == 0 && described.count(name.substr(0, name.size() - e.size()))) name.resize(name.size() - e.size());
+        if (!described.count(name)) std::cerr << "    not described: " << name << "\n";
+        CHECK(described.count(name) == 1);
+    }
+    CHECK(described.count("hnsw_lite_operations_total") == 1);
 }

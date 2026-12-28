@@ -716,3 +716,43 @@ TEST(server, sv13_what_a_request_says_of_itself) {
     for (const std::string bad : {"/%", "/%4", "/%4g", "/%g4", "/?a=%", "/?%=a", "/?a=%4"}) CHECK(read("GET " + bad + " HTTP/1.1\r\nHost: h\r\n\r\n").first == Parser::State::Failed);
     for (const std::string c : {"\x7f", "\x1f", "\x01"}) CHECK(read("GET /" + c + " HTTP/1.1\r\nHost: h\r\n\r\n").first == Parser::State::Failed && read("GET / HTTP/1.1\r\nHost: h\r\nX: a" + c + "b\r\n\r\n").first == Parser::State::Failed);
 }
+
+TEST(server, sv14_one_server_for_a_data_directory) {
+    const Dir dir;
+    {
+        const Server first(quiet(dir.path.string()));  // the directory is empty: no collection's lock says it is in use
+        CHECK_THROWS_AS(std::runtime_error, Server(quiet(dir.path.string())));
+    }
+    Server next(quiet(dir.path.string()));  // free again
+    next.start();
+    CHECK(has(once(next, "PUT", "/collections/a", R"({"dim":2})"), "201 "));
+}
+
+TEST(server, sv15_recommend_accepts_what_it_describes) {
+    Server s(quiet());
+    s.start();
+    CHECK(has(once(s, "PUT", "/collections/a", R"({"dim":2,"text":true})"), "201 "));
+    CHECK(has(once(s, "POST", "/collections/a/upsert", R"({"documents":[{"id":1,"vector":[1,0]},{"id":2,"vector":[2,0]}]})"), "200 "));
+    // Each option described for recommend and search, sent to both.
+    const J doc = J::parse(Server::openapi());
+    const J& schemas = *doc.find("components")->find("schemas");
+    const std::map<std::string, std::string> values{{"filter", "{}"}, {"ef", "50"}, {"target_recall", "0.9"}, {"timeout_ms", "10000"}, {"with_metadata", "true"}, {"with_text", "true"}};
+    std::size_t tried = 0;
+    REQUIRE(schemas.find("ReadOptions"));
+    for (const auto& [name, schema] : schemas.find("ReadOptions")->find("properties")->object("")) {
+        const auto v = values.find(name);
+        if (v == values.end()) {
+            CHECK(name == "tenant" || name == "all_tenants");  // for a collection with tenants
+            continue;
+        }
+        ++tried;
+        CHECK(has(once(s, "POST", "/collections/a/recommend", R"({"positive":[1],")" + name + "\":" + v->second + "}"), "200 "));
+        CHECK(has(once(s, "POST", "/collections/a/search", R"({"vector":[1,0],")" + name + "\":" + v->second + "}"), "200 "));
+    }
+    CHECK(tried == values.size());
+    const std::string text = Server::openapi();
+    const std::size_t at = text.find("/collections/{collection}/recommend");
+    REQUIRE(at != std::string::npos);
+    const std::size_t end = text.find("\"/collections/{collection}/", at + 10);
+    CHECK(text.substr(at, end - at).find("SearchOptions") == std::string::npos);
+}

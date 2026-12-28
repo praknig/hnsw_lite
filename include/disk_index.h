@@ -235,6 +235,10 @@ public:
     /// so churn is always 0; underfull means fewer than R/2 neighbors.
     HealthReport health(const HealthOptions& options = {}) const;
 
+    /// Reads and checks every node: open() checks everything else, and leaves these to the
+    /// searches that read them. Throws FormatError if one is damaged.
+    void verify() const;
+
     /// Blocks read from disk since opening (each node read counts its blocks).
     std::uint64_t blocks_read() const { return blocks_read_.load(std::memory_order_relaxed); }
 

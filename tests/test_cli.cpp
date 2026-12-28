@@ -363,6 +363,15 @@ int main() {
     check(run("verify " + at("damaged.idx"), out) == 1 && has(out, "FAILED"), "verify damaged: " + out);
     check(run("verify " + at("notes.txt"), out) == 1 && has(out, "not an hnsw-lite file"), "verify foreign: " + out);
     check(run("verify " + at("missing.idx"), out) == 1 && has(out, "no such file"), "verify missing: " + out);
+    check(run("verify " + at("disk.idx"), out) == 0 && has(out, "OK: disk file"), "verify a disk index: " + out);
+    {   // damage in a node, which opening the file does not read
+        std::filesystem::copy_file(work / "disk.idx", work / "disk_damaged.idx");
+        std::fstream f(work / "disk_damaged.idx", std::ios::binary | std::ios::in | std::ios::out);
+        f.seekp(4096 + 100);
+        f.put(char(0x5a));
+        f.put(char(0xa5));
+    }
+    check(run("verify " + at("disk_damaged.idx"), out) == 1 && has(out, "FAILED"), "verify a disk index with a damaged node: " + out);
 
     // health.
     check(run("health " + at("hnsw.idx") + " --recall-sample 20", out) == 0 && has(out, "unreachable    0") && has(out, "recall"), "health: " + out);

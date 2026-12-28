@@ -373,6 +373,7 @@ struct Server::Impl {
     std::shared_ptr<Metrics> metrics = std::make_shared<Metrics>();
     std::string docs = Server::openapi();
 
+    std::optional<FileLock> data_lock;  // one server per data directory; released after the collections
     mutable std::shared_mutex mutex;  // over `entries`
     std::map<std::string, std::shared_ptr<Entry>> entries;
     std::mutex changing;              // one collection is made or deleted at a time
@@ -424,6 +425,11 @@ struct Server::Impl {
 
     void open_all() {
         fs::create_directories(o.data_dir);
+        try {  // each collection has a lock of its own, but an empty directory has none, and new ones are not seen by the other
+            data_lock.emplace((fs::path(o.data_dir) / ".lock").string());
+        } catch (const std::exception&) {
+            throw std::runtime_error("Server: " + o.data_dir + " is in use by another server (or cannot be written)");
+        }
         std::vector<fs::path> dirs;
         for (const auto& e : fs::directory_iterator(o.data_dir))
             if (e.is_directory()) dirs.push_back(e.path());

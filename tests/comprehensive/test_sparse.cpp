@@ -1024,3 +1024,14 @@ TEST(sparse, sp44_changed_files_with_right_checksums) {
     std::istringstream in(nameless.assemble());
     CHECK_THROWS_AS(FormatError, SparseIndex::load(in));
 }
+
+TEST(sparse, sp45_update_says_whether_there_was_one) {
+    SparseIndex x;
+    x.add(1, SparseVector{{1}, {1.0f}});
+    Metadata m;
+    m.set("n", std::int64_t(1));
+    CHECK(x.update(1, SparseVector{{2}, {1.0f}}, m) && x.get_metadata(1)->get("n")->i == 1);
+    CHECK(x.update(1, SparseVector{{3}, {1.0f}}) && x.get_metadata(1)->get("n")->i == 1);
+    CHECK(!x.update(2, SparseVector{{2}, {1.0f}}, m) && !x.update(2, SparseVector{{2}, {1.0f}}));
+    CHECK(x.size() == 1 && x.search(SparseVector{{3}, {1.0f}}, 5).size() == 1);
+}
