@@ -618,13 +618,15 @@ It does not run on pushes to a branch without a pull request; that would run eve
 | Linux / GCC 11 and Linux / Clang 14 | Release | The oldest compilers supported (Ubuntu 22.04; see [Getting started](getting-started.md#requirements)) |
 | Linux / emulated Nehalem and Haswell | Release | The plain C++ and AVX2 distance code on emulated CPUs (QEMU), which GitHub's machines (AVX2 or better) never exercise; skips the two exhaustive file-corruption sweeps, the stress group and seven heavy measurement tests, which are slow under emulation |
 | Linux / ThreadSanitizer | RelWithDebInfo | Data races in the concurrency, helpers, deletion, add_batch, codec, sq8, matryoshka, lean, review, codes_only, binary, pq, ivf, disk, health, upkeep, rebuild, wal, durable, sparse, collection, maintenance, presets, features, scoring, reorder, server, observe, multivector, tenants, named, mapped and tuning groups (33), plus the race tests and the adversarial concurrency tests |
-| Linux / Fuzzing | Clang, libFuzzer | Every file loader fuzzed for 60 seconds ([fuzz.sh](../.github/scripts/fuzz.sh)) |
-| Python (Linux, Windows, macOS; Python 3.9 and 3.13) | Release | The package built from source and its 51 pytest tests; on macOS these are steps of the macOS job, so that one scarce macOS machine is enough |
+| Linux / Fuzzing | Clang, libFuzzer | Every file loader, the JSON operations and the HTTP parser fuzzed for 60 seconds each ([fuzz.sh](../.github/scripts/fuzz.sh)) |
+| Python (Linux, Windows, macOS; Python 3.9 and 3.13) | Release | The package built from source and its pytest tests; on macOS these are steps of the macOS job, so that one scarce macOS machine is enough |
 | Bindings (Rust, Go, Node.js) | Release | Each built and tested as its users do, Go with its race detector ([action.yml](../.github/actions/bindings/action.yml)); on macOS these are steps of the macOS job |
 | Packaging | Release | `cmake --install` into a prefix, then `test_package` built against it with `find_package` (the build tree deleted first); `conan create` with C++20, which builds and runs `test_package` |
 | Linux / Coverage | Debug | Line and branch coverage; fails if it drops below 99% of lines or 97% of branches, and uploads an HTML report |
 
 Each job fails on its own, so one broken platform never hides the results of the others.
+
+Four more workflows run beside it: `wheels.yml` builds and tests the Python wheels and `docker.yml` the server's image (both when files they depend on change, and on version tags, which publish them); `benchmark.yml` measures speed at scale every night, and `real-benchmarks.yml` compares with other libraries on real datasets every month, both publishing to the `benchmarks` branch.
 
 **Protecting `master`.** To make passing CI a requirement for merging: on GitHub, open **Settings → Branches → Add branch protection rule** for `master`, enable **Require status checks to pass before merging**, and select the CI jobs. Together with **Require a pull request before merging**, nothing reaches `master` without passing every platform.
 
@@ -636,11 +638,12 @@ A second workflow, [nightly.yml](../.github/workflows/nightly.yml), runs every n
 
 | Job | What it adds to the pull-request checks |
 |---|---|
-| Emulated Nehalem and Haswell, full suite | The two exhaustive file-corruption sweeps and the stress group, which pull requests skip under emulation. In 2 and 8 shards, through [emulate.sh](../.github/scripts/emulate.sh), without which some of GitHub's machines emulate AVX2 many times slower than others |
-| ASan + UBSan, full suite | The same as on pull requests, but checking `master` itself every night |
+| Emulated Nehalem and Haswell, full suite | The two exhaustive file-corruption sweeps, the stress group and the seven heavy measurement tests, which pull requests skip under emulation. In 2 and 8 shards, through [emulate.sh](../.github/scripts/emulate.sh), without which some of GitHub's machines emulate AVX2 many times slower than others |
+| ASan + UBSan, full suite | Every test group, on `master` itself, with the seven heavy measurement tests that pull requests leave out |
 | ThreadSanitizer, full suite | Every test group, where pull requests check only the threaded groups |
+| Long race and adversarial runs | The adversarial tests three times under AddressSanitizer; the race tests three times, 5 seconds each, under ThreadSanitizer |
 | vcpkg port | The port in `ports/` installed from the checkout (debug and release, with vcpkg's own checks), then `test_package` built through vcpkg's toolchain |
 
-**The report:** each run's page shows a table of job results, and for each job the distance code used, the totals, any failed tests, the first lines of any sanitizer report and, if the run stopped early, the last test that finished (made by [summarize_tests.sh](../.github/scripts/summarize_tests.sh)). Each job's full test log is attached as an artifact for 14 days. If any job fails, whichever it is, an issue labelled `nightly-failure` is opened, or, if one is already open, commented on, so a recurring failure produces one issue rather than one per night. Watching the repository on GitHub turns these into email notifications.
+**The report:** each run's page shows a table of job results, and for each full-suite job the distance code used, the totals, any failed tests, the first lines of any sanitizer report and, if the run stopped early, the last test that finished (made by [summarize_tests.sh](../.github/scripts/summarize_tests.sh)). The full test log of each of these is attached as an artifact for 14 days. If any job fails, whichever it is, an issue labelled `nightly-failure` is opened, or, if one is already open, commented on, so a recurring failure produces one issue rather than one per night. Watching the repository on GitHub turns these into email notifications.
 
 GitHub pauses scheduled workflows on public repositories after 60 days without activity (and emails a warning first); any commit restarts them.
