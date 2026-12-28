@@ -35,6 +35,9 @@ struct TempCopy {
     ~TempCopy();
     TempCopy(const TempCopy&) = delete;
     TempCopy& operator=(const TempCopy&) = delete;
+
+private:
+    void remove() noexcept;
 };
 
 /// What a path holds, loaded.

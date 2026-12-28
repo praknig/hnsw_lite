@@ -359,6 +359,19 @@ TEST(json, js08_the_less_usual_ways_to_say_it) {
     CHECK(ask(forgetful, "remove_expired") == R"({"removed":1})");
 }
 
+TEST(json, js08b_a_parsed_value_is_small) {
+    // It took 136 bytes, so a 57 MB body of empty strings made the server use 4.4 GB.
+    using V = json::Value;
+    CHECK(sizeof(V) <= 32);
+    const V v = V::parse(R"({"s":"","a":[],"o":{},"mixed":[1,2.5,"x",18446744073709551615]})");
+    CHECK(v.find("s")->string("s").empty() && v.find("a")->size() == 0 && v.find("a")->numbers("a").empty() && v.find("o")->object("o").empty() && v.find("o")->find("x") == nullptr);
+    CHECK_THROWS_AS(std::out_of_range, v.find("a")->operator[](0));
+    const V copy = *v.find("mixed");
+    CHECK(copy.size() == 4 && copy[0].integer("n") == 1 && copy[1].number("n") == 2.5 && copy[2].string("s") == "x" && copy[3].whole("n") == 18446744073709551615ull);
+    CHECK_THROWS_AS(std::invalid_argument, copy.numbers("mixed"));
+    CHECK_THROWS_AS(std::out_of_range, copy[4]);
+}
+
 TEST(json, js09_tenants_by_number_and_page) {
     Collection c = make(R"({"dim":1,"metric":"l2","tenant_field":"org","maintenance":"manual"})");
     CHECK(ask(c, "add", R"({"tenant":"a","documents":[{"id":1,"vector":[1]},{"id":2,"vector":[2],"metadata":{"n":5}}]})") == R"({"added":2})" && ask(c, "add", R"({"tenant":"b","document":{"id":3,"vector":[3]}})") == R"({"added":1})");

@@ -484,9 +484,11 @@ struct Server::Impl {
             wal::sync_directory(o.data_dir);
             publish(name, Collection::open((dir / "data").string(), options), true);
         } catch (...) {
+            // Renamed back first: that needs no open file (there may be none to be had), and what
+            // cannot be deleted under this name is, by the next attempt or the next start.
             std::error_code ignored;
+            fs::rename(dir, fresh, ignored);
             fs::remove_all(fresh, ignored);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-            fs::remove_all(dir, ignored);  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             throw;
         }
     }
@@ -922,8 +924,8 @@ struct Server::Impl {
     void accept_all() {
         while (all.size() < o.max_connections) {
             Socket s(::accept(listener.get(), nullptr, nullptr));
-            if (!s) {  // none waits; or no more can be open: not tried again at once
-                if (const int e = last_error(); !would_block(e) && !interrupted(e)) accept_after_ = Clock::now() + std::chrono::milliseconds(100);  // GCOVR_EXCL_BR_LINE: needs a failing system call
+            if (!s) {  // none waits; or no more files can be open
+                if (const int e = last_error(); !would_block(e) && !interrupted(e)) no_files_ = true;
                 return;
             }
             if (!set_nonblocking(s.get())) continue;  // GCOVR_EXCL_BR_LINE: needs a failing system call
@@ -934,6 +936,7 @@ struct Server::Impl {
 
     std::vector<char> block_ = std::vector<char>(std::size_t(64) << 10);
     Clock::time_point accept_after_{};
+    bool no_files_ = false;  // a client could not be accepted
 
     std::list<Connection> all;
     std::vector<pollfd> fds;
@@ -990,8 +993,10 @@ struct Server::Impl {
         if (listener && now < accept_after_) {  // GCOVR_EXCL_BR_LINE: needs a failing system call
             next = std::min(next, accept_after_);  // GCOVR_EXCL_BR_LINE: needs a failing system call
         } else if (listener) {
-            // Full: the connection idle for longest makes room; else new ones wait.
-            if (all.size() >= o.max_connections) {
+            // Full, or no file left for one more: the connection idle for longest makes room; else
+            // new ones wait.
+            const bool no_files = std::exchange(no_files_, false);
+            if (all.size() >= o.max_connections || no_files) {
                 fds.push_back({listener.get(), POLLIN, 0});
                 const bool waiting = poll_one(listener.get());
                 fds.pop_back();
@@ -999,9 +1004,10 @@ struct Server::Impl {
                 for (auto c = all.begin(); waiting && c != all.end(); ++c)
                     if (!c->busy && c->out.empty() && (c->draining || c->parser.idle()) && (oldest == all.end() || c->since < oldest->since)) oldest = c;  // GCOVR_EXCL_BR_LINE: timing decides
                 if (oldest != all.end()) all.erase(oldest);
+                else if (no_files) accept_after_ = now + std::chrono::milliseconds(100);  // GCOVR_EXCL_LINE: others of this program have them all
                 next = std::min(next, now + std::chrono::milliseconds(100));
             }
-            if (all.size() < o.max_connections) fds.push_back({listener.get(), POLLIN, 0});
+            if (all.size() < o.max_connections && now >= accept_after_) fds.push_back({listener.get(), POLLIN, 0});
         }
         const std::size_t first = fds.size();
         for (Connection& c : all) {

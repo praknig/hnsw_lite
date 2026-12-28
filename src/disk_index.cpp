@@ -596,7 +596,8 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
         {
             std::ifstream in(tmp / ("members-" + std::to_string(p)), std::ios::binary);
             std::vector<unsigned char> buf(4 * sizes[p]);
-            in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size()));
+            if (!in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size())))
+                throw std::runtime_error("cannot read a temporary file in " + tmp.string());  // GCOVR_EXCL_LINE: needs a failing disk
             for (std::size_t j = 0; j < sizes[p]; ++j) ids_of[j] = load_le<std::uint32_t>(&buf[4 * j]);
         }
         std::vector<float> vectors(sizes[p] * dim);
@@ -628,6 +629,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
         void advance() {
             unsigned char b[8];
             more = bool(in.read(reinterpret_cast<char*>(b), 8));
+            if (!more && !(in.eof() && in.gcount() == 0)) throw std::runtime_error("cannot read a temporary graph file");  // GCOVR_EXCL_LINE: needs a failing disk
             if (more) {
                 id = load_le<std::uint32_t>(b);
                 degree = load_le<std::uint32_t>(b + 4);
@@ -652,7 +654,8 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
         for (auto& r : readers) {
             if (!r.more || r.id != i) continue;
             std::vector<unsigned char> b(4 * std::size_t(r.degree));
-            r.in.read(reinterpret_cast<char*>(b.data()), std::streamsize(b.size()));
+            if (!r.in.read(reinterpret_cast<char*>(b.data()), std::streamsize(b.size())))
+                throw std::runtime_error("cannot read a temporary graph file");  // GCOVR_EXCL_LINE: needs a failing disk
             for (std::size_t s = 0; s < r.degree; ++s) nbs.push_back(load_le<std::uint32_t>(&b[4 * s]));
             r.advance();
         }
@@ -861,6 +864,8 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
         d->metadata_ = MetadataStore::load(r, static_cast<std::size_t>(n), [](NodeId) { return true; });
         r.end_section();
     } catch (const FormatError&) {
+        throw;
+    } catch (const std::bad_alloc&) {
         throw;
     } catch (const std::exception& e) {
         throw FormatError(std::string("invalid metadata: ") + e.what());

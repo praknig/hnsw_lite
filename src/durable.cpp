@@ -129,8 +129,14 @@ Opened<Index> open_dir(const std::string& dir, Kind kind, Create&& create, Load&
     Opened<Index> o;
     std::uint64_t identity = 0;
     if (!fs::exists(join(dir, "DURABLE"))) {  // new, or a creation cut short: (re)create
-        for (const std::uint64_t l : numbered_files(dir, "snapshot-", ".idx")) fs::remove(join(dir, snapshot_name(l)));
-        for (const std::uint64_t l : numbered_files(dir, "wal-", ".log")) fs::remove(join(dir, segment_name(l)));
+        const std::vector<std::uint64_t> snaps = numbered_files(dir, "snapshot-", ".idx"), segs = numbered_files(dir, "wal-", ".log");
+        // A creation leaves at most its first snapshot, of an empty index, and a segment without records.
+        // Anything more is an index whose DURABLE was lost: not ours to delete.
+        auto beyond_first = [](const std::vector<std::uint64_t>& numbers) { return !numbers.empty() && numbers.back() > 1; };
+        if (beyond_first(snaps) || beyond_first(segs) || (!segs.empty() && fs::file_size(join(dir, segment_name(1))) > wal::kHeaderSize))
+            throw FormatError("the file DURABLE is missing, but the directory holds an index's snapshots or log (restore the file from a backup): " + dir);
+        for (const std::uint64_t l : snaps) fs::remove(join(dir, snapshot_name(l)));
+        for (const std::uint64_t l : segs) fs::remove(join(dir, segment_name(l)));
         identity = random_identity();
         o.index = create();  // may refuse the settings: before anything is written
         write_durably(dir, join(dir, snapshot_name(1)), [&](std::ostream& out) { o.index->save(out); });

@@ -14,6 +14,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -449,6 +450,70 @@ TEST(server, sv07_impossible_options) {
         CHECK(has(six.url(), "http://[::1]:"));
     } catch (const std::runtime_error&) {
     }
+}
+
+TEST(server, sv07b_no_file_left_for_one_more_client) {
+    // With every file the process may open in use, idle connections kept new clients out until
+    // they timed out. Now the one idle for longest makes room.
+#if defined(__linux__)
+    Server s(quiet());
+    s.start();
+    CHECK(has(once(s, "GET", "/health"), "200 "));
+    rlimit old{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
+    rlimit low = old;
+    low.rlim_cur = std::min<rlim_t>(old.rlim_cur, 256);
+    std::vector<int> taken;
+    taken.reserve(256);
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    for (int f; (f = ::dup(0)) >= 0;) taken.push_back(f);
+    REQUIRE(taken.size() > 7);
+    for (int i = 0; i < 7; ++i) ::close(taken.back()), taken.pop_back();
+    {
+        std::vector<std::unique_ptr<Client>> all;  // two files each: this end, and the server's
+        for (int i = 0; i < 4; ++i) {
+            all.push_back(std::make_unique<Client>(s.port()));
+            CHECK(all.back()->ask("GET", "/health") == 200);
+        }
+        CHECK(all[0]->ended());
+        CHECK(all[2]->ask("GET", "/health") == 200);
+    }
+    for (const int f : taken) ::close(f);
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &old) == 0);
+#endif
+}
+
+TEST(server, sv05b_a_collection_that_cannot_be_made_leaves_nothing) {
+#if defined(__linux__)
+    const std::string dir = temp_path("sv05b.dir");
+    std::filesystem::remove_all(dir);
+    ServerOptions o = quiet();
+    o.data_dir = dir;
+    {
+        Server s(o);
+        s.start();
+        Client c(s.port());
+        CHECK(c.ask("PUT", "/collections/first", R"({"dim":4})") == 201);
+        rlimit old{};
+        REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
+        rlimit low = old;
+        low.rlim_cur = std::min<rlim_t>(old.rlim_cur, 256);
+        std::vector<int> taken;
+        taken.reserve(256);
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+        for (int f; (f = ::dup(0)) >= 0;) taken.push_back(f);
+        for (int free = 0; free < 8 && !taken.empty(); ++free) {  // each file it opens is once the one too many
+            if (c.ask("PUT", "/collections/c" + std::to_string(free), R"({"dim":4})") == 201) break;
+            CHECK(!std::filesystem::exists(dir + "/c" + std::to_string(free)));
+            ::close(taken.back());
+            taken.pop_back();
+        }
+        for (const int f : taken) ::close(f);
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &old) == 0);
+        CHECK(c.ask("PUT", "/collections/c0", R"({"dim":4})") == 201);  // the name is free
+    }
+    std::filesystem::remove_all(dir);
+#endif
 }
 
 TEST(server, sv08_slow_silent_and_many_clients) {

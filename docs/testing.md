@@ -3,7 +3,7 @@
 How hnsw-lite is tested: the test suite and its runner, code coverage, the CI pipeline, and the bugs testing has found.
 
 
-The Python package has its own pytest suite in `python/tests` (740 tests, about half of which need another library installed: conversions of every NumPy dtype and layout, ID checks, metadata types, every filter, both indexes against brute force, saving, loading, durability, parallel searches from Python threads, collections, pandas loading and results, scans and facets, group-by, recommendations and reranking, Arrow and Parquet round trips, the importers (with hnswlib files cut at every byte, and every byte of their header damaged), and the hnswlib-compatible module, whose differential tests run the same code against hnswlib itself when it is installed; the modules with the APIs of Faiss, Annoy, Voyager, USearch, ChromaDB and Qdrant are compared in the same way, on about 340 unusual cases and on random operations and filters, and tested for failed batches, a full disk, damaged files, threads, several clients and processes at once, and a process killed while writing). CI builds the package and runs it on Linux and Windows (the `python` job) and macOS (steps of the macOS build job), with Python 3.9 and 3.13: `pip install ".[test]"` and `python -m pytest`. The job for Linux and Python 3.13 also installs LangChain, LlamaIndex and all seven libraries, and sets `HNSW_LITE_NO_SKIPS=1`, with which a skipped test fails. The `Wheels` workflow builds all 20 wheels (Linux x86-64 and ARM64, macOS on Apple Silicon, Windows; CPython 3.9 to 3.13) with cibuildwheel and runs the same suite against each one installed in a clean environment, on pull requests touching the library or the package.
+The Python package has its own pytest suite in `python/tests` (745 tests, about half of which need another library installed: conversions of every NumPy dtype and layout, ID checks, metadata types, every filter, both indexes against brute force, saving, loading, durability, parallel searches from Python threads, collections, pandas loading and results, scans and facets, group-by, recommendations and reranking, Arrow and Parquet round trips, the importers (with hnswlib files cut at every byte, and every byte of their header damaged), and the hnswlib-compatible module, whose differential tests run the same code against hnswlib itself when it is installed; the modules with the APIs of Faiss, Annoy, Voyager, USearch, ChromaDB and Qdrant are compared in the same way, on about 340 unusual cases and on random operations and filters, and tested for failed batches, a full disk, damaged files, threads, several clients and processes at once, and a process killed while writing). CI builds the package and runs it on Linux and Windows (the `python` job) and macOS (steps of the macOS build job), with Python 3.9 and 3.13: `pip install ".[test]"` and `python -m pytest`. The job for Linux and Python 3.13 also installs LangChain, LlamaIndex and all seven libraries, and sets `HNSW_LITE_NO_SKIPS=1`, with which a skipped test fails. The `Wheels` workflow builds all 20 wheels (Linux x86-64 and ARM64, macOS on Apple Silicon, Windows; CPython 3.9 to 3.13) with cibuildwheel and runs the same suite against each one installed in a clean environment, on pull requests touching the library or the package.
 
 ## Fuzzing
 
@@ -12,7 +12,7 @@ The Python package has its own pytest suite in `python/tests` (740 tests, about 
 
 ### The comprehensive suite
 
-`tests/comprehensive/` holds **every test scenario in one program, `test_comprehensive`: 1,161 individually named tests** in 66 groups, one source file per group (so they compile in parallel, and changing one rebuilds in seconds), with a built-in runner. It needs no external test framework.
+`tests/comprehensive/` holds **every test scenario in one program, `test_comprehensive`: 1,169 individually named tests** in 66 groups, one source file per group (so they compile in parallel, and changing one rebuilds in seconds), with a built-in runner. It needs no external test framework.
 
 | Group | Tests | What it covers |
 |---|---|---|
@@ -89,7 +89,7 @@ In the older groups, "every metric" means L2, inner product and cosine; L1 and H
 
 ```
 test_comprehensive                      # run every test
-test_comprehensive --list               # list all 1,161 test names
+test_comprehensive --list               # list all 1,169 test names
 test_comprehensive --group hnsw         # run one group (repeatable)
 test_comprehensive recall               # every test whose "group.name" contains "recall"
 test_comprehensive flat.k_zero          # a single test
@@ -468,6 +468,14 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 151. **Two nightly jobs could fail unseen.** The report waited for three of the five kinds of job: neither the long race and adversarial runs nor the vcpkg port could open an issue. It now waits for all.
 152. **A hang left no trace of where.** The runner's output was buffered when written to a pipe, so a job stopped by its time limit lost the names of the last tests. Each is now written as it finishes.
 153. **Emulated jobs took anything from 5 to 80 minutes, by the machine they landed on.** QEMU's translated code uses the full AVX registers, then calls helpers compiled to older SSE instructions without clearing the registers' upper halves. Recent Intel servers (Sapphire Rapids, Granite Rapids) punish that around every fused multiply-add: 129 ns each instead of 22, and `hf04` took 28 minutes instead of 1 to 7. [emulate.sh](../.github/scripts/emulate.sh) gives QEMU the same instruction followed by the clearing it omits; results are the same bits.
+
+**Found by failing every system call and allocation in turn, and by hostile requests, calls and files:**
+
+154. **An error could look like the end of the log.** A failed read, or memory running out during replay, cut off acknowledged changes. Every read, write, sync, rename and deletion of a durable collection's life was made to fail once, or the power cut there (1,928 runs). Tests `du12c`, `du12e`.
+155. **A change reported as failed came back,** or one that happened half-way was forgotten: after a failed sync, and after `remove_where` without memory. Tests `du12b`, `du12f`.
+156. **A lost `DURABLE` file emptied the directory.** It looked like a creation cut short. Test `du12d`.
+157. **Python crashed on 30 methods called on `None`.** pybind11 passes a null object to a method bound by pointer. So it did for a tenant named by a number: its `keep_alive` runs even when the arguments were refused. Tests `test_methods_called_on_none_are_refused`, `test_a_tenant_whose_name_is_no_string_is_refused`.
+158. **The server ran out of things badly.** Tests `js08b` (memory for a body), `sv05b` (a collection not created), `sv07b` (open files).
 
 ## Adversarial tests
 

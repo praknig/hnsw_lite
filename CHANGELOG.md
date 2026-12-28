@@ -103,6 +103,18 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 - **Python: dates given to an index's `upsert`, `update` and `set_metadata`** as `datetime64[ns]` were stored as nanoseconds. Every index method now takes dates, missing values and dict filters as `add()` and `search()` do.
 - **Python: Arrow and Parquet exports kept no metadata field named `key`, `expires_at` or `sparse`** if the collection had no column of that name.
 - `bench_baseline --files` ignored the metric and every argument after it.
+- **A durable index or collection could lose changes after an error, not only a crash:**
+  - A disk error while reading the log at opening looked like its torn end, and what followed was cut off. It now throws, and nothing is changed.
+  - Running out of memory while reopening dropped the last change for good.
+  - A directory whose `DURABLE` file was gone was emptied and started anew. It is now refused with `FormatError`; only a creation cut short is started again.
+  - With `Durability::Synced`, a change that failed because the disk could not sync could come back at the next opening.
+  - A `Collection::remove_where` that ran out of memory half-way had removed documents that came back at the next opening.
+- **Building a `DiskIndex` noticed no error when reading back its temporary files.**
+- **Server: a request body could take 78 times its size in memory** (57 MB of `""` took 4.4 GB). Now about 20 times at worst, and parsing is no slower.
+- **Server: a collection that could not be created left its directory behind,** so the name was taken, and served after a restart. With no file left to open, idle connections also kept new clients out; now the longest idle makes room.
+- **Python: a method called on `None` through its class** (`Index.stats(None)`) crashed Python, and so did a tenant's name that is no string (`collection.tenant(5)`, `search(..., tenant=5)`). Both are now a `TypeError`. So did a metadata name with a NUL character and a NumPy value.
+- **Python: a document whose text was given as bytes that are not UTF-8** made `get()` and searches returning its text fail; a tenant's name, `tenants()`. They are refused (`UnicodeDecodeError`), and what a file holds already is shown with U+FFFD in place of the bad bytes. Text of another type is a `TypeError` that says so.
+- **Command line: the temporary copy of a durable directory** (made unless `--in-place` is given) is now always a new directory that only its owner can read, deleted also if copying fails.
 
 ### Security
 
@@ -116,6 +128,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Internal
 
+- The Python module is 15% smaller (4.2 to 3.6 MB on Linux) and no slower: code that nothing calls is left out, and it exports none of the library's functions.
 - Code that stood in several places is now in shared functions (`algorithms.h`, and helpers of the files concerned). Files, logs and results are byte for byte the same.
 - The nightly emulated Haswell suite runs in four shards, so a slow machine no longer exceeds its time limit.
 - The stress benchmark checks recall at `ef` 256, and the race tests name each test before it runs, so a crash identifies it.

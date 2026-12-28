@@ -66,7 +66,18 @@ public:
         const std::uint64_t before = log_->size();
         const std::uint64_t lsn = log_->append(type, encode());
         unsynced_.fetch_add(log_->size() - before, std::memory_order_relaxed);
-        if (sync_each_) sync();
+        if (sync_each_) {
+            try {
+                sync();
+            } catch (...) {
+                // Reported as failed, so opening the directory again must not make the change.
+                try {
+                    log_->append_last(walop::kAbort, walop::encode_abort(lsn));
+                } catch (...) {  // the disk refuses that too: the change may appear  // GCOVR_EXCL_LINE: needs two disk errors
+                }
+                throw;
+            }
+        }
         return lsn;
     }
 
@@ -110,6 +121,18 @@ public:
         std::uint64_t lsn_;
         int exceptions_;
     };
+
+    /// For a change stopped part of the way, whose Scope aborts it whole: logs the part that
+    /// was made (all of it is made already, so the order of the two does not matter).
+    template <class Encode>
+    void record_part(std::uint8_t type, Encode&& encode) noexcept {
+        if (!log_) return;
+        try {
+            (void)begin(type, encode);
+        } catch (...) {
+            failed_ = true;  // as in abort(): the log no longer says what the index holds
+        }
+    }
 
 private:
     void abort(std::uint64_t lsn) noexcept {

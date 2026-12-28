@@ -1,6 +1,8 @@
 """Tests of the Python bindings: conversions, indexes, filters, collections, pandas."""
 import datetime
+import gc
 import os
+import sys
 import threading
 
 import numpy as np
@@ -956,3 +958,69 @@ def test_batches_refuse_a_filter_of_another_form():
     x.add(1, [0, 0])
     with pytest.raises(TypeError):
         x.search_batch([[0, 0]], filter="n = 1")
+
+
+def test_a_tenant_whose_name_is_no_string_is_refused():
+    # pybind11's keep_alive crashed Python for refused arguments.
+    c = hl.Collection(dim=2, tenant_field="org")
+    for bad in (5, None, 1.5, [], b"a\xff", object()):
+        with pytest.raises((TypeError, ValueError)):
+            c.tenant(bad)
+    with pytest.raises((TypeError, ValueError)):
+        c.search(np.zeros(2, np.float32), 1, tenant=5)
+    # A tenant keeps its collection alive.
+    core = hl.Collection(dim=2, tenant_field="org")._core._tenant("a")
+    gc.collect()
+    assert core.name == "a" and core.clear() == 0
+
+
+def test_text_that_is_not_utf8():
+    # Taken as bytes, it made get(), a search returning the text, and tenants() fail.
+    z = np.zeros(2, np.float32)
+    c = hl.Collection(dim=2)
+    with pytest.raises(UnicodeDecodeError):
+        c.add(1, vector=z, text=b"a\xff")
+    assert len(c) == 0
+    c.add(1, vector=z, text=b"caf\xc3\xa9", metadata={"t": ["\u00e9"], "s": "\u00e9"})
+    hit = c.search(z, k=1, with_text=True, with_metadata=True)[0]
+    with pytest.raises(TypeError, match="text: expected a str, got int"):
+        c.search(z, 1)  # (k is not the second argument)
+    assert hit["text"] == "caf\u00e9" and hit["metadata"] == {"t": ["\u00e9"], "s": "\u00e9"}
+    with pytest.raises(UnicodeDecodeError):
+        c._core._upsert_many_keyed([b"\xff"], np.zeros((1, 2), np.float32), None, None, None, None, None)
+    with pytest.raises(UnicodeDecodeError):
+        hl.Collection(dim=2, tenant_field="org").tenant(b"a\xff")
+
+
+def test_names_with_a_nul_character():
+    # With a NumPy value, the name was cut at the NUL, and Python crashed.
+    i = hl.FlatIndex(2, "l2")
+    i.add([1], np.zeros((1, 2), np.float32), [{"x\0y": np.int64(5), "z\0": "a\0b"}])
+    assert i.get_metadata(1) == {"x\0y": 5, "z\0": "a\0b"}
+
+
+def test_methods_called_on_none_are_refused():
+    # pybind11 turns None into a null pointer for method pointers: these ended the interpreter.
+    from hnsw_lite_lib import _core
+
+    refused = 0
+    for name in dir(_core):
+        cls = getattr(_core, name)
+        if not isinstance(cls, type):
+            continue
+        for member, value in list(vars(cls).items()):
+            call = getattr(value, "fget", None) or getattr(cls, member)
+            if member.startswith("__") or not callable(call) or isinstance(value, staticmethod):
+                continue
+            with pytest.raises((TypeError, ValueError, AttributeError)):
+                call(None)
+            refused += 1
+    assert refused > 100
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="reads an ELF file")
+def test_the_module_exports_none_of_the_library():
+    from hnsw_lite_lib import _core
+
+    with open(_core.__file__, "rb") as f:
+        assert b"\0_ZN5vecdb" not in f.read()  # the name of an exported function of namespace vecdb

@@ -575,9 +575,23 @@ std::size_t Collection::remove_some(std::span<const std::uint64_t> ids, const st
     if (known.empty()) return 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentRemove, [&] { return walop::encode_ids(known); }));
     const MetadataStore::BulkRemoval bulk(metadata_, known.size());
-    std::size_t n = shared_ ? 0 : forget_tenants(known);
-    for (const std::uint64_t id : known) n += apply_remove(id);
-    return n;
+    const std::vector<std::uint64_t> asked = known;
+    try {
+        std::size_t n = shared_ ? 0 : forget_tenants(known);
+        for (const std::uint64_t id : known) n += apply_remove(id);
+        return n;
+    } catch (...) {
+        // Out of memory at one document: it stays whole, those before it are gone. The log says so
+        // too, or opening the directory again would bring them back.
+        if (std::any_of(asked.begin(), asked.end(), [&](std::uint64_t id) { return !slot_of_.count(id); }))
+            log_.record_part(walop::kDocumentRemove, [&] {
+                std::vector<std::uint64_t> gone;
+                for (const std::uint64_t id : asked)
+                    if (!slot_of_.count(id)) gone.push_back(id);
+                return walop::encode_ids(gone);
+            });
+        throw;
+    }
 }
 
 std::vector<NodeId> Collection::matching(const Filter& filter) const {
@@ -1183,7 +1197,11 @@ bool Collection::replay(std::span<const WalRecord> records) {
         } catch (const FormatError&) {  // GCOVR_EXCL_START: no collection change throws FormatError
             throw;
         }  // GCOVR_EXCL_STOP
-        catch (const std::exception& e) {
+        catch (const std::bad_alloc&) {  // of this machine now, not of the log: nothing may be dropped for it
+            throw;
+        } catch (const std::system_error&) {  // GCOVR_EXCL_LINE: no thread to be had
+            throw;                            // GCOVR_EXCL_LINE
+        } catch (const std::exception& e) {
             if (r.lsn == final_lsn) return true;  // in progress when the process stopped
             throw FormatError("replaying log record " + std::to_string(r.lsn) + " failed: " + e.what() +
                               " (the log does not match the collection it is replayed onto)");

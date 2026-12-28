@@ -44,6 +44,18 @@ using namespace vecdb;
 
 namespace {
 
+/// A method without arguments, called on a reference: pybind11 checks references, but hands a
+/// method pointer the null pointer it makes of None (Collection.payload_indexes(None), say).
+template <class R, class T>
+auto on_object(R (T::*method)() const) {
+    return [method](const T& self) -> R { return (self.*method)(); };
+}
+template <class R, class T>
+auto on_object(R (T::*method)()) {
+    return [method](T& self) -> R { return (self.*method)(); };
+}
+
+
 /// A Python integer, which may be larger than the library's.
 std::int64_t to_int(const py::handle& v) {
     int over = 0;
@@ -115,6 +127,26 @@ std::vector<std::uint64_t> to_ids(const py::handle& obj) {
     return std::vector<std::uint64_t>(u.data(), u.data() + u.size());
 }
 
+/// Text for Python. What is not UTF-8 (a file written from C++ may hold any bytes) is replaced:
+/// one such document must not make a search that returns it fail.
+py::str text_out(const std::string& s) {
+    PyObject* const text = PyUnicode_DecodeUTF8(s.data(), static_cast<Py_ssize_t>(s.size()), "replace");
+    if (!text) throw py::error_already_set();
+    return py::reinterpret_steal<py::str>(text);
+}
+
+/// Text to be stored: pybind11 takes `bytes` for it too, but they must be UTF-8 (UnicodeDecodeError).
+const std::string& checked_text(const std::string& s) {
+    (void)py::str(s);
+    return s;
+}
+
+std::string text_in(const py::handle& v) {
+    if (!py::isinstance<py::str>(v) && !py::isinstance<py::bytes>(v))
+        throw py::type_error("text: expected a str, got " + std::string(py::str(py::type::of(v).attr("__name__"))));
+    return checked_text(v.cast<std::string>());
+}
+
 bool is_tags(const py::handle& v) { return py::isinstance<py::list>(v) || py::isinstance<py::tuple>(v) || py::isinstance<py::set>(v) || py::isinstance<py::frozenset>(v); }
 
 Metadata to_metadata(const py::handle& obj) {
@@ -137,7 +169,9 @@ Metadata to_metadata(const py::handle& obj) {
             }
             m.set_tags(name, std::move(tags));
         } else if (py::hasattr(v, "item")) {  // NumPy scalars: their Python equivalent
-            Metadata one = to_metadata(py::dict(py::arg(name.c_str()) = v.attr("item")()));
+            py::dict plain;
+            plain[item.first] = v.attr("item")();
+            const Metadata one = to_metadata(plain);
             m.set(name, *one.get(name));
         } else {
             throw py::type_error("metadata '" + name + "': expected int, float, bool, str or a list of str, got " +
@@ -152,8 +186,12 @@ py::object value_to_py(const Value& v) {
         case FieldType::Int: return py::int_(v.i);
         case FieldType::Float: return py::float_(v.f);
         case FieldType::Bool: return py::bool_(v.b);
-        case FieldType::Keyword: return py::str(v.s);
-        case FieldType::Tags: return py::cast(v.tags);
+        case FieldType::Keyword: return text_out(v.s);
+        case FieldType::Tags: {
+            py::list tags(v.tags.size());
+            for (std::size_t i = 0; i < v.tags.size(); ++i) tags[i] = text_out(v.tags[i]);
+            return tags;
+        }
     }
     return py::none();  // GCOVR_EXCL_LINE
 }
@@ -213,7 +251,7 @@ py::dict from_facets(const std::vector<FacetResult>& results) {
         }
         d["buckets"] = buckets;
         d["distinct"] = r.distinct ? py::object(py::int_(*r.distinct)) : py::none();
-        out[py::str(r.field)] = d;
+        out[text_out(r.field)] = d;
     }
     return out;
 }
@@ -224,7 +262,7 @@ py::dict from_schema(const Schema& schema) {
     for (const FieldSpec& f : schema.fields()) {
         const char* t = f.type == FieldType::Int ? "int" : f.type == FieldType::Float ? "float" : f.type == FieldType::Bool ? "bool"
                       : f.type == FieldType::Keyword ? "keyword" : "tags";
-        if (f.name != "_key" && f.name != "_expires_at") d[py::str(f.name)] = t;  // a collection's own fields stay hidden
+        if (f.name != "_key" && f.name != "_expires_at") d[text_out(f.name)] = t;  // a collection's own fields stay hidden
     }
     return d;
 }
@@ -232,7 +270,7 @@ py::dict from_schema(const Schema& schema) {
 py::dict from_metadata(const Metadata& m) {
     py::dict d;
     for (const auto& [name, value] : m.fields())
-        if (value) d[py::str(name)] = value_to_py(*value);
+        if (value) d[text_out(name)] = value_to_py(*value);
     return d;
 }
 
@@ -314,16 +352,16 @@ py::dict from_record(const DocumentRecord& r, const std::vector<VectorField>& fi
     py::dict d;
     d["id"] = r.id;
     d["vector"] = r.vector ? py::object(py::array_t<float>(static_cast<py::ssize_t>(r.vector->size()), r.vector->data())) : py::none();
-    d["text"] = r.text;
+    d["text"] = text_out(r.text);
     d["sparse"] = r.sparse ? py::object(from_sparse(*r.sparse)) : py::none();
     d["metadata"] = from_metadata(r.metadata);
     if (!fields.empty()) {
         py::dict named;
         for (const VectorField& f : fields)
-            if (const auto v = r.vectors.find(f.name); v != r.vectors.end()) named[py::str(f.name)] = f.multi ? rows_to_py(v->second, f.dim) : py::object(py::array_t<float>(static_cast<py::ssize_t>(v->second.size()), v->second.data()));
+            if (const auto v = r.vectors.find(f.name); v != r.vectors.end()) named[text_out(f.name)] = f.multi ? rows_to_py(v->second, f.dim) : py::object(py::array_t<float>(static_cast<py::ssize_t>(v->second.size()), v->second.data()));
         d["vectors"] = named;
     }
-    if (r.key) d["key"] = *r.key;
+    if (r.key) d["key"] = text_out(*r.key);
     if (r.expires_at) d["expires_at"] = *r.expires_at;
     return d;
 }
@@ -518,8 +556,8 @@ template <class Index, class Class>
 void bind_records(Class& c) {
     c.def("__len__", &Index::size)
         .def("__contains__", &Index::contains, py::arg("id"))
-        .def_property_readonly("dim", &Index::dim)
-        .def_property_readonly("metric", &Index::metric)
+        .def_property_readonly("dim", on_object(&Index::dim))
+        .def_property_readonly("metric", on_object(&Index::metric))
         .def("_add", [](Index& x, const py::handle& ids, const py::handle& vectors, const py::handle& metadata, std::size_t threads) {
             const std::vector<std::uint64_t> id = to_ids(ids);
             const FloatArray m = to_matrix(vectors, "vectors");
@@ -600,7 +638,7 @@ void bind_records(Class& c) {
             return from_facets(out);
         })
         .def("schema", [](const Index& x) { return from_schema(x.schema()); }, "The metadata fields and their types: {name: type}.")
-        .def("payload_indexes", &Index::payload_indexes, "The metadata fields with a payload index.")
+        .def("payload_indexes", on_object(&Index::payload_indexes), "The metadata fields with a payload index.")
         .def("health", [](const Index& x, std::size_t recall_sample) {
             HealthOptions o;
             o.recall_sample = recall_sample;
@@ -618,7 +656,7 @@ void bind_records(Class& c) {
              "Saves a file that open_mmap() uses in place, without reading it into memory.")
         .def_static("open_mmap", [](const std::string& path, bool verify) { py::gil_scoped_release free; return Index::open_mmap(path, LoadOptions{verify}); }, py::arg("path"), py::arg("verify_checksum") = true,
                     "Opens a file written by save_mapped(), read-only. verify_checksum=False opens it at once, trusting it.")
-        .def_property_readonly("is_mapped", &Index::is_mapped)
+        .def_property_readonly("is_mapped", on_object(&Index::is_mapped))
         .def("_observe", [](Index& x, std::shared_ptr<Observer> o, const std::string& name, std::size_t recall_every) { x.observe(std::move(o), {name, recall_every}); })
         .def_static("open_durable", [](const std::string& dir, std::size_t dim, Metric metric, const DurableOptions& options) {
             py::gil_scoped_release free;
@@ -626,7 +664,7 @@ void bind_records(Class& c) {
             else return Index::open_durable(dir, dim, metric, Schema::dynamic(), {}, {}, options);
         }, py::arg("dir"), py::arg("dim"), py::arg("metric"), py::arg("options") = DurableOptions{})
         .def("checkpoint", [](Index& x) { py::gil_scoped_release free; return x.checkpoint(); })
-        .def_property_readonly("durable", &Index::durable);
+        .def_property_readonly("durable", on_object(&Index::durable));
 }
 
 /// One document's vectors: rows of `dim` values.
@@ -690,7 +728,7 @@ Document document(const py::handle& vector, const py::handle& text, const py::ha
     d.vectors = to_named(vectors);
     if (!expires_at.is_none()) d.expires_at = to_int(expires_at);
     if (!vector.is_none()) d.vector = to_vector(vector, "vector");
-    if (!text.is_none()) d.text = text.cast<std::string>();
+    if (!text.is_none()) d.text = text_in(text);
     d.sparse = to_sparse(sparse);
     d.metadata = to_metadata(metadata);
     return d;
@@ -768,6 +806,7 @@ void bind_documents(Class& cls) {
            py::arg("metadata") = py::none(), py::arg("named") = py::none())
         .def("_upsert_many_keyed", [](T& c, const std::vector<std::string>& keys, const py::handle& vectors, const py::handle& texts,
                                               const py::handle& sparse, const py::handle& metadata, const py::handle& expires, const py::handle& named) {
+            for (const std::string& key : keys) (void)checked_text(key);
             // String keys and/or expiry times: one document at a time, converted first.
             std::vector<Document> docs(keys.size());
             const FloatArray m = vectors.is_none() ? FloatArray() : to_matrix(vectors, "vectors");
@@ -866,7 +905,7 @@ void bind_documents(Class& cls) {
             CollectionQuery q;
             q.vectors = to_named(vectors);
             if (!vector.is_none()) q.vector = to_vector(vector, "vector");
-            if (!text.is_none()) q.text = text.cast<std::string>();
+            if (!text.is_none()) q.text = text_in(text);
             q.sparse = to_sparse(sparse);
             CollectionSearchOptions o;
             o.filter = filter;
@@ -900,13 +939,13 @@ void bind_documents(Class& cls) {
                 d["sparse_score"] = optf(h.sparse_score);
                 if (!q.vectors.empty()) {
                     py::dict named;
-                    for (const auto& [name, found] : h.vectors) named[py::str(name)] = py::make_tuple(found.first, found.second);
+                    for (const auto& [name, found] : h.vectors) named[text_out(name)] = py::make_tuple(found.first, found.second);
                     d["vectors"] = named;
                 }
                 if (h.base_score) d["base_score"] = *h.base_score;
-                if (h.key) d["key"] = *h.key;
+                if (h.key) d["key"] = text_out(*h.key);
                 if (with_metadata) d["metadata"] = h.metadata ? py::object(from_metadata(*h.metadata)) : py::none();
-                if (with_text) d["text"] = h.text ? py::object(py::str(*h.text)) : py::none();
+                if (with_text) d["text"] = h.text ? py::object(text_out(*h.text)) : py::none();
                 return d;
             };
             py::list out;
@@ -1017,7 +1056,7 @@ PYBIND11_MODULE(_core, m) {
         .def_static("geo_box", &Filter::geo_box, py::arg("lat_field"), py::arg("lon_field"), py::arg("south"), py::arg("west"),
                     py::arg("north"), py::arg("east"),
                     "Documents inside a box of latitudes [south, north] and longitudes [west, east]; west > east crosses the antimeridian.")
-        .def("is_all", &Filter::is_all)
+        .def("is_all", on_object(&Filter::is_all))
         .def("__and__", [](const Filter& a, const Filter& b) { return a && b; })
         .def("__or__", [](const Filter& a, const Filter& b) { return a || b; })
         .def("__invert__", [](const Filter& a) { return !a; })
@@ -1272,9 +1311,9 @@ PYBIND11_MODULE(_core, m) {
             c.create_payload_index(field);
         }, py::arg("field"))
         .def("schema", [](const Collection& c) { return from_schema(c.schema()); })
-        .def("payload_indexes", &Collection::payload_indexes)
+        .def("payload_indexes", on_object(&Collection::payload_indexes))
         .def("checkpoint", [](Collection& c) { py::gil_scoped_release free; return c.checkpoint(); })
-        .def_property_readonly("durable", &Collection::durable)
+        .def_property_readonly("durable", on_object(&Collection::durable))
         .def("maintain", [](Collection& c, long long budget_ms) {
             MaintenanceReport r;
             {
@@ -1295,7 +1334,7 @@ PYBIND11_MODULE(_core, m) {
             d["rounds"] = st.rounds;
             return d;
         })
-        .def_property_readonly("options", &Collection::options)
+        .def_property_readonly("options", on_object(&Collection::options))
         .def("save", [](const Collection& c, const std::string& path) { py::gil_scoped_release free; c.save(path); }, py::arg("path"))
         .def("rebuild", [](Collection& c, bool retrain) {
             RebuildOptions o;
@@ -1307,9 +1346,14 @@ PYBIND11_MODULE(_core, m) {
             }
             return py::make_tuple(r.kept, r.reclaimed);
         }, py::arg("retrain") = true)
-        .def("unsynced_log_bytes", &Collection::unsynced_log_bytes)
+        .def("unsynced_log_bytes", on_object(&Collection::unsynced_log_bytes))
         .def("_observe", [](Collection& c, std::shared_ptr<Observer> o, const std::string& name, std::size_t recall_every) { c.observe(std::move(o), {name, recall_every}); })
-        .def("_tenant", [](Collection& c, const std::string& name) { return c.tenant(name); }, py::keep_alive<0, 1>(), py::arg("name"))
+        .def("_tenant", [](Collection& c, const std::string& name) {
+            // Not the policy keep_alive<0, 1>: pybind11 3.1 applies it to refused arguments too, and crashes.
+            py::object t = py::cast(c.tenant(checked_text(name)));
+            py::detail::keep_alive_impl(t, py::cast(&c, py::return_value_policy::reference));
+            return t;
+        }, py::arg("name"))
         .def("tenants", [](const Collection& c) {
             std::vector<TenantInfo> all;
             {
@@ -1317,13 +1361,13 @@ PYBIND11_MODULE(_core, m) {
                 all = c.tenants();
             }
             py::dict d;
-            for (const TenantInfo& i : all) d[py::str(i.name)] = i.documents;
+            for (const TenantInfo& i : all) d[text_out(i.name)] = i.documents;
             return d;
         })
         .def_static("load", [](const std::string& path) { py::gil_scoped_release free; return shared(Collection::load(path)); }, py::arg("path"));
     bind_documents<Collection>(collection);
     py::class_<CollectionTenant> tenant(m, "CollectionTenant", "One tenant's documents of a collection.");
-    tenant.def_property_readonly("name", &CollectionTenant::name)
+    tenant.def_property_readonly("name", on_object(&CollectionTenant::name))
         .def("clear", [](CollectionTenant& c) { py::gil_scoped_release free; return c.clear(); })
         .def("id_of", [](const CollectionTenant& c, const std::string& key) { return c.id_of(key); }, py::arg("key"));
     bind_documents<CollectionTenant>(tenant);
@@ -1334,9 +1378,9 @@ PYBIND11_MODULE(_core, m) {
              py::arg("params") = HnswParams{})
         .def("__len__", &MultiVectorIndex::size)
         .def("__contains__", &MultiVectorIndex::contains, py::arg("id"))
-        .def_property_readonly("vectors", &MultiVectorIndex::vectors, "How many vectors all documents have together.")
-        .def_property_readonly("dim", &MultiVectorIndex::dim)
-        .def_property_readonly("metric", &MultiVectorIndex::metric)
+        .def_property_readonly("vectors", on_object(&MultiVectorIndex::vectors), "How many vectors all documents have together.")
+        .def_property_readonly("dim", on_object(&MultiVectorIndex::dim))
+        .def_property_readonly("metric", on_object(&MultiVectorIndex::metric))
         .def("_add", [](MultiVectorIndex& x, std::uint64_t id, const py::handle& vectors) {
             const FloatArray a = to_rows(vectors, x.dim());
             py::gil_scoped_release free;
@@ -1371,7 +1415,7 @@ PYBIND11_MODULE(_core, m) {
             const auto v = x.get(id);
             return v ? rows_to_py(*v, x.dim()) : py::none();
         }, py::arg("id"), "Its vectors, as an array (n, dim); None if there is no such document.")
-        .def("ids", &MultiVectorIndex::ids)
+        .def("ids", on_object(&MultiVectorIndex::ids))
         .def("search", [](const MultiVectorIndex& x, const py::handle& query, std::size_t k, std::size_t per_vector, std::size_t ef, std::size_t rescore, Seconds timeout) {
             const FloatArray q = to_rows(query, x.dim());
             SearchOptions o;
@@ -1415,19 +1459,19 @@ PYBIND11_MODULE(_core, m) {
     py::class_<ObserverList, Observer, std::shared_ptr<ObserverList>>(m, "_ObserverList").def(py::init<std::vector<std::shared_ptr<Observer>>>());
     py::class_<Metrics, std::shared_ptr<Metrics>>(m, "_Metrics")
         .def(py::init<>())
-        .def("prometheus", &Metrics::prometheus)
+        .def("prometheus", on_object(&Metrics::prometheus))
         .def("otlp_json", &Metrics::otlp_json, py::arg("resource"))
         .def("value", &Metrics::value, py::arg("name"), py::arg("labels"))
         .def("quantile", &Metrics::quantile, py::arg("name"), py::arg("labels"), py::arg("q"))
         .def("add", &Metrics::add, py::arg("name"), py::arg("labels"), py::arg("amount") = 1.0)
         .def("set", &Metrics::set, py::arg("name"), py::arg("labels"), py::arg("value"))
         .def("observe", &Metrics::observe, py::arg("name"), py::arg("labels"), py::arg("value"))
-        .def("clear", &Metrics::clear);
+        .def("clear", on_object(&Metrics::clear));
     py::class_<MetricsObserver, Observer, std::shared_ptr<MetricsObserver>>(m, "_MetricsObserver").def(py::init<std::shared_ptr<Metrics>>());
     py::class_<EventLog, Observer, std::shared_ptr<EventLog>>(m, "_EventLog")
         .def(py::init<double, double, std::size_t>(), py::arg("slow_search_ms"), py::arg("slow_change_ms"), py::arg("capacity"))
-        .def("drain", &EventLog::drain)
-        .def_property_readonly("dropped", &EventLog::dropped);
+        .def("drain", on_object(&EventLog::drain))
+        .def_property_readonly("dropped", on_object(&EventLog::dropped));
 
     // ------------------------------------------------------------ files of vectors
     m.def("_read_vectors", [](const std::string& path, std::size_t limit, std::size_t first) {
@@ -1471,12 +1515,12 @@ PYBIND11_MODULE(_core, m) {
         .def_readwrite("max_body_bytes", &ServerOptions::max_body_bytes);
     py::class_<Server, std::unique_ptr<Server, WithoutGil<Server>>>(m, "_Server")
         .def(py::init([](const ServerOptions& o) { py::gil_scoped_release free; return new Server(o); }), py::arg("options"))
-        .def("start", &Server::start)
-        .def("stop", &Server::stop, py::call_guard<py::gil_scoped_release>())
+        .def("start", on_object(&Server::start))
+        .def("stop", on_object(&Server::stop), py::call_guard<py::gil_scoped_release>())
         .def("add", &Server::add, py::arg("name"), py::arg("collection"), py::call_guard<py::gil_scoped_release>())
-        .def("collections", &Server::collections)
-        .def("metrics", &Server::metrics)
-        .def_property_readonly("url", &Server::url)
-        .def_property_readonly("port", &Server::port);
+        .def("collections", on_object(&Server::collections))
+        .def("metrics", on_object(&Server::metrics))
+        .def_property_readonly("url", on_object(&Server::url))
+        .def_property_readonly("port", on_object(&Server::port));
 #endif
 }

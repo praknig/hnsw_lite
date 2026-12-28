@@ -213,7 +213,7 @@ Rules, checked **before anything changes** (a violation throws `std::invalid_arg
 | `bool set_metadata(std::uint64_t id, const Metadata& metadata)` | Changes **only the given fields** of one document's metadata; `Metadata().unset("field")` clears a field. Vectors and text are untouched. | `false` if `id` was not stored |
 | `std::size_t set_metadata_where(const Filter& filter, const Metadata& changes)` | Applies `changes` to every document matching `filter`, all or nothing. | how many changed |
 
-**Guarantees.** Every change is all or nothing: the document is checked first, then the change is logged (if durable), then applied side by side; if a later side runs out of memory, the sides already changed are restored. Searches see a change completely or not at all.
+**Guarantees.** Every change is all or nothing: the document is checked first, then the change is logged (if durable), then applied side by side; if a later side runs out of memory, the sides already changed are restored. (`remove_batch` and `remove_where` guarantee this per document: if memory runs out, the documents removed until then stay removed, and the log records exactly those.) Searches see a change completely or not at all.
 
 **Limitations:**
 - Changes run **one at a time** (searches run in parallel with each other, and wait for the running change).
@@ -1142,7 +1142,7 @@ Filled by `open_durable` and `Collection::open` when you pass a pointer:
 
 | File | Contents |
 |---|---|
-| `DURABLE` | The index kind and a random identity, written once. Every log segment carries the identity, so segments can never be mixed between indexes. |
+| `DURABLE` | The index kind and a random identity, written once. Every log segment carries the identity, so segments can never be mixed between indexes. Without it, a directory that holds data is refused (`FormatError`), never emptied. |
 | `snapshot-<number>.idx` | A complete saved index, with every change before that sequence number. |
 | `wal-<number>.log` | A log segment starting at that sequence number. |
 | `LOCK` | Locked by the operating system while the index is open. |
@@ -2711,6 +2711,7 @@ class WalWriter {
     WalWriter(WalWriter&& other) noexcept;
     std::uint64_t append(std::uint8_t type, std::span<const unsigned char> payload);
     void sync();
+    void append_last(std::uint8_t type, std::span<const unsigned char> payload);
     void restart(std::uint64_t identity);
     std::uint64_t next_lsn() const;
     std::uint64_t size() const;

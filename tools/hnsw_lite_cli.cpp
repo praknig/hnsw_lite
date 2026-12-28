@@ -46,12 +46,20 @@ namespace cli {
 TempCopy::TempCopy(const std::string& source) {
     static std::atomic<unsigned> serial{0};
     const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
-    dir = fs::temp_directory_path() / ("hnsw-lite-cli-" + std::to_string(stamp) + "-" + std::to_string(serial++));
-    fs::create_directories(dir);
-    for (const auto& e : fs::directory_iterator(source))
-        if (e.is_regular_file() && e.path().filename() != "LOCK") fs::copy_file(e.path(), dir / e.path().filename());
+    do {
+        dir = fs::temp_directory_path() / ("hnsw-lite-cli-" + std::to_string(stamp) + "-" + std::to_string(serial++));
+    } while (!fs::create_directory(dir));  // never one that somebody made before
+    try {
+        fs::permissions(dir, fs::perms::owner_all);  // the documents are the user's: not for others to read here
+        for (const auto& e : fs::directory_iterator(source))
+            if (e.is_regular_file() && e.path().filename() != "LOCK") fs::copy_file(e.path(), dir / e.path().filename());
+    } catch (...) {  // the disk is full, say: what is copied goes
+        remove();
+        throw;
+    }
 }
-TempCopy::~TempCopy() {
+TempCopy::~TempCopy() { remove(); }
+void TempCopy::remove() noexcept {
     std::error_code ignored;
     fs::remove_all(dir, ignored);
 }

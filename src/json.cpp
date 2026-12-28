@@ -145,10 +145,10 @@ private:
             case '[': array(v, depth); break;
             case '"':
                 v.type_ = Value::Type::String;
-                v.s_ = string();
+                if (std::string s = string(); !s.empty()) v.v_ = std::make_shared<const std::string>(std::move(s));
                 break;
-            case 't': word("true"); v.type_ = Value::Type::Bool; v.b_ = true; break;
-            case 'f': word("false"); v.type_ = Value::Type::Bool; break;
+            case 't': word("true"); v.type_ = Value::Type::Bool; v.v_ = true; break;
+            case 'f': word("false"); v.type_ = Value::Type::Bool; v.v_ = false; break;
             case 'n': word("null"); break;
             default: number(v);
         }
@@ -163,25 +163,27 @@ private:
             ++at_;
             return;
         }
+        Value::Members members;
         std::unordered_set<std::string> seen;  // of larger objects
         while (true) {
             space();
             if (peek() != '"') fail("expected a key in quotes");
             std::string key = string();
-            const bool repeated = v.members_.size() < 16 ? std::any_of(v.members_.begin(), v.members_.end(), [&](const auto& m) { return m.first == key; }) : seen.count(key) != 0;
+            const bool repeated = members.size() < 16 ? std::any_of(members.begin(), members.end(), [&](const auto& m) { return m.first == key; }) : seen.count(key) != 0;
             if (repeated) fail("the key " + quote(key) + " is repeated");
             space();
             expect(':');
-            v.members_.emplace_back(std::move(key), value(depth + 1));
-            if (v.members_.size() == 16)
-                for (const auto& m : v.members_) seen.insert(m.first);
-            else if (v.members_.size() > 16) seen.insert(v.members_.back().first);
+            members.emplace_back(std::move(key), value(depth + 1));
+            if (members.size() == 16)
+                for (const auto& m : members) seen.insert(m.first);
+            else if (members.size() > 16) seen.insert(members.back().first);
             space();
             if (peek() == ',') {
                 ++at_;
                 continue;
             }
             expect('}');
+            v.v_ = std::make_shared<const Value::Members>(std::move(members));
             return;
         }
     }
@@ -194,16 +196,19 @@ private:
             ++at_;
             return;
         }
+        std::vector<double> numbers;
+        std::vector<Value> items;
         while (true) {
             Value item = value(depth + 1);
             constexpr std::int64_t kExact = std::int64_t(1) << 53;
-            const bool plain = item.type_ == Value::Type::Double || (item.type_ == Value::Type::Int && item.i_ >= -kExact && item.i_ <= kExact);
-            if (plain && v.items_.empty()) {
-                v.numbers_.push_back(item.type_ == Value::Type::Double ? item.d_ : double(item.i_));
+            const std::int64_t* const whole = std::get_if<std::int64_t>(&item.v_);
+            const bool plain = item.type_ == Value::Type::Double || (whole && *whole >= -kExact && *whole <= kExact);
+            if (plain && items.empty()) {
+                numbers.push_back(whole ? double(*whole) : std::get<double>(item.v_));
             } else {
-                for (std::size_t i = 0; i < v.numbers_.size(); ++i) v.items_.push_back(v[i]);  // not only numbers after all
-                v.numbers_.clear();
-                v.items_.push_back(std::move(item));
+                for (const double d : numbers) items.push_back(Value::of(d));  // not only numbers after all
+                numbers.clear();
+                items.push_back(std::move(item));
             }
             space();
             if (peek() == ',') {
@@ -211,6 +216,8 @@ private:
                 continue;
             }
             expect(']');
+            if (items.empty()) v.v_ = std::make_shared<const std::vector<double>>(std::move(numbers));
+            else v.v_ = std::make_shared<const std::vector<Value>>(std::move(items));
             return;
         }
     }
@@ -300,18 +307,23 @@ private:
         }
         const std::string_view text = s_.substr(from, at_ - from);
         if (whole) {
-            if (std::from_chars(text.data(), text.data() + text.size(), v.i_).ec == std::errc()) {
+            std::int64_t i = 0;
+            if (std::from_chars(text.data(), text.data() + text.size(), i).ec == std::errc()) {
                 v.type_ = Value::Type::Int;
+                v.v_ = i;
                 return;
             }
-            if (!minus && std::from_chars(text.data(), text.data() + text.size(), v.u_).ec == std::errc()) {
+            std::uint64_t u = 0;
+            if (!minus && std::from_chars(text.data(), text.data() + text.size(), u).ec == std::errc()) {
                 v.type_ = Value::Type::UInt;
+                v.v_ = u;
                 return;
             }
         }
+        const double d = real(text);
         v.type_ = Value::Type::Double;
-        v.d_ = real(text);
-        if (!std::isfinite(v.d_)) {
+        v.v_ = d;
+        if (!std::isfinite(d)) {
             at_ = from;
             fail("a number beyond the range of a double");
         }
@@ -348,38 +360,40 @@ Value Value::parse(std::string_view text) { return Parser(text).document(); }
 
 bool Value::boolean(std::string_view what) const {
     if (type_ != Type::Bool) wrong(what, "true or false");
-    return b_;
+    return std::get<bool>(v_);
 }
 
 double Value::number(std::string_view what) const {
     if (!is_number()) wrong(what, "a number");
-    return type_ == Type::Int ? double(i_) : type_ == Type::UInt ? double(u_) : d_;
+    return type_ == Type::Int ? double(std::get<std::int64_t>(v_)) : type_ == Type::UInt ? double(std::get<std::uint64_t>(v_)) : std::get<double>(v_);
 }
 
 std::int64_t Value::integer(std::string_view what) const {
-    if (type_ == Type::Int) return i_;
-    if (type_ == Type::Double && d_ == std::floor(d_) && d_ >= -9223372036854775808.0 && d_ < 9223372036854775808.0) return static_cast<std::int64_t>(d_);
+    if (type_ == Type::Int) return std::get<std::int64_t>(v_);
+    if (const double* d = std::get_if<double>(&v_); d && *d == std::floor(*d) && *d >= -9223372036854775808.0 && *d < 9223372036854775808.0) return static_cast<std::int64_t>(*d);
     wrong(what, "an integer");
 }
 
 std::uint64_t Value::whole(std::string_view what) const {
-    if (type_ == Type::UInt) return u_;
-    if (type_ == Type::Int && i_ >= 0) return static_cast<std::uint64_t>(i_);
-    if (type_ == Type::Double && d_ == std::floor(d_) && d_ >= 0 && d_ < 18446744073709551616.0) return static_cast<std::uint64_t>(d_);
+    if (type_ == Type::UInt) return std::get<std::uint64_t>(v_);
+    if (const std::int64_t* i = std::get_if<std::int64_t>(&v_); i && *i >= 0) return static_cast<std::uint64_t>(*i);
+    if (const double* d = std::get_if<double>(&v_); d && *d == std::floor(*d) && *d >= 0 && *d < 18446744073709551616.0) return static_cast<std::uint64_t>(*d);
     wrong(what, "an integer of 0 or more");
 }
 
 const std::string& Value::string(std::string_view what) const {
+    static const std::string none;  // GCOVR_EXCL_BR_LINE: initialization guard
     if (type_ != Type::String) wrong(what, "a string");
-    return s_;
+    const std::string* s = held<std::string>();
+    return s ? *s : none;
 }
 
 std::vector<double> Value::numbers(std::string_view what) const {
     if (type_ != Type::Array) wrong(what, "an array of numbers");
-    if (items_.empty()) return numbers_;
+    if (!items()) return numbers() ? *numbers() : std::vector<double>();
     std::vector<double> out;
-    out.reserve(items_.size());
-    for (const Value& v : items_) {  // very large integers among them, or something else
+    out.reserve(size());
+    for (const Value& v : *items()) {  // very large integers among them, or something else
         if (!v.is_number()) wrong(what, "an array of numbers");
         out.push_back(v.number(what));
     }
@@ -398,22 +412,29 @@ std::vector<float> Value::floats(std::string_view what) const {
 }
 
 const std::vector<std::pair<std::string, Value>>& Value::object(std::string_view what) const {
+    static const Members none;  // GCOVR_EXCL_BR_LINE: initialization guard
     if (type_ != Type::Object) wrong(what, "an object");
-    return members_;
+    const Members* m = held<Members>();
+    return m ? *m : none;
 }
 
-Value Value::operator[](std::size_t i) const {
-    if (numbers_.empty()) return items_.at(i);
+Value Value::of(double d) {
     Value v;
-    const double d = numbers_.at(i);
-    if (d == std::floor(d) && std::abs(d) <= 9007199254740992.0) v.type_ = Type::Int, v.i_ = static_cast<std::int64_t>(d);
-    else v.type_ = Type::Double, v.d_ = d;
+    if (d == std::floor(d) && std::abs(d) <= 9007199254740992.0) v.type_ = Type::Int, v.v_ = static_cast<std::int64_t>(d);
+    else v.type_ = Type::Double, v.v_ = d;
     return v;
 }
 
+Value Value::operator[](std::size_t i) const {
+    if (items()) return items()->at(i);
+    if (!numbers()) throw std::out_of_range("json::Value: no such element");
+    return of(numbers()->at(i));
+}
+
 const Value* Value::find(std::string_view key) const {
-    for (const auto& [k, v] : members_)
-        if (k == key) return &v;
+    if (const Members* m = held<Members>())
+        for (const auto& [k, v] : *m)
+            if (k == key) return &v;
     return nullptr;
 }
 

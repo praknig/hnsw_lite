@@ -118,6 +118,9 @@ public:
     /// macOS, FlushFileBuffers on Windows). A failure breaks the writer: after a
     /// failed sync the operating system may already have dropped the data.
     void sync();
+    /// After a failed sync: appends one record more, although the writer is broken, for what
+    /// reads the segment without a crash in between. Not made durable; throws as append() does.
+    void append_last(std::uint8_t type, std::span<const unsigned char> payload) { (void)write_record(type, payload); }
     /// Makes a broken writer usable again if its segment holds no records: cuts the
     /// file back to its header, writes the header again and syncs it. Throws
     /// std::logic_error if there are records, std::runtime_error if the disk still
@@ -131,6 +134,7 @@ public:
 
 private:
     WalWriter() = default;
+    std::uint64_t write_record(std::uint8_t type, std::span<const unsigned char> payload);
     void close() noexcept;
     std::string path_;
     std::intptr_t handle_ = -1;
@@ -149,12 +153,15 @@ inline std::atomic<long long> fail_write_after_bytes{-1};
 inline std::atomic<long> fail_sync_after{-1};
 /// The next cut-back after a failed write fails if this is 0 (counts down).
 inline std::atomic<long> fail_truncate_after{-1};
+/// The next read of a log segment fails if this is 0 (counts down per read).
+inline std::atomic<long> fail_read_after{-1};
 /// Syncs performed (successful or not), for tests that check when data is flushed.
 inline std::atomic<long> syncs{0};
 inline void disarm() {
     fail_write_after_bytes = -1;
     fail_sync_after = -1;
     fail_truncate_after = -1;
+    fail_read_after = -1;
 }
 }  // namespace wal_faults
 

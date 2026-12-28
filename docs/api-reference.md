@@ -395,7 +395,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | Name | Description |
 |---|---|
 | `Collection(options)`, `Collection::open(dir, options, stats)` | In memory, or a durable directory (created or recovered) |
-| `add`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where` | Changes, each all or nothing; `upsert` replaces the whole document |
+| `add`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where` | Changes, each all or nothing; `upsert` replaces the whole document. If memory runs out during a `remove_batch` or `remove_where`, the documents removed until then stay removed, the others are untouched, and the error is thrown |
 | `contains`, `size`, `count_where`, `get(id)` | Reading; `get` returns a `DocumentRecord` (`id`, `key`, `vector`, `vectors`, `text`, `sparse`, `metadata`, `expires_at`) |
 | `search(query, k, options)` | Any combination of `CollectionQuery::vector`, `text` and `sparse`; returns `CollectionHit`s |
 | `search_groups(query, GroupBy{field, groups, per_group, max_candidates}, options)` → `std::vector<CollectionGroup>` | Group-by: the best values of a field, each with its best documents. The search widens until the groups are found; a group still short is filled by an exact search among its members (up to 4,096; a filtered search beyond), so a payload index on the field keeps it cheap. With an exact single-list search the result equals grouping the full ranking. With `max_candidates`, everything comes from the best `max_candidates` documents |

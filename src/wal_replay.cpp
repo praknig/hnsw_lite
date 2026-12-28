@@ -2,6 +2,8 @@
  * @file wal_replay.cpp
  * @brief Attaching a write-ahead log to an index, and replaying one (durability, D2).
  */
+#include <new>
+#include <system_error>
 #include <unordered_set>
 
 #include "flat_index.h"
@@ -41,7 +43,11 @@ bool replay_loop(std::span<const WalRecord> records, Apply&& apply) {
         } catch (const FormatError&) {  // GCOVR_EXCL_START: no index operation throws FormatError
             throw;
         }  // GCOVR_EXCL_STOP
-        catch (const std::exception& e) {
+        catch (const std::bad_alloc&) {  // of this machine now, not of the log: nothing may be dropped for it
+            throw;
+        } catch (const std::system_error&) {  // GCOVR_EXCL_LINE: no thread to be had
+            throw;                            // GCOVR_EXCL_LINE
+        } catch (const std::exception& e) {
             // The final operation may have been in progress when the process stopped:
             // logged, failed, and stopped before its abort record. Anywhere else, the
             // log does not match the index.
