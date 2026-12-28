@@ -157,7 +157,7 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
     RebuildStats st;
     std::vector<std::uint64_t> snapshot_ids;
     std::vector<float> snapshot;  // rows of `d` values
-    std::size_t d = 0, stride = 0, lists = 0, parts = 0;
+    std::size_t d = 0, stride = 0, lists = 0;
     bool retrain_codec = false, retrain_lists = false;
     CodecKind kind = CodecKind::None;
     {
@@ -170,10 +170,7 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
         if (live_ == 0) retrain_codec = retrain_lists = false;  // nothing to train on (k-means needs points)
         st.kept = live_;
         if (!retrain_codec && !retrain_lists) return st;  // rows stay packed: nothing else to rebuild
-        if (retrain_codec) {
-            kind = codec_->kind();
-            if (const auto* pq = dynamic_cast<const PQCodec*>(codec_.get())) parts = pq->parts();
-        }
+        if (retrain_codec) kind = codec_->kind();
         lists = lists_.size();
         snapshot_ids.reserve(live_);
         snapshot.reserve(std::size_t(live_) * d);
@@ -201,7 +198,7 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
         for (std::size_t i = 0; i < n && sample.size() < take * d; i += step)  // GCOVR_EXCL_BR_LINE: the sample is smaller only beyond 100,000 vectors
             sample.insert(sample.end(), snapshot.begin() + std::ptrdiff_t(i * d), snapshot.begin() + std::ptrdiff_t((i + 1) * d));
         if (retrain_codec) {
-            codec = make_codec(kind, d, metric_, parts);
+            codec = make_codec(kind, d, metric_, quant_.pq_subspaces)  /* as configured: a file is read back with these settings */;
             codec->train(sample);
             codes.resize(n * codec->code_size());
         }

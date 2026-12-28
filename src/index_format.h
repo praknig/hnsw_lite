@@ -188,6 +188,10 @@ inline void save_to_file(const std::string& path, Write&& write) {
             if (!file) throw std::runtime_error("writing " + tmp + " failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
         }
         std::filesystem::rename(tmp, path);
+    } catch (const std::ios_base::failure&) {  // its message says only "iostream error"
+        std::error_code ignored;
+        std::filesystem::remove(tmp, ignored);
+        throw std::runtime_error("cannot write " + path + ": the disk may be full (an existing file there is unchanged)");
     } catch (...) {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);

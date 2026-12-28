@@ -49,8 +49,8 @@ from hnsw_lite_lib.qdrant import QdrantClient, models  # replaces: from qdrant_c
 | `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document`, `errors` | servers, tenants, a default embedding model (pass an `embedding_function`) |
 | `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
 
-What is not covered raises an error rather than being ignored. No module reads the files of the library it stands in for: convert those with `hnsw-lite-migrate hnswlib`, `faiss` or `chroma`.
+What is not covered and would change the results raises an error rather than being ignored; settings for storage and tuning are accepted and have no effect. No module reads the files of the library it stands in for: convert those with `hnsw-lite-migrate hnswlib`, `faiss` or `chroma`.
 
 LangChain and LlamaIndex: `pip install "hnsw-lite-lib[langchain]"` or `"hnsw-lite-lib[llama-index]"`, then `HnswLiteVectorStore` from `hnsw_lite_lib.langchain` or `hnsw_lite_lib.llama_index`.
 
-Wheels for Linux (x86-64, ARM64), macOS (Intel, Apple Silicon) and Windows, for CPython 3.9 to 3.13. See [docs/python.md](https://github.com/praknig/hnsw_lite/blob/master/docs/python.md) for the full guide.
+Wheels for Linux (x86-64, ARM64), macOS (Apple Silicon; Intel Macs build from source) and Windows, for CPython 3.9 to 3.13. See [docs/python.md](https://github.com/praknig/hnsw_lite/blob/master/docs/python.md) for the full guide.

@@ -1185,3 +1185,40 @@ TEST(disk, dk42_half_precision_large_builds_and_reads) {
     std::filesystem::remove(vec);
     std::filesystem::remove(path);
 }
+
+TEST(disk, dk45_verify_reads_every_node) {
+    // open() checks all but the nodes; damage there was found only by a search that met it.
+    const std::string path = temp_path("dk45");
+    DiskIndex::build(path, id_range(0, 300), flatten(random_vectors(300, 8, 1970)), 8, Metric::L2);
+    DiskIndex::open(path)->verify();
+    const std::string whole = read_file(path);
+    std::size_t damaged = 0;
+    for (std::size_t block = 1; block < 1 + whole.size() / DiskIndex::kBlock && block < 4; ++block) {
+        std::string bytes = whole;
+        bytes[block * DiskIndex::kBlock + 100] ^= 1;
+        write_file(path, bytes);
+        const auto d = DiskIndex::open(path);
+        CHECK_THROWS_AS(FormatError, d->verify());
+        ++damaged;
+    }
+    CHECK(damaged > 0);
+    std::filesystem::remove(path);
+}
+
+TEST(disk, dk46_what_open_would_refuse_is_not_built) {
+    const std::string path = temp_path("dk46"), vectors = temp_path("dk46v");
+    const std::size_t wide = (std::size_t(1) << 20) + 1;
+    const std::vector<float> one(wide, 1.0f);
+    CHECK_THROWS_AS(std::invalid_argument, DiskIndex::build(path, id_range(0, 1), one, wide, Metric::L2));
+    write_vectors_file(vectors, one, wide);
+    CHECK_THROWS_AS(std::invalid_argument, DiskIndex::build_from_file(path, vectors, Metric::L2));
+    DiskIndexParams p;
+    p.graph.R = p.graph.L = 65537;
+    CHECK_THROWS_AS(std::invalid_argument, DiskIndex::build(path, id_range(0, 1), std::vector<float>(8, 1.0f), 8, Metric::L2, p));
+    write_vectors_file(vectors, std::vector<float>(8, 1.0f), 8);
+    LargeBuildParams lp;
+    lp.index = p;
+    CHECK_THROWS_AS(std::invalid_argument, DiskIndex::build_from_file(path, vectors, Metric::L2, lp));
+    CHECK(!std::filesystem::exists(path));
+    std::filesystem::remove(vectors);
+}

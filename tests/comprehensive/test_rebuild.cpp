@@ -437,3 +437,33 @@ TEST(rebuild, rb13_every_path) {
     // to find each vector first, which 1-bit codes rank too coarsely to promise.
     CHECK(refused && fb.codec_retrained && fb.lists_retrained && !fk.codec_retrained && !fk.lists_retrained && listed == 800 && every);
 }
+
+TEST(rebuild, rb14_a_codec_keeps_its_number_of_parts) {
+    // PQ4 with pq_subspaces chosen: rebuild() trained a codec with the default number, and the
+    // file then said one thing and held another.
+    const std::vector<float> data = flatten(random_vectors(1200, 24, 2191));
+    for (const CodecKind codec : {CodecKind::PQ, CodecKind::PQ4})
+        for (const std::size_t parts : {std::size_t(0), std::size_t(3), std::size_t(8)}) {
+            QuantizationParams q;
+            q.codec = codec;
+            q.train_after = 1200;  // on all of them
+            q.pq_subspaces = parts;
+            FlatIndex f(24, Metric::L2, Schema::dynamic(), q);
+            f.add_batch(id_range(0, 1200), data);
+            HnswParams p;
+            p.quantization = q;
+            HnswIndex h(24, Metric::L2, p);
+            h.add_batch(id_range(0, 1200), data);
+            const std::size_t flat_bytes = f.codec()->code_size(), hnsw_bytes = h.codec()->code_size();
+            // Compared with a codec trained again on the same vectors: no drift to speak of.
+            HealthOptions compared;
+            compared.retrain_sample = 600;
+            for (const HealthReport& r : {f.health(compared), h.health(compared)}) {
+                REQUIRE(r.codec_error && r.codec_error_retrained);
+                CHECK(*r.codec_error < 2.5 * *r.codec_error_retrained && *r.codec_error_retrained < 2.5 * *r.codec_error);
+            }
+            f.rebuild();
+            h.rebuild();
+            CHECK(f.codec()->code_size() == flat_bytes && h.codec()->code_size() == hnsw_bytes);
+        }
+}

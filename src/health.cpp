@@ -54,7 +54,7 @@ double relative_error(const VectorCodec& codec, const std::vector<std::span<cons
 /// Compression figures: error on `eval`, SQ8 clipping, and the error of a codec
 /// retrained on `train` (disjoint from `eval`: a codec flatters its training data).
 void measure_codec(HealthReport& r, const VectorCodec& codec, const std::vector<std::span<const float>>& eval,
-                   const std::vector<std::span<const float>>& train, std::size_t dim, Metric metric) {
+                   const std::vector<std::span<const float>>& train, std::size_t dim, Metric metric, std::size_t pq_subspaces) {
     if (eval.empty()) return;
     r.codec_error = relative_error(codec, eval, dim);
     if (const auto* sq8 = dynamic_cast<const SQ8Codec*>(&codec)) {
@@ -67,8 +67,7 @@ void measure_codec(HealthReport& r, const VectorCodec& codec, const std::vector<
         r.clipped = double(outside) / double(eval.size() * dim);
     }
     if (train.empty()) return;
-    const auto* pq = dynamic_cast<const PQCodec*>(&codec);
-    auto fresh = make_codec(codec.kind(), dim, metric, pq ? pq->parts() : 0);
+    auto fresh = make_codec(codec.kind(), dim, metric, pq_subspaces);  // as the one in use, or the two could not be compared
     std::vector<float> sample;
     sample.reserve(train.size() * dim);
     for (const auto v : train) sample.insert(sample.end(), v.begin(), v.end());
@@ -185,7 +184,7 @@ HealthReport HnswIndex::health(const HealthOptions& options) const {
             sample_first(nodes, e_size + t_size, options.seed + 1);
             std::vector<std::span<const float>> eval, train;
             for (std::size_t i = 0; i < e_size + t_size; ++i) (i < e_size ? eval : train).push_back(storage_.vectors().get(nodes[i]));
-            measure_codec(r, *codec_, eval, train, storage_.vectors().dim(), metric_);
+            measure_codec(r, *codec_, eval, train, storage_.vectors().dim(), metric_, params_.quantization.pq_subspaces);
         }
     }
     // Searches for the sampled vectors: a snapshot, so changes made meanwhile can
@@ -253,7 +252,7 @@ HealthReport FlatIndex::health(const HealthOptions& options) const {
             sample_first(rows, e_size + t_size, options.seed + 1);
             std::vector<std::span<const float>> eval, train;
             for (std::size_t i = 0; i < e_size + t_size; ++i) (i < e_size ? eval : train).push_back(vectors_.get(rows[i]));
-            if (codec_ && codec_->trained()) measure_codec(r, *codec_, eval, train, dim, metric_);
+            if (codec_ && codec_->trained()) measure_codec(r, *codec_, eval, train, dim, metric_, quant_.pq_subspaces);
             if (r.lists_trained && !eval.empty()) {
                 double total = 0;
                 for (std::size_t i = 0; i < eval.size(); ++i) total += squared(eval[i], &centroids_[std::size_t(list_of_[rows[i]]) * stride]);
@@ -366,7 +365,7 @@ HealthReport DiskIndex::health(const HealthOptions& options) const {
     // Compression: the PQ codes guide every search.
     if (!eval_vectors.empty()) {
         std::vector<std::span<const float>> eval(eval_vectors.begin(), eval_vectors.end()), train(train_vectors.begin(), train_vectors.end());
-        measure_codec(r, *codec_, eval, train, dim_, metric_);
+        measure_codec(r, *codec_, eval, train, dim_, metric_, codec_->parts());
     }
     // Searches for the probes.
     if (probes > 0) {

@@ -968,3 +968,23 @@ def test_migrate_as_a_program(tmp_path):
     code = "import sys; sys.modules['chromadb'] = None; from hnsw_lite_lib.migrate import main; sys.exit(main(sys.argv[1:]))"
     run = subprocess.run([sys.executable, "-c", code, "chroma", str(tmp_path), "docs", str(tmp_path / "out")], capture_output=True, text=True)
     assert run.returncode == 1 and "pip install chromadb" in run.stderr
+
+
+def test_usearch_view_refuses_a_damaged_file(tmp_path):
+    """view() read the file in place without checking it: one changed byte gave wrong answers or ended Python."""
+    x = U.Index(ndim=8, metric="l2sq")
+    x.add(np.arange(200), np.random.default_rng(5).random((200, 8), dtype=np.float32))
+    path = tmp_path / "x.usearch"
+    x.save(str(path))
+    whole = path.read_bytes()
+    assert len(U.Index.restore(str(path), view=True)) == 200
+    for at in np.linspace(len(whole) // 2, len(whole) - 1, 40).astype(int):  # the part that view() uses
+        damaged = bytearray(whole)
+        damaged[at] ^= 0x10
+        path.write_bytes(bytes(damaged))
+        try:
+            y = U.Index.restore(str(path), view=True)
+        except RuntimeError:
+            continue
+        a, b = x.search(np.zeros(8, dtype=np.float32), 10), y.search(np.zeros(8, dtype=np.float32), 10)
+        assert a.keys.tolist() == b.keys.tolist()  # padding, which nothing reads

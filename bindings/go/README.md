@@ -5,7 +5,7 @@ filters, and collections of documents with text search, hybrid ranking and durab
 through cgo.
 
 The shared library is built and installed once (CMake 3.20 and a C++20 compiler), and found
-with `pkg-config`:
+with `pkg-config`. The binding needs Go 1.21 and a C compiler (cgo).
 
 ```bash
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON \

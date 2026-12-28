@@ -1,6 +1,7 @@
 /**
  * @file thread_pool.h
- * @brief A small, reusable pool of worker threads for batch search.
+ * @brief A small, reusable pool of worker threads (batch search, batch building,
+ *        k-means), and the locks indexes use.
  */
 #pragma once
 #include <algorithm>

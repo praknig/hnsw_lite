@@ -1,0 +1,49 @@
+# The Rust, Go and Node.js bindings (bindings/), each built and tested as its users do.
+# Used by ci.yml on Linux (a job of its own) and on macOS (steps of the one macOS job).
+name: Test the bindings
+description: Builds and tests the Rust, Go and Node.js bindings
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-go@v6
+      with:
+        go-version: stable
+        cache: false
+
+    - uses: actions/setup-node@v6
+      with:
+        node-version: 22
+
+    - name: Rust
+      shell: bash
+      working-directory: bindings/rust
+      run: |
+        cargo test
+        cargo run --example search
+
+    # A build directory of its own: on macOS, build/ holds the C++ tests.
+    - name: "Go: install the shared library, then test with the race detector"
+      shell: bash
+      run: |
+        cmake -S . -B build-c -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON -DHNSW_LITE_BUILD_TESTS=OFF \
+          -DHNSW_LITE_BUILD_BENCHMARKS=OFF -DHNSW_LITE_BUILD_EXAMPLES=OFF -DHNSW_LITE_BUILD_TOOLS=OFF
+        cmake --build build-c --parallel 4
+        cmake --install build-c --prefix "$PWD/prefix"
+        command -v pkg-config || brew install pkgconf
+        cd bindings/go
+        export PKG_CONFIG_PATH="$OLDPWD/prefix/lib/pkgconfig" CGO_LDFLAGS="-Wl,-rpath,$OLDPWD/prefix/lib"
+        go vet ./...
+        go test -race ./...
+
+    - name: Node.js
+      shell: bash
+      working-directory: bindings/node
+      run: |
+        npm install
+        npm test
+
+    - name: TypeScript types
+      if: runner.os == 'Linux'
+      shell: bash
+      working-directory: bindings/node
+      run: npx -y -p typescript@5 tsc --noEmit --strict --target es2022 --lib es2023,dom index.d.ts

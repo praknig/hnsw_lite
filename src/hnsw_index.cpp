@@ -2290,7 +2290,7 @@ std::vector<SearchResult> HnswIndex::search_now(std::span<const float> query, st
         SearchOptions plain = options;
         plain.modifiers.reset();
         plain.diversity.reset();
-        const std::size_t pool = modify ? options.modifiers->pool_for(k) : std::max<std::size_t>(4 * k, 20);
+        const std::size_t pool = modify ? options.modifiers->pool_for(k) : default_pool(k);
         std::vector<SearchResult> found = search(query, pool, std::max(ef, pool), plain);
         const auto relevance = [&](float d) { return relevance_from_distance(d, metric_); };
         if (modify) {
@@ -2727,6 +2727,7 @@ EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, con
 std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                std::size_t ef, std::size_t threads,
                                                                const SearchOptions& options) const {
+    refuse_unused(options, "HnswIndex::search_batch", false, false);
     detail::Timed timed(observed_, "search_batch");
     timed.event.k = k;
     const auto guard = lock_.read();
@@ -2777,6 +2778,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
 
 std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, float radius,
                                                   std::size_t max_results, const SearchOptions& options) const {
+    refuse_unused(options, "HnswIndex::search_range", true, true);
     detail::Timed timed(observed_, "search_range");
     timed.event.k = max_results;
     const auto guard = lock_.read();
@@ -2789,7 +2791,6 @@ std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, 
     const NodeDistance dist = node_distance(q.data());
     if (std::isnan(radius)) throw std::invalid_argument("radius is NaN");
     std::optional<CompiledFilter> compiled;
-    if (options.among) throw std::invalid_argument("SearchOptions::among: search and search_batch only, not search_range");
     const Eligibility eligible = eligibility(options, compiled);
     SearchStats stats;
     std::vector<Candidate> hits;

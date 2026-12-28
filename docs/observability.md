@@ -16,10 +16,10 @@ std::string page = metrics->prometheus();  // serve it under /metrics
 | Metric | Kind | Split by (besides `index`, `kind`) |
 | --- | --- | --- |
 | `hnsw_lite_search_seconds` | histogram | `call`: `search`, `search_batch`, `search_range`, `search_groups`, `recommend` |
-| `hnsw_lite_searches_total` | counter | `call`, `strategy` (`graph`, `acorn`, `exact`, `none`), `outcome` (`ok`, `stopped`: by a deadline or cancel flag, `failed`) |
+| `hnsw_lite_searches_total` | counter | `call`, `strategy` (`graph`, `acorn`, `exact`; `none`: batches, range and group searches, sparse indexes), `outcome` (`ok`, `stopped`: by a deadline or cancel flag, `failed`) |
 | `hnsw_lite_search_results_total` | counter | |
-| `hnsw_lite_search_distances` | histogram | |
-| `hnsw_lite_search_ef` | histogram | |
+| `hnsw_lite_search_distances` | histogram | (single searches) |
+| `hnsw_lite_search_ef` | histogram | (single searches of a graph) |
 | `hnsw_lite_search_recall` | histogram | (only with `recall_every`) |
 | `hnsw_lite_operation_seconds` | histogram | `operation`: `add`, `remove_where`, `compact`, `rebuild`, `checkpoint`, `maintain`, `log_sync`, ... |
 | `hnsw_lite_operations_total` | counter | `operation`, `outcome` |
@@ -43,7 +43,7 @@ metrics->set("articles_log_lag_bytes", {}, double(collection.unsynced_log_bytes(
 
 ## Recall of live searches
 
-With `ObserveOptions::recall_every = 1000`, every thousandth search is repeated as an exact scan, and the share of the true nearest neighbors it had found goes into `hnsw_lite_search_recall`. The caller of that one search waits for the scan as well (a millisecond or so per 100,000 vectors), so choose the number accordingly. Searches cut short, and those re-scored by modifiers or diversity, are not measured.
+With `ObserveOptions::recall_every = 1000`, every thousandth search is repeated as an exact scan, and the share of the true nearest neighbors it had found goes into `hnsw_lite_search_recall`. This is for `search` on an `HnswIndex`, `FlatIndex` or `MultiVectorIndex`; searches of collections, sparse and disk indexes, batches and range searches are not measured. The caller of that one search waits for the scan as well (from a millisecond per 100,000 short vectors to some 30 at 768 dimensions), so choose the number accordingly. Searches cut short, and those re-scored by modifiers or diversity, are not measured.
 
 ## Logs
 

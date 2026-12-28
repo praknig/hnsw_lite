@@ -118,7 +118,8 @@ struct DiskIndexParams {
 struct LargeBuildParams {
     DiskIndexParams index;
     /// Memory for vectors and graphs while building one partition (bytes). The
-    /// PQ codes, IDs and metadata (what a search holds in memory) come on top.
+    /// PQ codes, IDs and metadata (what a search holds in memory) and the merged graph
+    /// (4 x R bytes per vector) come on top.
     std::size_t memory_budget = std::size_t(1) << 30;
     /// Partitions each vector joins: at least 2 when there are several, so that
     /// neighboring partitions share vectors and their graphs connect.
@@ -233,6 +234,10 @@ public:
     /// the recall sample are computed during that pass. The index is read-only,
     /// so churn is always 0; underfull means fewer than R/2 neighbors.
     HealthReport health(const HealthOptions& options = {}) const;
+
+    /// Reads and checks every node: open() checks everything else, and leaves these to the
+    /// searches that read them. Throws FormatError if one is damaged.
+    void verify() const;
 
     /// Blocks read from disk since opening (each node read counts its blocks).
     std::uint64_t blocks_read() const { return blocks_read_.load(std::memory_order_relaxed); }

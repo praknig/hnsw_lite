@@ -78,7 +78,7 @@ struct HealthReport {
     /// Estimated recall@k of searches for stored vectors against exact answers;
     /// none if not requested, or if only codes are stored (no exact answers).
     std::optional<double> recall;
-    // Changes since the last upkeep (since construction or loading until upkeep exists).
+    // Changes since the last complete upkeep, compaction or rebuild (or construction or loading).
     std::size_t removals = 0;         ///< vectors removed
     std::size_t updates = 0;          ///< vectors replaced (update, upsert of an existing ID)
     /// Removals and updates relative to the live count: the share of the graph disturbed.

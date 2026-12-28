@@ -22,34 +22,35 @@ curl localhost:8080/collections/articles/search \
 | `DELETE /collections/{name}` | delete it, and its files |
 | `PUT /collections/{name}/documents` | store [documents](c-api.md#documents): `{"documents": [...]}`, replacing those stored already |
 | `POST /collections/{name}/documents` | the same, refused if one is stored already |
-| `GET /collections/{name}/documents` | a page of them: `?limit=100&after=…&with_vectors=false`; `next` is the `after` of the next page |
-| `GET`, `PUT`, `DELETE /collections/{name}/documents/{id}` | one document; the ID is not repeated in the body. A key with a slash or a space in it is escaped (`a%2Fb`) |
+| `GET /collections/{name}/documents` | a page of them: `?limit=100&after=…&with_vectors=false` (also `with_text`, `with_metadata`); `next` is the `after` of the next page |
+| `GET`, `PUT`, `DELETE /collections/{name}/documents/{id}` | one document; the ID is not repeated in the body. A key with a slash or a space in it is escaped (`a%2Fb`). `DELETE` of one that is not there answers `{"removed": 0}`, not 404 |
 | `PATCH /collections/{name}/documents/{id}` | change metadata: `{"lang": "de", "old": null}` |
 | `POST /collections/{name}/{operation}` | every [collection operation](c-api.md#collection-operations): `search`, `search_groups`, `recommend`, `count`, `facets`, `remove` (by filter), `set_metadata`, `maintain`, `rebuild`, `checkpoint`, ... |
 | `GET /metrics` | for Prometheus: requests, documents, and everything under [observability](observability.md) |
 | `GET /health`, `GET /openapi.json` | whether it answers; what it answers. Neither needs a key |
 
-- **Tenants**: `"tenant": "acme"` in a body, or `?tenant=acme` in requests for documents.
-- **Names** of collections are 1 to 64 of `a-z 0-9 _ -`, beginning with a letter or digit.
-- **Errors** have a status and say what was wrong: `{"error": {"status": 400, "message": "search.kk: unknown member"}}`. 400: the request; 401, 403: the key; 404: no such thing; 405: another method is meant; 409: not in this state; 413: too large (64 MB unless set otherwise); 503: too much at once.
+- **Tenants**: `"tenant": "acme"` in a body, or `?tenant=acme` in requests for one document (`/documents/{id}`) and in `GET /collections/{name}/documents`.
+- **Names** of collections are 1 to 64 of `a-z 0-9 _ -`, beginning with a letter or digit, except `con`, `nul` and the other device names of Windows.
+- **Errors** have a status and say what was wrong: `{"error": {"status": 400, "message": "search: unknown member \"kk\""}}`. 400: the request; 401, 403: the key, a read-only server, or a page of another site; 404: no such thing; 405: another method is meant; 409: not in this state; 413: too large (64 MB unless set otherwise with `--max-body-mb`); 503: too much at once; 408, 421, 431, 501, 505: the request as HTTP; 500: the server failed. A collection made answers 201, everything else that works 200.
 - **IDs** are 64-bit numbers. JavaScript rounds those above 2^53: use `string_ids` there.
+- **`/metrics`** adds `hnsw_lite_http_requests_total` (by `method`, `route`, `status`), `hnsw_lite_http_request_seconds` (by `method`, `route`) and `hnsw_lite_documents` (by `index`).
 - Clients can be generated from `/openapi.json` (OpenAPI 3.1).
 
 ## Who may use it
 
-- It listens on this machine only (`127.0.0.1`) unless told otherwise (`--host 0.0.0.0`), and then refuses to start without a key (or `--open-access`, for a network where everyone may read and delete everything).
-- **Keys** come from the environment: `HNSW_LITE_API_KEY`, and `HNSW_LITE_READ_API_KEY` for one that can only read. Requests carry them as `Authorization: Bearer KEY` or `X-API-Key: KEY`.
+- It listens on this machine only (`127.0.0.1`) unless told otherwise (`--host 0.0.0.0`; `--port`, 8080 by default), and then refuses to start without a key (or `--open-access`, for a network where everyone may read and delete everything).
+- **Keys** come from the environment: `HNSW_LITE_API_KEY`, and `HNSW_LITE_READ_API_KEY` for one that can only read (it needs the first as well). Requests carry them as `Authorization: Bearer KEY` or `X-API-Key: KEY`.
 - `--read-only` refuses changes whoever asks.
-- **Browsers**: pages of other sites are refused, unless `--cors-origin https://app.example` names theirs. Without a key, the server also answers only to `localhost` and IP addresses as its name, so that no site can point a name of its own at it.
+- **Browsers**: pages of other sites are refused, unless `--cors-origin https://app.example` names theirs (`'*'`: any). Without a key, a server that listens on this machine only also answers just to `localhost` (or a name ending in `.localhost`) and IP addresses as its name (421 otherwise), so that no site can point a name of its own at it. With `--open-access` on another address, it answers to any name.
 - It speaks plain HTTP. Across a network that is not yours, put a proxy with TLS before it.
 
 ## As it runs
 
-Every collection is a [durable](user-guide.md) one, in a directory of its own under the data directory: what was answered with 200 survives the end of the process, and, 10 ms later (at once with `"durability": "synced"`), of the machine. SIGTERM and Ctrl-C finish the requests being answered, then close the files. A data directory belongs to one server at a time. `--memory` keeps nothing.
+Every collection is a [durable](user-guide.md) one, in a directory of its own under the data directory: what was answered with 200 or 201 survives the end of the process, and, 10 ms later (at once with `"durability": "synced"`), of the machine. SIGTERM and Ctrl-C finish the requests being answered, then close the files. One server uses a data directory at a time: a second one is refused. A data directory belongs to one server at a time. `--memory` keeps nothing.
 
 Clients that are slow, idle or stuck cost a socket, not a thread: one thread reads and writes for all of them, and a pool (`--threads`, one per hardware thread unless given) answers complete requests. A request has 30 seconds to arrive, an idle connection 75 until it is closed; of more than 1024 connections, the longest idle makes room.
 
-`--log` prints a line of JSON per request. `docker run` needs `--host 0.0.0.0` in the container, and so a key.
+`--log` prints a line of JSON per request. In a container it must listen on `0.0.0.0`; the repository's image does so, with `--open-access`: without a key, anyone who reaches it may read and delete everything. Give it one (`docker run -e HNSW_LITE_API_KEY=...`) wherever others can reach it.
 
 ## Inside a program
 

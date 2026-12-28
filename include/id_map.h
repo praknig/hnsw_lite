@@ -204,7 +204,7 @@ public:
 private:
     // user id -> slot: an open-addressing table (linear probing) of slot numbers
     // only. A key is not stored twice: the key of the slot in a bucket is
-    // to_external_[slot]. About 6 to 8 bytes per id, where a node-based
+    // to_external_[slot]. About 6 to 11 bytes per id, where a node-based
     // std::unordered_map takes about 40. Lookups are off the search path (searches
     // read to_external_ directly). Removal shifts entries back instead of leaving
     // tombstones, so it never allocates and never throws.

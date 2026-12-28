@@ -462,6 +462,7 @@ int cmd_inspect(const std::string& path) {
 
 int cmd_verify(const std::string& path) {
     const Loaded l = load(path);  // every loader checks checksums, structure and values
+    if (l.disk) l.disk->verify();  // the nodes, which open() leaves to the searches
     std::printf("OK: %s %s, %s %s%s\n", stored_kind_name(l.info.kind), l.info.durable ? "directory" : "file", with_commas(l.size()).c_str(),
                 l.collection || l.multi ? "documents" : "vectors",
                 l.info.durable ? (", recovered with " + std::to_string(l.recovery.replayed) + " log records").c_str() : "");

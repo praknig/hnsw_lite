@@ -111,7 +111,6 @@ public:
     static Filter has_any_tag(std::string field, std::vector<std::string> tags) { return tags_node(Node::Kind::HasAnyTag, std::move(field), std::move(tags)); }
     static Filter has_all_tags(std::string field, std::vector<std::string> tags) { return tags_node(Node::Kind::HasAllTags, std::move(field), std::move(tags)); }
 
-    /// The vector has a value for `field`.
     /// Documents within `meters` of (lat, lon) by great-circle distance (haversine on a
     /// sphere of the mean Earth radius, 6,371,008.8 m), their latitude and longitude in
     /// two numeric fields, in degrees. Documents missing either field, or holding a
@@ -134,6 +133,7 @@ public:
         return geo_node(Node::Kind::GeoBox, std::move(lat_field), std::move(lon_field), south, west, north, east);
     }
 
+    /// The vector has a value for `field`.
     static Filter exists(std::string field) {
         auto n = std::make_shared<Node>();
         n->kind = Node::Kind::Exists;
@@ -293,8 +293,10 @@ enum class PlanReason { NoFilter, Forced, MatchCount, MatchFraction, Graph, Flat
  *
  * A filtered HNSW search uses exact search over matching vectors when the
  * expected number of matches is at most `max_exact_matches`, OR their fraction
- * is at most `max_exact_fraction`. Otherwise it searches the graph, with `ef`
- * raised by 1 / selectivity, up to `max_ef_multiplier` times.
+ * is at most `max_exact_fraction`; or, when the matches were counted rather than
+ * estimated, up to 3 times that fraction and 25 times that number. Below
+ * `acorn_below` it searches the graph the ACORN way. Otherwise it searches the
+ * graph, with `ef` raised by 1 / selectivity, up to `max_ef_multiplier` times.
  * On very large indexes, lower `max_exact_fraction`: 1% of 100 million vectors
  * is a million exact distance computations.
  */
@@ -306,18 +308,18 @@ struct PlannerParams {
     /// HnswIndex: below this selectivity (and above the exact-scan limits), search
     /// the graph the ACORN way: only matching vectors are scored, and the search
     /// looks through non-matching neighbors to theirs (two hops) to stay connected.
-    /// Measured on 20,000 clustered vectors: 1.4 to 24 times fewer distances than the
-    /// widened graph search below 20% of matches, with recall 0.984 to 1.000. 0
+    /// Measured on 20,000 clustered vectors: 1.4 to 42 times fewer distances than the
+    /// widened graph search below 20% of matches, with recall 0.980 to 1.000. 0
     /// turns it off (the graph search, as before). See Strategy::ForceAcorn.
     double acorn_below = 0.2;
     /// ACORN's beam: the requested ef times this (at least 1). Matches clustered
-    /// away from the query need it (4: recall at least 0.984 where 1 gave 0.966).
+    /// away from the query need it (4: recall at least 0.980).
     double acorn_ef_multiplier = 4.0;
     /// A graph or ACORN search the planner chose stops once its distance computations
     /// exceed this many times the estimated matches (at least 4 * ef), and the matches
     /// are scanned exactly instead (PlanReason::ExactFallback). It bounds the cost of a
     /// filter correlated with the vectors, whose matches a graph search finds only
-    /// after crossing much of the graph (measured: 16,876 distances for 2,936 matches).
+    /// after crossing much of the graph (measured: 24,040 distances for about 3,000 matches).
     /// 0: never. Forced strategies are never changed.
     double fallback_factor = 1.0;
     /// HnswIndex: a filter whose matches lie away from the query (few or none around the
@@ -333,13 +335,21 @@ struct PlannerParams {
 /// Throws std::invalid_argument for settings outside their valid range.
 void validate(const PlannerParams& p);
 
+/// Whether the settings added after the first four are as they come: files and logs hold
+/// them only if not.
+inline bool acorn_defaults(const PlannerParams& p) {
+    const PlannerParams d;
+    return p.acorn_below == d.acorn_below && p.acorn_ef_multiplier == d.acorn_ef_multiplier && p.fallback_factor == d.fallback_factor &&
+           p.correlation_below == d.correlation_below && p.seeds == d.seeds;
+}
+
 /// What a search did, for tests, benchmarks and tuning.
 struct SearchStats {
-    Strategy strategy = Strategy::Auto;  // ForceExact or ForceGraph: what actually ran
+    Strategy strategy = Strategy::Auto;  // ForceExact, ForceGraph or ForceAcorn: what actually ran
     PlanReason reason = PlanReason::NoFilter;
     double selectivity = 1.0;            // estimated fraction of live vectors matching
     std::size_t estimated_matches = 0;
-    bool exact_count = false;            // estimate came from the payload index
+    bool exact_count = false;            // the matches were counted, not estimated
     std::size_t ef = 0;                  // beam width used by a graph search
     std::size_t nodes_visited = 0;
     std::size_t distance_computations = 0;
@@ -354,7 +364,7 @@ struct SearchStats {
  *    (permissions, for example). Combined with `filter`, both must pass; the
  *    filter is checked first. It may be called from several threads at once in
  *    batch search, so it must be safe to call concurrently.
- *  - strategy: Auto lets the planner choose; ForceExact / ForceGraph override it.
+ *  - strategy: Auto lets the planner choose; the others override it.
  *  - planner: settings for this query only (otherwise the index's settings).
  *  - stats: if set, filled with what the search did (ignored by batch search).
  *  - range_expand_outside: range search only; how many hops a search may take
@@ -397,6 +407,13 @@ struct MatchBoost {
     double bonus = 0.0;
 };
 
+/// Candidates retrieved for `k` results that are re-scored, diversified or fused: max(4 * k, 20),
+/// and everything for a k so large that 4 * k would overflow.
+inline std::size_t default_pool(std::size_t k) {
+    constexpr std::size_t all = std::numeric_limits<std::size_t>::max();
+    return k > all / 4 ? all : std::max<std::size_t>(4 * k, 20);
+}
+
 struct ScoreModifiers {
     std::vector<RecencyDecay> decays;
     std::vector<FieldMultiplier> multipliers;
@@ -406,7 +423,7 @@ struct ScoreModifiers {
     std::size_t pool = 0;
 
     bool empty() const { return decays.empty() && multipliers.empty() && boosts.empty(); }
-    std::size_t pool_for(std::size_t k) const { return pool ? std::max(pool, k) : std::max<std::size_t>(4 * k, 20); }
+    std::size_t pool_for(std::size_t k) const { return pool ? std::max(pool, k) : default_pool(k); }
     /// Throws std::invalid_argument for an empty field name, a half-life that is not
     /// positive and finite, a non-finite origin, bonus or factor, a negative missing
     /// factor or minimum, a floor outside [0, 1], or min above max.
@@ -438,8 +455,8 @@ struct SearchOptions {
     /// HnswIndex: choose `ef` so that searches find this share of the true nearest k on
     /// average, more than 0 and at most 1 (0.95, say); the `ef` given is then ignored. How
     /// much each ef finds is measured on the index itself, once per k, by the first search
-    /// that asks (some hundred trial searches; HnswIndex::tune_ef() does it ahead, and with
-    /// your own queries) and again when the index has doubled or halved. 1: an exact scan.
+    /// that asks (100 trial queries, each at up to about 20 beam widths; HnswIndex::tune_ef()
+    /// does it ahead, and with your own queries) and again when the index has doubled or halved. 1: an exact scan.
     /// FlatIndex is exact without this, and refuses it with an inverted file, as DiskIndex
     /// does (std::invalid_argument).
     std::optional<double> target_recall;
@@ -450,6 +467,19 @@ struct SearchOptions {
     /// ranking; lower values trade relevance for variety (see mmr_order). In [0, 1].
     std::optional<double> diversity;
 };
+
+/// For a search that re-scores nothing (batches, ranges, disk): throws std::invalid_argument for
+/// the options it would otherwise ignore, naming `call`. A list of permitted IDs that is
+/// ignored, above all, would return what the caller must not see.
+inline void refuse_unused(const SearchOptions& options, const char* call, bool among, bool target_recall) {
+    const auto refuse = [&](const char* option) {
+        throw std::invalid_argument(std::string("SearchOptions::") + option + " does not apply to " + call);
+    };
+    if (among && options.among) refuse("among");
+    if (target_recall && options.target_recall) refuse("target_recall");
+    if (options.modifiers && !options.modifiers->empty()) refuse("modifiers");
+    if (options.diversity) refuse("diversity");
+}
 
 /// What each beam width finds, measured by HnswIndex::tune_ef().
 struct EfCurve {
@@ -481,7 +511,7 @@ struct TuneOptions {
     std::size_t max_exact_distances = 20'000'000;
 };
 
-/// Thrown when a long operation (add_batch, compact, save) is cancelled or
+/// Thrown when a long operation (add_batch, compact, reorder, rebuild, save, save_mapped) is cancelled or
 /// passes its deadline. The operation is undone first: the index is as before,
 /// and a save leaves no temporary file.
 class Cancelled : public std::runtime_error {
@@ -499,7 +529,8 @@ struct LoadOptions {
     bool verify_checksum = true;
 };
 
-/// Control of a long operation: add_batch, compact, save.
+/// Control of a long operation: add_batch, compact, reorder, rebuild, save. (upkeep()
+/// takes one too, but stops without an exception and keeps what it repaired.)
 struct OperationOptions {
     /// Give up when this moment passes: the operation is undone and throws Cancelled.
     std::optional<std::chrono::steady_clock::time_point> deadline;

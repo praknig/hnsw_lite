@@ -49,7 +49,7 @@ In `--out`, per dataset:
 - **Run on a quiet machine.** Timings on shared or virtual CPUs vary a lot between runs (on a shared single-core sandbox, the same library measured 47,000 and 69,000 queries per second in two runs). Close other programs; for published numbers, use a dedicated machine and state it.
 - **Python overhead counts.** Per-query numbers include each library's Python call overhead, which matters most for small, fast queries; batch numbers show the libraries' own speed better.
 - **Expect others to win somewhere.** FAISS IVF-PQ uses far less memory than any full-precision graph (at much lower recall without re-ranking); hnswlib is very fast on plain unfiltered search. hnsw-lite's differences show most in filtered search, updates and deletions, hybrid search and durability, which this script measures only in part.
-- **Filtered search depends on scale.** hnsw-lite's query planner scans exactly when few vectors match (at most 2,000 by default) and uses ACORN above that, between 1% and 20% matching: on small datasets most filtered queries are exact scans. Run filtered comparisons on datasets of a million vectors or more to see ACORN.
+- **Filtered search depends on scale.** hnsw-lite's query planner scans exactly when few vectors match (at most 2,000 or 1% of them; up to 3%, and 50,000, once it has counted them) and uses ACORN above that, up to 20% matching: on small datasets most filtered queries are exact scans. Run filtered comparisons on datasets of a million vectors or more to see ACORN.
 
 ## Native comparison and profiling
 

@@ -11,7 +11,7 @@ This document plans four capabilities that hnsw-lite lacks compared with product
 
 The test scenarios for these designs are in [core-capabilities-test-plan.md](core-capabilities-test-plan.md).
 
-Status: **all four are implemented** (real deletion, updating vectors, saving and loading, thread safety with parallel building). This document is the original design; the [architecture](architecture.md) describes the code as built, including later changes such as file format versions 2 and 3. Later work changed one point of the thread-safety design: on an `HnswIndex`, an insertion now decides its links under the shared lock and takes the lock alone only to link them (see the [architecture](architecture.md)).
+Status: **all four are implemented** (real deletion, updating vectors, saving and loading, thread safety with parallel building). This document is the original design; the [architecture](architecture.md) describes the code as built, including later changes such as file format versions 2 to 4. Later work changed one point of the thread-safety design: on an `HnswIndex`, an insertion now decides its links under the shared lock and takes the lock alone only to link them (see the [architecture](architecture.md)).
 
 ---
 
@@ -131,7 +131,7 @@ Saving the random generator's state means that adding vectors after loading buil
 `GraphStorage` keeps raw pointers into the arena for upper-level links, and pointers cannot be written to a file meaningfully.
 
 - **Version 1 (chosen):** save the graph *logically* (each node's level and lists) and rebuild the arena on load. Simple, portable, independent of memory layout.
-- **Later optimization:** memory-mapping the file for instant loading would require the arena to store offsets instead of pointers. Only worth doing if load time becomes a problem.
+- **Later optimization:** memory-mapping the file for instant loading would require the arena to store offsets instead of pointers. Only worth doing if load time becomes a problem. (Since done: `save_mapped()` and `open_mmap()`.)
 
 ### Files are untrusted input
 
@@ -187,13 +187,13 @@ Layer 1 changes this requires:
 
 ### `add_batch`
 
-**As built:** the batch holds the index's write lock throughout, so searches wait (running them during inserts would need the stable shelf storage below, and was deferred). Slots of removed vectors are reused, but linked one at a time first, exactly as `add` would, then the rest in parallel. Nodes are published only when complete. If memory runs out while linking, the batch's vectors are removed again and the graph repaired around them, best effort. See [Parallel building](architecture.md#parallel-building-add_batch).
+**As built (since changed):** the batch first held the index's write lock throughout, so searches waited; it now links in short exclusive steps while searches run, and publishes its vectors together. Slots of removed vectors are reused, but linked one at a time first, exactly as `add` would, then the rest in parallel. Nodes are published only when complete. If memory runs out while linking, the batch's vectors are removed again and the graph repaired around them, best effort. See [Parallel building](architecture.md#parallel-building-add_batch).
 
 `add_batch(ids, vectors, threads)` builds in parallel. **Decision:** it is **all-or-nothing**. Every vector is validated and every ID checked (against the index and within the batch) before anything is inserted; if any check fails, nothing is inserted.
 
 ### Determinism
 
-With several threads, insertion order varies between runs, so concurrently built graphs differ from run to run. Single-threaded builds, including `add_batch` with one thread, remain fully reproducible.
+With several threads the graph differs from the one-thread graph, but is the same for every thread count above one. Single-threaded builds, including `add_batch` with one thread, remain fully reproducible.
 
 ---
 
@@ -201,7 +201,7 @@ With several threads, insertion order varies between runs, so concurrently built
 
 - **New API:** `update`, `upsert`, `compact`, `save`, `load`, `add_batch`, `deleted_count`, `capacity`.
 - **Exception safety:** every new operation is either all-or-nothing or documents exactly what state it leaves, and is covered by out-of-memory sweeps.
-- **Tests:** new groups `deletion`, `update` and `persistence` in the comprehensive suite; the `concurrency` group grows. Each group gets its own CTest entry and runs in CI on every platform; the ThreadSanitizer job covers `concurrency`, `deletion` and `update`.
+- **Tests:** new groups `deletion`, `update` and `persistence` in the comprehensive suite; the `concurrency` group grows. Each group gets its own CTest entry and runs in CI on every platform; the ThreadSanitizer job covers the threaded groups (`concurrency`, `deletion`, `add_batch` and others).
 - **Documentation:** each feature adds usage to the [User guide](user-guide.md), a design section to [Architecture and design](architecture.md), entries to the [API reference](api-reference.md), and removes the matching items from the limitations in [Project notes](project-notes.md#limitations).
 
 ## Branches and effort

@@ -1,7 +1,7 @@
 # hnsw-lite's vcpkg port. Use it from this repository as an overlay port:
 #   vcpkg install hnsw-lite --overlay-ports=<repository>/ports
-# For each release, set "version" in vcpkg.json and SHA512 below (with SHA512 0, vcpkg's
-# first build reports the right value). To build an unreleased checkout instead, set
+# For each release, set "version" in vcpkg.json and SHA512 below to the digest of the tag's
+# archive (curl -L https://github.com/praknig/hnsw_lite/archive/v<version>.tar.gz | sha512sum). To build an unreleased checkout instead, set
 # HNSW_LITE_SOURCE_DIR to it and pass it through: VCPKG_KEEP_ENV_VARS=HNSW_LITE_SOURCE_DIR.
 
 # A static library: it has no symbol-export macros for a Windows DLL.
@@ -15,7 +15,7 @@ else()
         OUT_SOURCE_PATH SOURCE_PATH
         REPO praknig/hnsw_lite
         REF "v${VERSION}"
-        SHA512 0
+        SHA512 cfd1d1d8460ba80865d279b36c990c52aeff57d0c8053b3c7f348534737cb18f4099a6746348774bb6ce56acf1a16e615cc83d5db6f824569852538f114714ff
         HEAD_REF master
     )
 endif()

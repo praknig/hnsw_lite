@@ -109,6 +109,7 @@ public:
         for (auto& id : ids) id = get<std::uint64_t>();
         return ids;
     }
+    bool more() const { return at_ != b_.size(); }
     void done() const {
         if (at_ != b_.size()) throw FormatError("log record: bytes left over");
     }
@@ -198,6 +199,13 @@ std::vector<unsigned char> encode_planner(const PlannerParams& p) {
     o.put<double>(p.max_exact_fraction);
     o.put<std::uint64_t>(p.sample_size);
     o.put<double>(p.max_ef_multiplier);
+    if (!acorn_defaults(p)) {  // only then: other records stay as before, and older versions read them
+        o.put<double>(p.acorn_below);
+        o.put<double>(p.acorn_ef_multiplier);
+        o.put<double>(p.fallback_factor);
+        o.put<double>(p.correlation_below);
+        o.put<std::uint64_t>(p.seeds);
+    }
     return std::move(o.bytes);
 }
 
@@ -298,6 +306,13 @@ Op decode(std::uint8_t type, std::span<const unsigned char> payload) {
             op.planner.max_exact_fraction = in.get<double>();
             op.planner.sample_size = static_cast<std::size_t>(in.get<std::uint64_t>());
             op.planner.max_ef_multiplier = in.get<double>();
+            if (in.more()) {  // see encode_planner
+                op.planner.acorn_below = in.get<double>();
+                op.planner.acorn_ef_multiplier = in.get<double>();
+                op.planner.fallback_factor = in.get<double>();
+                op.planner.correlation_below = in.get<double>();
+                op.planner.seeds = static_cast<std::size_t>(in.get<std::uint64_t>());
+            }
             break;
         }
         case kSetAutoCompact: op.fraction = in.get<double>(); break;

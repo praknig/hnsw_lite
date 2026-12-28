@@ -37,7 +37,7 @@ inline float ordered_distance(float d) {
 struct SearchResult {
     std::uint64_t id;
     float distance;
-    float score = 0;  ///< with SearchOptions::modifiers: the modified relevance (higher is better); otherwise 0
+    float score = 0;  ///< with SearchOptions::modifiers or diversity: the (modified) relevance, higher is better; otherwise 0
 };
 
 /**
@@ -146,8 +146,7 @@ public:
         return heap_.empty() ? std::numeric_limits<float>::infinity() : heap_.front().distance;
     }
 
-    /// Removes all candidates and returns them sorted closest first.
-    /// Every result, the best `sorted` of them first and in order (the rest in no order):
+    /// Removes all candidates and returns them, the best `sorted` first and in order (the rest in no order):
     /// what a caller keeping only the best `sorted`, or ordering them itself, needs.
     std::vector<Candidate> take_best(std::size_t sorted) {
         std::vector<Candidate> out = std::move(heap_);

@@ -626,12 +626,12 @@ bool FlatIndex::replace(std::uint64_t id, std::span<const float> vector, const M
     if (metadata) metadata_.validate(*metadata);
     const auto node = ids_.find(id);
     if (!node) return false;
-    if (metadata) metadata_.write(*node, *metadata);  // all-or-nothing
     std::uint32_t new_list = 0;
-    if (ivf_trained()) {  // the new vector may belong to another list: room first
+    if (ivf_trained()) {  // the new vector may belong to another list: room first, as this may run out of memory
         new_list = nearest_list(scratch_.data());
         if (new_list != list_of_[*node]) ivf_reserve(new_list);
     }
+    if (metadata) metadata_.write(*node, *metadata);  // all-or-nothing
     vectors_.overwrite(*node, scratch_.values());     // cannot fail: already validated
     if (ivf_trained() && new_list != list_of_[*node]) {
         ivf_detach(*node);
@@ -790,7 +790,7 @@ std::vector<SearchResult> FlatIndex::search_now(std::span<const float> query, st
         SearchOptions plain = options;
         plain.modifiers.reset();
         plain.diversity.reset();
-        const std::size_t pool = modify ? options.modifiers->pool_for(k) : std::max<std::size_t>(4 * k, 20);
+        const std::size_t pool = modify ? options.modifiers->pool_for(k) : default_pool(k);
         std::vector<SearchResult> found = search(query, pool, plain);
         const auto relevance = [&](float d) { return relevance_from_distance(d, metric_); };
         if (modify) {
@@ -827,6 +827,7 @@ std::vector<SearchResult> FlatIndex::search_now(std::span<const float> query, st
 std::vector<std::vector<SearchResult>> FlatIndex::search_batch(std::span<const float> queries, std::size_t k,
                                                                std::size_t threads,
                                                                const SearchOptions& options) const {
+    refuse_unused(options, "FlatIndex::search_batch", true, ivf_.lists > 0);
     detail::Timed timed(observed_, "search_batch");
     timed.event.k = k;
     const auto guard = lock_.read();
@@ -840,6 +841,7 @@ std::vector<std::vector<SearchResult>> FlatIndex::search_batch(std::span<const f
     if ((codec_ && codec_->trained()) || ivf_trained()) {  // codes or lists: each query scans on its own (the tiles below are for full precision without lists)
         std::atomic<bool> stopped{false};
         auto one = [&](std::size_t q) {
+            const IndexLock::Hold inside(lock_);  // pool threads work under the caller's read
             const detail::SearchStopScope stop(options, nullptr);
             PreparedVector pq(indexed_dim());
             prepare_truncated(pq, queries.subspan(q * dim(), dim()), dim(), metric_);
@@ -909,6 +911,7 @@ std::vector<std::vector<SearchResult>> FlatIndex::search_batch(std::span<const f
 
 std::vector<SearchResult> FlatIndex::search_range(std::span<const float> query, float radius,
                                                   std::size_t max_results, const SearchOptions& options) const {
+    refuse_unused(options, "FlatIndex::search_range", true, true);
     detail::Timed timed(observed_, "search_range");
     timed.event.k = max_results;
     const auto guard = lock_.read();

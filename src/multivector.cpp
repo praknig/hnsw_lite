@@ -16,6 +16,7 @@
 #include <unordered_set>
 #include <utility>
 
+#include "index_format.h"
 #include "outer_lock.h"
 #include "prepared_vector.h"
 #include "serialize.h"
@@ -430,24 +431,7 @@ void MultiVectorIndex::save(std::ostream& out) const {
 }
 
 void MultiVectorIndex::save(const std::string& path) const {
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot create " + tmp);
-        try {
-            save(out);
-        } catch (...) {  // GCOVR_EXCL_START: needs a stream failing mid-write
-            out.close();
-            std::remove(tmp.c_str());
-            throw;
-        }  // GCOVR_EXCL_STOP
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {  // GCOVR_EXCL_START: a rename onto an existing file fails on some systems
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(tmp, path);
-    }  // GCOVR_EXCL_STOP
+    format::save_to_file(path, [&](std::ostream& out) { save(out); });  // several saves to one path at once: each is whole, the last one stays
 }
 
 std::unique_ptr<MultiVectorIndex> MultiVectorIndex::load(std::istream& in) {

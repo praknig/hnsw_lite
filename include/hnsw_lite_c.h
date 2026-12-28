@@ -97,7 +97,7 @@ HNSW_LITE_C_API size_t hnsw_lite_index_dim(const hnsw_lite_index* index);
 
 /* metadata (may be null): {"lang": "en", "year": 2024}. */
 HNSW_LITE_C_API hnsw_lite_status hnsw_lite_index_add(hnsw_lite_index* index, uint64_t id, const float* vector, size_t dim, const char* metadata);
-/* Adds it, or replaces the one stored under this ID. */
+/* Adds it, or replaces the one stored under this ID. metadata null: keeps what it has. */
 HNSW_LITE_C_API hnsw_lite_status hnsw_lite_index_upsert(hnsw_lite_index* index, uint64_t id, const float* vector, size_t dim, const char* metadata);
 /* `count` vectors, one after another: all of them or, if anything is wrong, none. metadata
  * (may be null): an array with an object for each. threads 0: one per CPU. */

@@ -22,7 +22,7 @@ RUN cmake -B build -G Ninja \
         -DHNSW_LITE_BUILD_BENCHMARKS=OFF \
         -DHNSW_LITE_BUILD_EXAMPLES=OFF \
         -DHNSW_LITE_BUILD_PYTHON=OFF \
-        -DHNSW_LITE_BUILD_C_API=OFF \
+        -DHNSW_LITE_BUILD_C=OFF \
     && cmake --build build --target hnsw-lite \
     && strip build/hnsw-lite
 
@@ -40,5 +40,5 @@ VOLUME ["/data"]
 EXPOSE 8080
 
 ENTRYPOINT ["hnsw-lite"]
-# Set HNSW_LITE_API_KEY in production; pass --open-access explicitly for unauthenticated local use.
+# Without HNSW_LITE_API_KEY this serves anyone who can reach the port (--open-access): set the key in production.
 CMD ["serve", "/data", "--host", "0.0.0.0", "--port", "8080", "--open-access"]

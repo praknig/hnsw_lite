@@ -16,9 +16,9 @@ These are deliberate for the current stage:
 - **Writes slow down under heavy concurrent reading.** Since searches are no longer held up by an insertion's search work, a writer competes with them for the cores: with 10 to 19 readers on 20 threads, upserts and adds ran 2.4 to 8 times slower than with readers kept out, while the readers ran 2 to 8 times faster. Finer-grained locking would serve both.
 - **Heavy update churn weakens the graph until upkeep.** Each update links a new version and repairs around the old one; small losses add up. Measured on the current code with test `c14`'s 20 vectors and its 6,400 upserts (320 per vector) applied in 200 random orders: a vector became unreachable in 1 order (at worst 1 of the 20), and none after `upkeep()`, which reconnects them; removal repair keeps each former neighbor's incoming link (see the [user guide](user-guide.md#upkeep)). `compact()` still rebuilds the graph completely. (hnswlib has the same weakness with repeated updates.)
 - **Inner product with vectors of very different lengths:** neighbors are chosen by angle, so the graph stays connected and searches find their answers (measured on 500,000 recommendation-like vectors: recall@10 0.993 at `ef` 64; filtered graph searches found every right answer). Vectors of very small length, though, are rarely any other vector's nearest by inner product, so many have no link pointing to them (a health report counts them unreachable); they are found as answers when a filter or `among` asks for them. If lengths carry no meaning in your data, normalize and use cosine.
-- **Cosine indexes use twice the memory for vectors**, keeping each vector as given (for `get_vector`) besides the normalized copy used for searching.
+- **Cosine indexes use twice the memory for vectors by default**, keeping each vector as given (for `get_vector`) besides the normalized copy used for searching. `QuantizationParams::originals` keeps it as float16, or not at all.
 - **Graphs made almost entirely of identical vectors keep some of them unreachable until upkeep.** Neighbor selection now keeps copies of a vector (up to the room distinct neighbors do not need) and breaks distance ties by a hash of the pair: with a dozen copies per value nothing becomes unreachable; with 600 identical vectors and M 8 about 10% do (98.5% before), and `upkeep()` reconnects them. Run it after building heavily duplicated data.
-- **HNSW build speed.** One-by-one adds are single-threaded (use `add_batch` to build on several threads), and every access is bounds-checked for safety. Unchecked accessors in the hot loops are future optimizations.
+- **HNSW build speed.** One-by-one adds are single-threaded (use `add_batch` to build on several threads).
 - **A plain `save()` does not force data onto the physical disk:** it is atomic (temporary file, then rename), but a power cut right after it returns could lose it. Durable directories (`open_durable()`) flush their log and snapshots to the disk itself.
 - **HNSW reclaims memory by reuse.** A removed vector's slot is reused by the next insert, so memory stays bounded by the peak number of live vectors, but it is not returned to the system until `compact()` is called.
 - **Index IDs are 64-bit integers.** Collections can also take string keys (`string_ids`): each is hashed to a 64-bit ID, and two keys with the same hash are refused, never mixed up.
@@ -33,7 +33,7 @@ These are deliberate for the current stage:
 - **Custom predicates must be thread-safe** when used with batch search, and the planner can only estimate them by sampling.
 - **Inner product costs more per search than L2 and cosine.** It is not a true distance: on data with very different lengths, a healthy graph needs more distance computations per query (measured on 500,000 recommendation-like vectors at `ef` 64: 1.35 times as many, and half the queries per second), and building took 2.3 times as long.
 - **Very small `M` builds a sparse graph.** `M = 2` works but leaves about 10% of nodes unreachable in tests; use `M >= 8`.
-- **Kernels compare one pair of vectors at a time.** Batched query-vs-many kernels and matrix-multiplication-based flat search are possible future optimizations.
+- **Float kernels compare one pair of vectors at a time** (PQ4 codes are scanned 32 at a time). Batched query-vs-many kernels and matrix-multiplication-based flat search are possible future optimizations.
 - **On some older Intel CPUs, heavy AVX-512 use lowers the clock speed.** If the AVX2 version benchmarks faster on your machine, that is why.
 
 ## Roadmap
@@ -59,7 +59,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Product quantization
 - [x] An inverted file (IVF, and IVF-PQ) for `FlatIndex`
 - [x] A disk-based index, read-only (see the [plan](compression-and-index-types-plan.md))
-- [x] Health reports for every index type (step 1 of index upkeep)
+- [x] Health reports for every index of dense vectors (step 1 of index upkeep)
 - [x] Index upkeep: better repair under churn, incremental `upkeep()`, automatic `compact()` (step 2)
 - [x] Rebuilds while in use, with an atomic swap, retraining codecs and IVF lists (step 3)
 - [x] Durability: a write-ahead log with snapshots and crash recovery (`open_durable()`)
@@ -85,7 +85,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Benchmark results on SIFT1M and GloVe, published on the `benchmarks` branch (`real-datasets/`, from 2026-10-28)
 - [x] Collections: scanning every document, and exporting to a DataFrame (`scan()`, `documents()`, `to_pandas()`)
 - [x] Faceted search: counts by field over the top hits and the whole corpus, filtered counts, numeric ranges
-- [x] A command-line tool: `inspect`, `verify`, `health` and `export` for any file
+- [x] A command-line tool: `inspect`, `verify`, `health` and `export` for any file (`health` not for a sparse index)
 - [x] A first release on PyPI (v0.4.0), with a [changelog](../CHANGELOG.md) (from v0.4.1)
 - [x] LangChain and LlamaIndex vector stores
 - [ ] An ann-benchmarks adapter
@@ -96,7 +96,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Recommendations from example documents (`recommend`)
 - [x] Geo filters (`geo_radius`, `geo_box`) over two numeric fields, across the antimeridian
 - [x] Text analysis for BM25: the Snowball English stemmer, stop words, Unicode-aware tokens (opt-in, saved with a collection)
-- [x] Python: reranking hooks (cross-encoders), Arrow and Parquet import and export, importers from hnswlib files, FAISS and Chroma, an hnswlib-compatible module
+- [x] Python: reranking hooks (cross-encoders), Arrow and Parquet import and export, importers from hnswlib files, FAISS and Chroma, modules with the APIs of hnswlib, Faiss, Annoy, Voyager, USearch, ChromaDB and Qdrant
 - [x] A profiling review: quadratic bulk removals, insertions and filter compilation made linear or O(n log n); filters evaluated a column at a time; lighter hybrid fusion; a faster checksum (see [Performance](performance.md#profiling-review-complexity-and-hot-paths))
 - [x] Inner-product graphs that stay connected when lengths vary widely (neighbors chosen by angle, lists filled up)
 - [x] Group-by filling short groups from their members; searching among given IDs (`SearchOptions::among`)
@@ -107,7 +107,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Collections: a document's `add` and `upsert` decide the dense side's links alongside searches, as an `HnswIndex` does for its insertions
 - [x] `add_batch` in short exclusive steps: its vectors pending (invisible) until published together, its links decided between the steps
 - [ ] Bulk removals and maintenance (`upkeep`, `compact`, `reorder`) in short exclusive steps, so searches do not wait for them as a whole
-- [ ] A bulk-load mode for `add_batch` when nothing searches meanwhile: applying links is now sequential (about a fifth of the work, measured on one core), so on many cores a batch may take longer than the former fully parallel path
+- [ ] A bulk-load mode for `add_batch` when nothing searches meanwhile
 - [ ] Cheaper update planning: an update decided alongside searches costs 45% more in all than one done under the lock (its repair is simulated ahead), measured on collections
 - [x] Memory layout: vectors next to their links (`colocate_links`, opt-in: no faster on the machine measured)
 - [ ] Prefetching neighbors further ahead, for indexes larger than the cache

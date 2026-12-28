@@ -58,6 +58,10 @@ class SparseIndex {
 public:
     explicit SparseIndex(Schema schema = Schema::dynamic());
 
+    /// `v` as it is stored and searched: sorted by term, zeros dropped. Throws
+    /// std::invalid_argument if it is invalid (see add()).
+    static SparseVector normalized(const SparseVector& v);
+
     /// Throws std::invalid_argument for a duplicate ID, mismatched lengths,
     /// repeated terms, non-finite weights, or invalid metadata (the index is
     /// then unchanged).
@@ -87,8 +91,8 @@ public:
     /// options.deadline and options.cancel (best results so far) and
     /// options.stats; Strategy::ForceExact reads the posting lists in full, ForceGraph
     /// skips through them (Auto: whichever should be faster; the results are the same).
-    /// Other options do not apply. Throws std::invalid_argument
-    /// for an invalid query.
+    /// options.among and options.modifiers apply too; options.diversity throws
+    /// std::invalid_argument, as does an invalid query. Other options do not apply.
     std::vector<SearchResult> search(const SparseVector& query, std::size_t k, const SearchOptions& options = {}) const;
 
     /// Live documents containing `term` (for IDF weights, as Bm25 uses).
@@ -164,7 +168,6 @@ private:
     template <class Accept>
     std::optional<std::vector<SearchResult>> skip_search(const SparseVector& q, std::size_t k, const Accept& accept,
                                                          const SearchOptions& options, SearchStats& stats, std::size_t entries) const;
-    static SparseVector normalized(const SparseVector& v);  // sorted, zeros dropped; throws if invalid
     void insert_unlocked(std::uint64_t id, SparseVector v, const Metadata* metadata, bool keep_metadata);
     bool remove_unlocked(std::uint64_t id);
     void maybe_compact();
@@ -276,7 +279,7 @@ std::vector<HybridResult> hybrid_search(const DenseIndex& dense, std::span<const
     if (k == 0) return fuse({}, {}, 0, options);  // validates the options; nothing to search for
     // With modifiers, each side retrieves at least the pool they re-score: a boosted
     // document beyond a side's default depth could never be promoted otherwise.
-    const std::size_t depth = std::max<std::size_t>(std::max<std::size_t>(4 * k, 20),
+    const std::size_t depth = std::max<std::size_t>(default_pool(k),
                                                     options.modifiers && !options.modifiers->empty() ? options.modifiers->pool_for(k) : 0);
     SearchOptions d = options.dense_options, s = options.sparse_options;
     if (options.filter) {

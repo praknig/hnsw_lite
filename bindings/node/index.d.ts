@@ -221,7 +221,7 @@ interface Documents {
   setMetadataWhere(filter: Filter, metadata: Metadata): Promise<number>;
   count(filter?: Filter): Promise<number>;
   search(query: Query): Promise<DocumentHit[]>;
-  searchGroups(query: Query & { group_by: string; groups?: number; per_group?: number; max_candidates?: number }): Promise<{ value: any; hits: DocumentHit[] }[]>;
+  searchGroups(query: Omit<Query, 'k'> & { group_by: string; groups?: number; per_group?: number; max_candidates?: number }): Promise<{ value: any; hits: DocumentHit[] }[]>;
   recommend(query: QueryOptions & { positive: readonly Key[]; negative?: readonly Key[] }): Promise<DocumentHit[]>;
   facets(fields: string | readonly (string | { field: string; limit?: number; ranges?: number[]; distinct?: boolean })[], options?: { filter?: Filter; ids?: readonly Key[] }): Promise<Record<string, Facet>>;
   /** Every document that matches, by ascending ID, read a page (`limit`) at a time. */

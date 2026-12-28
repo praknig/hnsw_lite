@@ -410,7 +410,7 @@ TEST(persistence, p40_golden_files_load) {
 
 TEST(persistence, p41_identical_bytes_on_every_platform) {
     // Built from whole numbers, which every distance kernel sums exactly, so every
-    // CI platform must reproduce the committed version 1 files byte for byte.
+    // CI platform must reproduce the committed current-version files byte for byte.
     CHECK(save_bytes(*golden_hnsw()) == read_file(golden_path("golden_hnsw_v3.bin")));
     CHECK(save_bytes(*golden_flat()) == read_file(golden_path("golden_flat_v3.bin")));
     // SQ8 codes are part of the file: every CPU's encoding must match byte for byte.

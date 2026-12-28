@@ -17,7 +17,7 @@
  *   test_comprehensive --help               show this help
  *
  * Groups: layer1, layer2, helpers, flat, hnsw, robustness, deletion, concurrency,
- *         metadata, filter, planner, payload, batch, range, search_e2e, update, hardening, persistence, add_batch, bulk, records, control, codec, sq8, matryoshka, lean, review, codes_only, binary, pq, ivf, edges, vamana, disk, health, upkeep, rebuild, wal, durable, sparse, collection, maintenance, presets, acorn, reorder, scoring, features, half, facets, stress, e2e, metrics, mapped, layout, small_codes, tuning, multivector, named, tenants, observe, json, c_api, vector_files, server
+ *         metadata, filter, planner, payload, batch, range, search_e2e, update, hardening, persistence, add_batch, bulk, records, control, codec, sq8, matryoshka, lean, review, codes_only, binary, pq, ivf, edges, vamana, disk, health, upkeep, rebuild, wal, durable, sparse, collection, maintenance, presets, acorn, reorder, scoring, features, half, facets, stress, e2e, metrics, mapped, layout, small_codes, tuning, multivector, named, tenants, observe, json, c_api, vector_files, matrix, models, server
  *
  * How it works:
  *  - TEST(group, name) defines a test and registers it before main() runs.
@@ -141,8 +141,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--fail-fast") {
             fail_fast = true;
         } else if (arg == "--write-golden") {
-            // Rewrites the format version 1 golden files in tests/data. Only for a
-            // deliberate format change: the files guard compatibility.
+            // Rewrites golden files in tests/data. Only for a deliberate format
+            // change: the files guard compatibility.
             // Writes the current format version's files; older versions' files are
             // frozen and must never be rewritten.
             golden_hnsw()->save(golden_path("golden_hnsw_v3.bin"));
@@ -248,6 +248,7 @@ int main(int argc, char** argv) {
             current_group = t->group;
             std::printf("[%s]\n", current_group.c_str());
         }
+        std::fflush(stdout);  // into a file or pipe too: if this test hangs, the log shows how far the run got
         g_failures = 0;
         alloc_hook::disarm();
         std::string error, skip_reason;

@@ -97,13 +97,6 @@ struct Value {
     }
 };
 
-/**
- * @brief The metadata of one vector: field name -> value.
- *
- * Built fluently: Metadata().set("category", "news").set("year", 2024)
- *                           .set_tags("tags", {"ai", "chips"}).
- * unset(name) is used with set_metadata() to clear a field.
- */
 /// Dates as integers: milliseconds since 1970-01-01T00:00:00Z. Store them in Int
 /// fields (Metadata::set_date), filter them like any integer, and decay by them
 /// (RecencyDecay). parse_date accepts ISO 8601: "2024-05-17", "2024-05-17T09:30",
@@ -115,6 +108,13 @@ std::string format_date(std::int64_t ms);
 /// The current time in milliseconds since 1970 (UTC).
 std::int64_t now_ms();
 
+/**
+ * @brief The metadata of one vector: field name -> value.
+ *
+ * Built fluently: Metadata().set("category", "news").set("year", 2024)
+ *                           .set_tags("tags", {"ai", "chips"}).
+ * unset(name) is used with set_metadata() to clear a field.
+ */
 class Metadata {
 public:
     /// Sets a field; the type comes from the C++ type of `value` (see Value::from).
@@ -123,9 +123,9 @@ public:
         fields_[std::move(name)] = Value::from(std::forward<T>(value));
         return *this;
     }
-    /// Sets a tag-set field.
     /// A date (ISO 8601, see parse_date), stored as an Int: milliseconds since 1970.
     Metadata& set_date(std::string name, std::string_view iso) { return set(std::move(name), parse_date(iso)); }
+    /// Sets a tag-set field.
     Metadata& set_tags(std::string name, std::vector<std::string> tags) {
         fields_[std::move(name)] = Value::of_tags(std::move(tags));
         return *this;
@@ -254,7 +254,8 @@ public:
 
     /// Number of distinct strings stored (keywords and tags).
     std::size_t dictionary_size() const { return strings_.size(); }
-    /// Dictionary ID of a string, or nothing if no vector uses it.
+    /// Dictionary ID of a string, or nothing if it is not in the dictionary (one that no
+    /// vector uses any more may still be).
     std::optional<std::uint32_t> find_string(std::string_view s) const {
         auto it = string_ids_.find(std::string(s));
         if (it == string_ids_.end()) return std::nullopt;
@@ -262,10 +263,6 @@ public:
     }
     const std::string& string_at(std::uint32_t id) const { return strings_[id]; }
 
-    /// Checks `md` against the schema without changing anything. Throws
-    /// std::invalid_argument for an unknown field (strict mode), a type that
-    /// differs from the field's type, or a float that is NaN or infinite.
-    /// An integer value is accepted for a float field.
     /// Validates rows that will be written in this order: each as validate()
     /// does, and a field the schema does not have yet (dynamic schemas) must have
     /// the same type in every row, since the first row to use it creates it.
@@ -283,6 +280,10 @@ public:
         }
     }
 
+    /// Checks `md` against the schema without changing anything. Throws
+    /// std::invalid_argument for an unknown field (strict mode), a type that
+    /// differs from the field's type, or a float that is NaN or infinite.
+    /// An integer value is accepted for a float field.
     void validate(const Metadata& md) const {
         for (const auto& [name, value] : md.fields()) {
             if (name.empty()) throw std::invalid_argument("field name must not be empty");
@@ -649,7 +650,6 @@ private:
             for (std::uint32_t id : c.tags[s]) inc(id);
     }
 
-    /// Clears row `s` of column `c`, releasing its strings. Never throws.
     void rebuild_postings() noexcept {  // BulkRemoval's end: every deferred list, from the rows
         for (Column& c : cols_) {
             if (!c.postings_deferred) continue;
@@ -668,6 +668,7 @@ private:
             }
         }
     }
+    /// Clears row `s` of column `c`, releasing its strings. Never throws.
     void clear_row_counted(Column& c, NodeId s) noexcept {
         if (s >= c.rows() || !c.present[s]) return;
         auto dec = [&](std::uint32_t id) { if (--refs_[id] == 0) ++dead_strings_; };

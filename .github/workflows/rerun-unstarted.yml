@@ -1,0 +1,30 @@
+# Gives jobs that never got a machine another chance. GitHub's ARM Macs run short at
+# times: a job that gets none within about 15 minutes is cancelled without having run,
+# which leaves the run red with nothing wrong. Jobs that failed are never run again.
+name: Re-run jobs that never started
+
+on:
+  workflow_run:
+    workflows: [CI, Wheels]
+    types: [completed]
+
+permissions:
+  contents: read
+  checks: read    # the message that says why a job was cancelled
+  actions: write  # to run it again
+
+jobs:
+  rerun:
+    name: Re-run
+    if: github.event.workflow_run.conclusion != 'success' && github.event.workflow_run.run_attempt < 4
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v5  # master's script, never the pull request's
+
+      - name: Run them again
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAX_ATTEMPTS: "4"
+          RUN_ID: ${{ github.event.workflow_run.id }}
+        run: bash .github/scripts/rerun_unstarted.sh "$RUN_ID"

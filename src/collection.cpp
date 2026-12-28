@@ -15,7 +15,9 @@
 #include <sstream>
 #include <unordered_set>
 
+#include "index_format.h"
 #include "outer_lock.h"
+#include "prepared_vector.h"
 #include "serialize.h"
 #include "wal_ops.h"
 
@@ -151,7 +153,7 @@ Collection::Collection(CollectionOptions options)
     checkpoint_time_ = std::chrono::steady_clock::now().time_since_epoch().count();
     const MaintenancePolicy policy = options_.maintenance;
     options_.maintenance = MaintenancePolicy{};
-    set_maintenance(policy);  // validates it, and starts the background thread if asked
+    start_maintenance(policy);  // validates it, and starts the background thread if asked
 }
 
 Collection::~Collection() { stop_maintenance(); }  // before any member goes
@@ -552,15 +554,18 @@ std::size_t Collection::forget_tenants(std::vector<std::uint64_t>& known) {
     return n;
 }
 
-std::size_t Collection::remove_some(std::span<const std::uint64_t> ids, const std::string* only, const std::string_view* key) {
+std::size_t Collection::remove_some(std::span<const std::uint64_t> ids, const std::string* only, const std::string_view* key, const Filter* still) {
     const auto lock = write_lock(mutex_, this);
     check_changeable();
     const std::shared_ptr<Sides> mine = only ? find_sides(*only) : nullptr;
     if (only && !mine) return 0;
     std::vector<std::uint64_t> known;
+    std::optional<CompiledFilter> compiled;
+    if (still && !ids.empty()) compiled.emplace(*still, metadata_);
     for (const std::uint64_t id : ids) {
         const auto it = slot_of_.find(id);
         if (it == slot_of_.end() || (mine && &home(it->second) != mine.get())) continue;
+        if (compiled && !compiled->matches(it->second)) continue;  // GCOVR_EXCL_BR_LINE: changed meanwhile (a race between the two locks)
         if (key) {
             const auto v = metadata_.read(it->second).get(kKeyField);
             if (!v || v->s != *key) continue;  // another key's document: never removed by mistake
@@ -597,9 +602,10 @@ std::size_t Collection::remove_where(const Filter& filter) {
         const auto lock = read_lock(mutex_, this);
         for (const NodeId n : matching(filter)) ids.push_back(id_of_[n]);
     }
-    // Resolved and removed under one exclusive lock: a document added meanwhile
-    // that matches stays (as if it came after), one removed meanwhile is skipped.
-    return timed.items = remove_some(ids, nullptr);
+    // Resolved under a shared lock, removed under a later exclusive one: a document added meanwhile
+    // that matches stays (as if it came after), one removed meanwhile is skipped, and so is one
+    // changed meanwhile that matches no longer (checked again: an upsert or a renewed expiry wins).
+    return timed.items = remove_some(ids, nullptr, nullptr, &filter);
 }
 
 /// A document stays its tenant's: changing the field would leave it in the wrong indexes.
@@ -690,13 +696,16 @@ std::vector<FacetResult> Collection::facets(const std::vector<FacetRequest>& req
     return count_facets(metadata_, requests, live, all_live);
 }
 
-std::vector<FacetResult> Collection::facets_for(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests) const {
+std::vector<FacetResult> Collection::facets_for(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests) const { return count_these(ids, requests, nullptr); }
+
+std::vector<FacetResult> Collection::count_these(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests, const std::string* only) const {
     const auto lock = read_lock(mutex_, this);
     std::vector<NodeId> slots;
     std::unordered_set<std::uint64_t> seen;
+    const std::shared_ptr<Sides> mine = only ? find_sides(*only) : nullptr;
     for (const std::uint64_t id : ids)
         if (seen.insert(id).second)
-            if (const auto it = slot_of_.find(id); it != slot_of_.end() && !expired(it->second)) slots.push_back(it->second);
+            if (const auto it = slot_of_.find(id); it != slot_of_.end() && !expired(it->second) && (!only || &home(it->second) == mine.get())) slots.push_back(it->second);
     return count_facets(metadata_, requests, slots);
 }
 
@@ -797,6 +806,16 @@ void Collection::check_query(const CollectionQuery& q, const CollectionSearchOpt
         (void)field_index(name);
         if (!(weight >= 0) || !std::isfinite(weight)) throw std::invalid_argument("CollectionSearchOptions: weights must be finite and non-negative");
     }
+    // What the sides would refuse, refused before any is asked: an empty collection (or one
+    // without documents of that tenant) asks none.
+    if (use_vector) {
+        PreparedVector checked(stored_dim(options_.hnsw.quantization, options_.metric, options_.dim));
+        prepare_truncated(checked, q.vector, options_.dim, options_.metric);
+    }
+    if (use_sparse) (void)SparseIndex::normalized(q.sparse);
+    if (o.modifiers && !o.modifiers->empty()) o.modifiers->validate();
+    if (o.diversity && !(*o.diversity >= 0.0 && *o.diversity <= 1.0)) throw std::invalid_argument("CollectionSearchOptions::diversity must be in [0, 1]");
+    if (o.diversity && options_.dim == 0) throw std::invalid_argument("CollectionSearchOptions::diversity needs a dense side (the documents' vectors)");
     if (o.target_recall && !(*o.target_recall > 0 && *o.target_recall <= 1)) throw std::invalid_argument("CollectionSearchOptions::target_recall must be above 0 and at most 1");
 }
 
@@ -839,10 +858,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
     side.deadline = o.deadline;
     side.cancel = o.cancel;
     if (among) side.among = *among;  // every side scores only these documents, exactly
-    if (o.modifiers && !o.modifiers->empty()) o.modifiers->validate();
-    if (o.diversity && !(*o.diversity >= 0.0 && *o.diversity <= 1.0)) throw std::invalid_argument("CollectionSearchOptions::diversity must be in [0, 1]");
-    if (o.diversity && options_.dim == 0) throw std::invalid_argument("CollectionSearchOptions::diversity needs a dense side (the documents' vectors)");
-    const std::size_t depth = std::max<std::size_t>(o.candidates ? o.candidates : std::max<std::size_t>(4 * k, 20), o.modifiers && !o.modifiers->empty() ? o.modifiers->pool_for(k) : 0);
+    const std::size_t depth = std::max<std::size_t>(o.candidates ? o.candidates : default_pool(k), o.modifiers && !o.modifiers->empty() ? o.modifiers->pool_for(k) : 0);
     struct List {
         std::vector<SearchResult> results;
         double weight;
@@ -1265,24 +1281,7 @@ void Collection::save_unlocked(std::ostream& out) const {
 }
 
 void Collection::save(const std::string& path) const {
-    const std::string tmp = path + ".tmp";
-    {
-        std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot create " + tmp);
-        try {
-            save(out);
-        } catch (...) {  // GCOVR_EXCL_START: needs a stream failing mid-write
-            out.close();
-            std::remove(tmp.c_str());
-            throw;
-        }  // GCOVR_EXCL_STOP
-    }
-    std::error_code ec;
-    std::filesystem::rename(tmp, path, ec);
-    if (ec) {  // GCOVR_EXCL_START: a rename onto an existing file fails on some systems
-        std::filesystem::remove(path, ec);
-        std::filesystem::rename(tmp, path);
-    }  // GCOVR_EXCL_STOP
+    format::save_to_file(path, [&](std::ostream& out) { save(out); });  // several saves to one path at once: each is whole, the last one stays
 }
 
 std::unique_ptr<Collection> Collection::load(std::istream& in) {
@@ -1602,14 +1601,20 @@ std::string fmt(const char* f, double a, double b) {
 }  // namespace
 
 void Collection::set_maintenance(const MaintenancePolicy& policy) {
+    if (searching_here()) throw std::logic_error("set_maintenance: refused from inside a search of this collection");
+    (void)write_lock(mutex_, this);  // refused from inside any other search too, before anything stops
+    start_maintenance(policy);
+}
+
+void Collection::start_maintenance(const MaintenancePolicy& policy) {
     const auto non_negative = [](double x) { return std::isfinite(x) && x >= 0; };
     if (policy.interval.count() < 1 || policy.budget.count() < 0 || policy.checkpoint_age.count() < 0 || !non_negative(policy.health_check_churn) ||
         !non_negative(policy.upkeep_churn) || !non_negative(policy.rebuild_check_churn) || !non_negative(policy.rebuild_drift))
         throw std::invalid_argument("MaintenancePolicy: interval of at least 1 ms, and non-negative budget, age and thresholds required");
-    if (searching_here()) throw std::logic_error("set_maintenance: refused from inside a search of this collection");
     stop_maintenance();
     {
         const std::lock_guard<std::mutex> one(maintenance_mutex_);
+        const std::unique_lock<SharedMutex> lock(mutex_);  // options() reads it under this one
         options_.maintenance = policy;
     }
     if (policy.mode != Maintenance::Background) return;
@@ -1967,6 +1972,8 @@ std::vector<FacetResult> CollectionTenant::facets(const std::vector<FacetRequest
     if (filter) return c_->facets(requests, *filter && mine());
     return c_->facets(requests, mine());
 }
+
+std::vector<FacetResult> CollectionTenant::facets_for(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests) const { return c_->count_these(ids, requests, &name_); }
 
 std::vector<CollectionHit> CollectionTenant::search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options) const {
     return c_->search(query, k, within(options));
