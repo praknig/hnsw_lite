@@ -8,24 +8,10 @@
 #include <cmath>
 #include <stdexcept>
 
+#include "algorithms.h"
 #include "prepared_vector.h"
 
 namespace vecdb {
-
-namespace {
-
-/// SplitMix64: portable, so the same seed gives the same graph everywhere.
-struct Random {
-    std::uint64_t state;
-    std::uint64_t next() {
-        std::uint64_t z = (state += 0x9E3779B97F4A7C15ull);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    }
-};
-
-}  // namespace
 
 void validate(const VamanaParams& p) {
     if (p.R < 1) throw std::invalid_argument("VamanaParams::R must be at least 1");
@@ -55,7 +41,7 @@ VamanaGraph VamanaGraph::build(std::span<const float> vectors, std::size_t dim, 
     g.adjacency_.assign(n, {});
     g.mark_.assign(n, 0);
     const std::size_t R = std::min(params.R, n - 1);
-    Random rng{params.seed};
+    SplitMix64 rng(params.seed);
 
     // The medoid: the vector nearest to the mean.
     std::vector<double> mean(dim, 0.0);
@@ -81,7 +67,7 @@ VamanaGraph VamanaGraph::build(std::span<const float> vectors, std::size_t dim, 
             continue;
         }
         while (out.size() < R) {
-            const NodeId q = static_cast<NodeId>(rng.next() % n);
+            const NodeId q = static_cast<NodeId>(rng() % n);
             if (q != p && std::find(out.begin(), out.end(), q) == out.end()) out.push_back(q);
         }
     }
@@ -92,7 +78,7 @@ VamanaGraph VamanaGraph::build(std::span<const float> vectors, std::size_t dim, 
     for (NodeId i = 0; i < n; ++i) order[i] = i;
     std::vector<std::pair<float, NodeId>> beam;
     for (const float alpha : {1.0f, params.alpha}) {
-        for (std::size_t i = n - 1; i > 0; --i) std::swap(order[i], order[rng.next() % (i + 1)]);
+        for (std::size_t i = n - 1; i > 0; --i) std::swap(order[i], order[rng() % (i + 1)]);
         for (NodeId p : order) {
             const float* x = g.vectors_.get_padded(p).data();
             auto candidates = g.greedy(x, params.L, beam);
@@ -232,20 +218,11 @@ std::vector<std::pair<float, NodeId>> VamanaGraph::greedy(const float* query, st
 }
 
 std::vector<NodeId> VamanaGraph::robust_prune(NodeId p, std::vector<std::pair<float, NodeId>> candidates, float alpha) const {
-    // Equal distances (identical vectors) are ordered by a hash of (p, candidate),
-    // not by the candidate's number: otherwise every node would prefer the same
-    // lowest-numbered duplicates, which would become hubs while the others became
-    // unreachable. Deterministic, and different for every node.
-    auto tie = [p](NodeId q) {
-        std::uint64_t z = (std::uint64_t(p) << 32 | q) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    };
+    // Equal distances (identical vectors) in an order that differs for every node: see pair_hash.
     std::sort(candidates.begin(), candidates.end(), [&](const auto& a, const auto& b) {
         if (a.first != b.first) return a.first < b.first;
         if (a.second == b.second) return false;
-        return tie(a.second) < tie(b.second);
+        return pair_hash(p, a.second) < pair_hash(p, b.second);
     });
     candidates.erase(std::unique(candidates.begin(), candidates.end(),
                                  [](const auto& a, const auto& b) { return a.second == b.second; }),

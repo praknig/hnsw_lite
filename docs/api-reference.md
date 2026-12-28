@@ -9,6 +9,16 @@ Invalid input throws `std::invalid_argument`, `std::out_of_range` or `std::lengt
 
 This is a compact list. The [developer reference](developer-reference.md) explains each method and parameter in detail, with its errors and limits.
 
+## `algorithms.h`
+
+| Name | Description |
+|---|---|
+| `SplitMix64` | Random number generator with 64 bits of state, the same on every platform; `uniform()` gives a number in [0, 1) |
+| `mix_bits(z)`, `pair_hash(base, other)` | Its mixing function, and the hash of two nodes that orders equal distances when links are chosen |
+| `sample_first(nodes, take, seed)` | Makes the first `take` entries a random sample |
+| `sort_unique(v)` | Sorts, and drops repeats |
+| `keep_first(results, k, before)` | Keeps the first `k` in an order, sorted; `NearestFirst` and `BestScoreFirst` are the orders searches use |
+
 ## `common.h`
 
 | Name | Description |

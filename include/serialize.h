@@ -122,13 +122,17 @@ inline std::uint32_t crc32(std::uint32_t crc, const void* data, std::size_t n) n
     return crc32_hw(crc, data, n);
 }
 
+/// The unsigned integer as wide as T.
+template <class T>
+using BitsOf = std::conditional_t<sizeof(T) == 1, std::uint8_t,
+               std::conditional_t<sizeof(T) == 2, std::uint16_t,
+               std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>>>;
+
 /// An integer or floating-point value in little-endian byte order.
 template <class T>
 void to_little_endian(T value, unsigned char* out) {
     static_assert(std::is_arithmetic_v<T>);
-    using U = std::conditional_t<sizeof(T) == 1, std::uint8_t,
-              std::conditional_t<sizeof(T) == 2, std::uint16_t,
-              std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>>>;
+    using U = BitsOf<T>;
     U bits;
     std::memcpy(&bits, &value, sizeof(T));
     for (std::size_t i = 0; i < sizeof(T); ++i) out[i] = static_cast<unsigned char>(bits >> (8 * i));
@@ -137,9 +141,7 @@ void to_little_endian(T value, unsigned char* out) {
 template <class T>
 T from_little_endian(const unsigned char* in) {
     static_assert(std::is_arithmetic_v<T>);
-    using U = std::conditional_t<sizeof(T) == 1, std::uint8_t,
-              std::conditional_t<sizeof(T) == 2, std::uint16_t,
-              std::conditional_t<sizeof(T) == 4, std::uint32_t, std::uint64_t>>>;
+    using U = BitsOf<T>;
     U bits = 0;
     for (std::size_t i = 0; i < sizeof(T); ++i) bits = U(bits | U(U(in[i]) << (8 * i)));
     T value;
@@ -279,6 +281,21 @@ inline void write_header(std::ostream& out, IndexKind kind, std::uint32_t versio
     if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
 }
 
+/// What stands before a section's payload (its tag and length), and after it (its checksum).
+inline void write_section_head(std::ostream& out, std::uint32_t section_tag, std::uint64_t length) {
+    unsigned char head[12];
+    to_little_endian(section_tag, head);
+    to_little_endian(length, head + 4);
+    out.write(reinterpret_cast<const char*>(head), sizeof head);
+    if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+}
+inline void write_section_crc(std::ostream& out, std::uint32_t checksum) {
+    unsigned char crc[4];
+    to_little_endian(checksum, crc);
+    out.write(reinterpret_cast<const char*>(crc), sizeof crc);
+    if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+}
+
 /// Writes a section: on seekable streams (files and stringstreams), writes the
 /// payload in a single pass and patches the 8-byte length header via seekp();
 /// falls back to a two-pass count-then-write on non-seekable streams.
@@ -286,18 +303,11 @@ template <class Body>
 void write_section(std::ostream& out, std::uint32_t section_tag, Body&& body) {
     const std::ostream::pos_type start = out.tellp();
     if (start != std::ostream::pos_type(-1)) {
-        unsigned char head[12];
-        to_little_endian(section_tag, head);
-        to_little_endian(std::uint64_t{0}, head + 4);
-        out.write(reinterpret_cast<const char*>(head), sizeof head);
-        if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+        write_section_head(out, section_tag, 0);
         Writer w(&out);
         body(w);
         w.flush();
-        unsigned char crc[4];
-        to_little_endian(w.crc(), crc);
-        out.write(reinterpret_cast<const char*>(crc), sizeof crc);
-        if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+        write_section_crc(out, w.crc());
         const std::ostream::pos_type end = out.tellp();
         unsigned char len[8];
         to_little_endian(w.count(), len);
@@ -309,19 +319,12 @@ void write_section(std::ostream& out, std::uint32_t section_tag, Body&& body) {
     }
     Writer counter(nullptr);
     body(counter);
-    unsigned char head[12];
-    to_little_endian(section_tag, head);
-    to_little_endian(counter.count(), head + 4);
-    out.write(reinterpret_cast<const char*>(head), sizeof head);
-    if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+    write_section_head(out, section_tag, counter.count());
     Writer w(&out);
     body(w);
     w.flush();
     if (w.count() != counter.count()) throw std::logic_error("section length changed while writing");  // GCOVR_EXCL_BR_LINE: defensive
-    unsigned char crc[4];
-    to_little_endian(w.crc(), crc);
-    out.write(reinterpret_cast<const char*>(crc), sizeof crc);
-    if (!out) throw std::runtime_error("writing the index failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
+    write_section_crc(out, w.crc());
 }
 
 /**

@@ -4,7 +4,9 @@
  *        into memory) and mapped.cpp (files used in place). Internal.
  */
 #pragma once
+#include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -150,6 +152,23 @@ inline LoadedCodec read_codec(Reader& r, std::size_t dim, Metric metric, std::si
     }
     return c;
 }
+/// The section CODC, its settings completed by those that CONF holds (`conf`).
+inline LoadedCodec read_codec_section(Reader& r, std::size_t dim, Metric metric, std::size_t slots, const QuantizationParams& conf) {
+    r.begin_section(kCodec, "CODC");
+    LoadedCodec c = read_codec(r, dim, metric, slots);
+    c.params.truncate_to = conf.truncate_to;
+    c.params.keep_full_vectors = conf.keep_full_vectors;
+    c.params.originals = conf.originals;
+    r.end_section();
+    return c;
+}
+
+/// Without vector values there must be codes, and full vectors must not be claimed to be kept.
+inline void check_codes_only(bool values, const VectorCodec* codec, const QuantizationParams& q) {
+    if (!values && (!codec || !codec->trained() || q.keep_full_vectors))
+        throw FormatError("an index without vector values needs a trained codec and keep_full_vectors off");
+}
+
 inline constexpr std::uint32_t kEnd = persist::tag("END ");
 
 /// Largest dimension accepted from a file (16 million floats per vector).
@@ -197,6 +216,13 @@ inline void save_to_file(const std::string& path, Write&& write) {
         std::filesystem::remove(tmp, ignored);
         throw;
     }
+}
+
+/// The extension of `path`, in lower case: ".fvecs".
+inline std::string extension(const std::string& path) {
+    std::string e = std::filesystem::path(path).extension().string();
+    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return e;
 }
 
 inline std::ifstream open_for_reading(const std::string& path) {

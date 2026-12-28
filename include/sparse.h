@@ -168,6 +168,9 @@ private:
     template <class Accept>
     std::optional<std::vector<SearchResult>> skip_search(const SparseVector& q, std::size_t k, const Accept& accept,
                                                          const SearchOptions& options, SearchStats& stats, std::size_t entries) const;
+    /// update() and upsert(): `metadata` null keeps the old metadata.
+    bool update_row(std::uint64_t id, const SparseVector& vector, const Metadata* metadata);
+    bool upsert_row(std::uint64_t id, const SparseVector& vector, const Metadata* metadata);
     void insert_unlocked(std::uint64_t id, SparseVector v, const Metadata* metadata, bool keep_metadata);
     bool remove_unlocked(std::uint64_t id);
     void maybe_compact();

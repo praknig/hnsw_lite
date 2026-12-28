@@ -17,6 +17,7 @@
 #include <unordered_set>
 #include <vector>
 
+#include "algorithms.h"
 #include "distance.h"
 #include "facets.h"
 #include "filter.h"
@@ -34,26 +35,6 @@
 #include "visited_list.h"
 
 namespace vecdb {
-
-/**
- * @brief SplitMix64 (Steele, Lea and Flood, 2014): a small, fast random number
- *        generator whose entire state is one 64-bit number.
- *
- * Used for random levels. Its state is saved as plain bytes, so a saved index
- * continues identically on every platform. (The text form that C++ streams
- * write for std::mt19937_64 differs between standard libraries: a file saved
- * with libstdc++ could not be loaded with libc++.)
- */
-struct SplitMix64 {
-    std::uint64_t state;
-    explicit SplitMix64(std::uint64_t seed = 0) : state(seed) {}
-    std::uint64_t operator()() {
-        std::uint64_t z = (state += 0x9E3779B97F4A7C15ull);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    }
-};
 
 /**
  * @brief Settings that control HNSW graph quality, memory and speed.
@@ -790,6 +771,11 @@ private:
     std::vector<SearchResult> search_now(std::span<const float> query, std::size_t k, std::size_t ef, const SearchOptions& options) const;
     std::optional<InsertPlan> plan_insert(std::uint64_t id, std::span<const float> vector) const;
     bool plan_holds(const InsertPlan* plan, NodeId ignore, NodeId slot) const;
+    /// The live neighbors of `node` that exist on `level`: they are repaired when it goes.
+    std::vector<NodeId> live_neighbors(NodeId node, int level) const;
+    /// The links `n` chooses on `level` when `node` goes: from its own links plus `around`
+    /// (node's live neighbors), minus `node`, `n` itself, removed nodes and stale links.
+    std::vector<NodeId> rechosen_links(NodeId n, NodeId node, int level, const std::vector<NodeId>& around) const;
     void simulate_repair(NodeId node, std::vector<InsertPlan::Relink>& relinks) const;  // repair_neighbors, reading only
 
     /// add_batch's work; the caller holds the write lock. `metadata` is an array
@@ -824,6 +810,8 @@ private:
                          const std::vector<MetadataStore::WriteUndo>& undo) noexcept;
 
     /// update() and upsert(): `metadata` null keeps the old metadata.
+    bool update_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata);
+    bool upsert_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata, const InsertPlan* plan);
     bool replace(std::uint64_t id, std::span<const float> vector, const Metadata* metadata, const InsertPlan* plan = nullptr);  // caller holds the write lock
     /// The caller holds the write lock. `prepared`: `vector` is a stored vector of
     /// this index (indexed_dim() values, already normalized), copied exactly; for

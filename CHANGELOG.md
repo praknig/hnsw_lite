@@ -116,6 +116,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Internal
 
+- Code that stood in several places is now in shared functions (`algorithms.h`, and helpers of the files concerned). Files, logs and results are byte for byte the same.
 - The nightly emulated Haswell suite runs in four shards, so a slow machine no longer exceeds its time limit.
 - The stress benchmark checks recall at `ef` 256, and the race tests name each test before it runs, so a crash identifies it.
 

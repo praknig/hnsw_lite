@@ -578,45 +578,31 @@ void FlatIndex::add_batch_unlocked(std::span<const std::uint64_t> ids, std::span
     maybe_train_lists();
 }
 
-bool FlatIndex::update(std::uint64_t id, std::span<const float> vector) {
+bool FlatIndex::update(std::uint64_t id, std::span<const float> vector) { return update_row(id, vector, nullptr); }
+bool FlatIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) { return update_row(id, vector, &metadata); }
+bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector) { return upsert_row(id, vector, nullptr); }
+bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) { return upsert_row(id, vector, &metadata); }
+
+bool FlatIndex::update_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata) {
     detail::Timed timed(observed_, "update");
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, metadata); }));
+    return replace(id, vector, metadata) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
-bool FlatIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
-    detail::Timed timed(observed_, "update");
-    const auto guard = lock_.write("update");
-    // No existence check first: invalid input is rejected even for an unknown ID
-    // (an unknown ID is logged, and replays as a no-op).
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-}
-
-bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector) {
+bool FlatIndex::upsert_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata) {
     detail::Timed timed(observed_, "upsert");
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
     const bool exists = ids_.find(id).has_value();  // logged as what it does: an update or an add
+    const Metadata none;
+    const Metadata& given = metadata ? *metadata : none;
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+        return exists ? walop::encode_update(id, vector, metadata) : walop::encode_add(id, vector, given);
     }));
-    if (replace(id, vector, nullptr)) return false;
-    add_unlocked(id, vector, {});
-    return true;
-}
-
-bool FlatIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
-    detail::Timed timed(observed_, "upsert");
-    const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
-    const bool exists = ids_.find(id).has_value();
-    const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, &metadata) : walop::encode_add(id, vector, metadata);
-    }));
-    if (replace(id, vector, &metadata)) return false;
-    add_unlocked(id, vector, metadata);
+    if (replace(id, vector, metadata)) return false;
+    add_unlocked(id, vector, given);
     return true;
 }
 

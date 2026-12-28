@@ -642,12 +642,6 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
     std::vector<float> decoded(dim), other(dim), table;
     const float alpha = params.index.graph.alpha;
     auto code_of = [&](std::size_t i) { return codes.data() + i * pq.code_size(); };
-    auto tie = [](NodeId i, NodeId q) {  // equal distances: by a hash of the pair, not by node number
-        std::uint64_t z = (std::uint64_t(i) << 32 | q) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    };
     // 4a. Merge, in ID order, into an adjacency table (R numbers per vector,
     // held in memory like the PQ codes): each vector's lists from its partitions,
     // joined and, beyond R, pruned again with distances from the PQ codes.
@@ -662,8 +656,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
             for (std::size_t s = 0; s < r.degree; ++s) nbs.push_back(load_le<std::uint32_t>(&b[4 * s]));
             r.advance();
         }
-        std::sort(nbs.begin(), nbs.end());
-        nbs.erase(std::unique(nbs.begin(), nbs.end()), nbs.end());
+        sort_unique(nbs);
         std::erase(nbs, i);
         if (nbs.size() > R) {
             ++st.merged_and_pruned;
@@ -676,7 +669,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
             // copy prefer the same lowest-numbered ones (found by dk37).
             std::sort(c.begin(), c.end(), [&](const auto& x, const auto& y) {
                 if (x.first != y.first) return x.first < y.first;
-                return tie(i, x.second) < tie(i, y.second);
+                return pair_hash(i, x.second) < pair_hash(i, y.second);
             });
             std::vector<NodeId> kept;
             std::vector<bool> dropped(c.size(), false);

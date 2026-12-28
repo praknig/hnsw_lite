@@ -248,9 +248,6 @@ RebuildStats MultiVectorIndex::rebuild(const RebuildOptions& rebuild_options, co
 std::vector<SearchResult> MultiVectorIndex::compare(std::span<const float> query, std::span<const std::size_t> rows, std::size_t k,
                                                     SearchStats& stats, const SearchOptions& options) const {
     const std::size_t nq = query.size() / dim();
-    const auto closer = [](const SearchResult& a, const SearchResult& b) {
-        return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
-    };
     std::vector<SearchResult> found;
     std::vector<std::uint64_t> tokens;
     std::vector<std::size_t> first;  // where each document's vectors start in `tokens`
@@ -282,14 +279,12 @@ std::vector<SearchResult> MultiVectorIndex::compare(std::span<const float> query
             found.push_back({rows_[rows[r]].id, static_cast<float>(std::clamp(sum, -kMax, kMax))});
         }
         if (found.size() > 4 * std::min(k, found.size() / 2 + 1) + 1024) {  // keep only what can matter
-            std::nth_element(found.begin(), found.begin() + std::ptrdiff_t(k), found.end(), closer);
+            std::nth_element(found.begin(), found.begin() + std::ptrdiff_t(k), found.end(), NearestFirst());
             found.resize(k);
         }
         from = to;
     }
-    const std::size_t n = std::min(k, found.size());
-    std::partial_sort(found.begin(), found.begin() + std::ptrdiff_t(n), found.end(), closer);
-    found.resize(n);
+    keep_first(found, k, NearestFirst());
     return found;
 }
 
@@ -323,8 +318,7 @@ std::vector<SearchResult> MultiVectorIndex::search_now(std::span<const float> qu
     if (options.among) {
         for (const std::uint64_t id : *options.among)
             if (const auto it = row_of_.find(id); it != row_of_.end()) rows.push_back(it->second);
-        std::sort(rows.begin(), rows.end());
-        rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+        sort_unique(rows);
         std::erase_if(rows, [&](std::size_t r) { return !wanted(r); });
         return compare(query, rows, k, stats, options);
     }

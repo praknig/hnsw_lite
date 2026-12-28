@@ -85,12 +85,16 @@ void write_meta(const std::string& dir, Kind kind, std::uint64_t identity) {
     write_durably(dir, join(dir, "DURABLE"), [&](std::ostream& out) { out.write(reinterpret_cast<const char*>(m), sizeof m); });
 }
 
-std::uint64_t read_meta(const std::string& dir, Kind kind) {
+/// Reads the file DURABLE of `dir` into `m`; false if it is missing or damaged.
+bool read_meta_bytes(const std::string& dir, unsigned char (&m)[32]) {
     std::ifstream in(join(dir, "DURABLE"), std::ios::binary);
+    return in.read(reinterpret_cast<char*>(m), sizeof m) && std::memcmp(m, kMetaMagic, 8) == 0 &&
+           persist::from_little_endian<std::uint32_t>(m + 28) == persist::crc32(0, m, 28);
+}
+
+std::uint64_t read_meta(const std::string& dir, Kind kind) {
     unsigned char m[32];
-    if (!in.read(reinterpret_cast<char*>(m), sizeof m) || std::memcmp(m, kMetaMagic, 8) != 0 ||
-        persist::from_little_endian<std::uint32_t>(m + 28) != persist::crc32(0, m, 28))
-        throw FormatError("not a durable index directory (DURABLE damaged): " + dir);
+    if (!read_meta_bytes(dir, m)) throw FormatError("not a durable index directory (DURABLE damaged): " + dir);
     if (persist::from_little_endian<std::uint32_t>(m + 8) != kind)
         throw std::invalid_argument("durable directory holds another kind of index: " + dir);
     return persist::from_little_endian<std::uint64_t>(m + 16);
@@ -232,6 +236,40 @@ std::uint64_t checkpoint_dir(detail::DurableState& d, ChangeLog& log, Save&& sav
     return lsn;
 }
 
+/// Hands the directory to the opened index, whose members `log` and `durable` are: its log
+/// is flushed in the background from now on.
+template <class Index>
+void start_flushing(Opened<Index>& o, ChangeLog& log, std::shared_ptr<detail::DurableState>& durable) {
+    durable = std::move(o.state);
+    durable->start([&log] { log.flush(); });
+}
+
+/// The last steps of open_durable(): the index opened, ready for use.
+template <class Index>
+std::unique_ptr<Index> started(Opened<Index>& o, IndexLock& lock, ChangeLog& log, std::shared_ptr<detail::DurableState>& durable,
+                               const DurableOptions& options) {
+    {
+        const auto guard = lock.write("open_durable");
+        log.set_sync_each(options.durability == Durability::Synced);
+        log.attach(std::move(*o.log));
+    }
+    start_flushing(o, log, durable);
+    if (o.dropped) (void)o.index->checkpoint();  // never replay the dropped record again
+    return std::move(o.index);
+}
+
+/// checkpoint() of an index. `no_changes` returns the lock that excludes changes (and a
+/// batch midway) until the snapshot is written.
+template <class Guard, class Save>
+std::uint64_t checkpoint_index(const std::shared_ptr<detail::DurableState>& durable, detail::Observed& observed, ChangeLog& log,
+                               Guard&& no_changes, Save&& save) {
+    if (!durable) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
+    detail::Timed timed(observed, "checkpoint");
+    const std::lock_guard<std::mutex> one(durable->checkpoint_mutex);
+    const auto guard = no_changes();
+    return checkpoint_dir(*durable, log, save);
+}
+
 }  // namespace
 
 // ---------------------------------------------------------------- HnswIndex
@@ -244,20 +282,11 @@ std::unique_ptr<HnswIndex> HnswIndex::open_durable(const std::string& dir, std::
     if (o.index->dim() != dim || o.index->metric() != metric)
         throw std::invalid_argument("open_durable: the directory holds an index of another dimension or metric");
     if (params.colocate_links) o.index->colocate_links(true);  // memory layout: not stored, the caller's choice
-    o.index->log_.set_sync_each(options.durability == Durability::Synced);
-    o.index->attach_log(std::move(*o.log));
-    o.index->durable_ = std::move(o.state);
-    o.index->durable_->start([raw = o.index.get()] { raw->log_.flush(); });
-    if (o.dropped) (void)o.index->checkpoint();  // never replay the dropped record again
-    return std::move(o.index);
+    return started(o, o.index->lock_, o.index->log_, o.index->durable_, options);
 }
 
 std::uint64_t HnswIndex::checkpoint() {
-    if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
-    detail::Timed timed(observed_, "checkpoint");
-    const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
-    const auto guard = lock_.settled_read();  // no change (nor a batch midway) until the snapshot is written
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+    return checkpoint_index(durable_, observed_, log_, [&] { return lock_.settled_read(); }, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 // ---------------------------------------------------------------- FlatIndex
@@ -270,20 +299,11 @@ std::unique_ptr<FlatIndex> FlatIndex::open_durable(const std::string& dir, std::
         [](const std::string& path) { return FlatIndex::load(path); }, options, stats);
     if (o.index->dim() != dim || o.index->metric() != metric)
         throw std::invalid_argument("open_durable: the directory holds an index of another dimension or metric");
-    o.index->log_.set_sync_each(options.durability == Durability::Synced);
-    o.index->attach_log(std::move(*o.log));
-    o.index->durable_ = std::move(o.state);
-    o.index->durable_->start([raw = o.index.get()] { raw->log_.flush(); });
-    if (o.dropped) (void)o.index->checkpoint();  // never replay the dropped record again
-    return std::move(o.index);
+    return started(o, o.index->lock_, o.index->log_, o.index->durable_, options);
 }
 
 std::uint64_t FlatIndex::checkpoint() {
-    if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
-    detail::Timed timed(observed_, "checkpoint");
-    const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
-    const auto guard = lock_.read();
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+    return checkpoint_index(durable_, observed_, log_, [&] { return lock_.read(); }, [&](std::ostream& out) { save_unlocked(out, {}); });  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 // ---------------------------------------------------------------- SparseIndex
@@ -293,23 +313,11 @@ std::unique_ptr<SparseIndex> SparseIndex::open_durable(const std::string& dir, S
     Opened<SparseIndex> o = open_dir<SparseIndex>(
         dir, kSparse, [&] { return std::make_unique<SparseIndex>(std::move(schema)); },
         [](const std::string& path) { return SparseIndex::load(path); }, options, stats);
-    {
-        const auto guard = o.index->lock_.write("open_durable");
-        o.index->log_.set_sync_each(options.durability == Durability::Synced);
-        o.index->log_.attach(std::move(*o.log));
-    }
-    o.index->durable_ = std::move(o.state);
-    o.index->durable_->start([raw = o.index.get()] { raw->log_.flush(); });
-    if (o.dropped) (void)o.index->checkpoint();  // never replay the dropped record again
-    return std::move(o.index);
+    return started(o, o.index->lock_, o.index->log_, o.index->durable_, options);
 }
 
 std::uint64_t SparseIndex::checkpoint() {
-    if (!durable_) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
-    detail::Timed timed(observed_, "checkpoint");
-    const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
-    const auto guard = lock_.read();
-    return checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out); });
+    return checkpoint_index(durable_, observed_, log_, [&] { return lock_.read(); }, [&](std::ostream& out) { save_unlocked(out); });
 }
 
 // ---------------------------------------------------------------- Collection
@@ -358,8 +366,7 @@ std::unique_ptr<Collection> Collection::open(const std::string& dir, CollectionO
     o.index->check_runtime(wanted.ttl, wanted.string_ids);  // a stored strict schema must have the reserved fields
     o.index->log_.set_sync_each(durability.durability == Durability::Synced);
     o.index->log_.attach(std::move(*o.log));
-    o.index->durable_ = std::move(o.state);
-    o.index->durable_->start([raw = o.index.get()] { raw->log_.flush(); });
+    start_flushing(o, o.index->log_, o.index->durable_);
     o.index->checkpoint_lsn_ = st->snapshot_lsn;
     if (o.dropped) (void)o.index->checkpoint();  // never replay the dropped record again
     if (wanted.ttl.enabled != stored.ttl.enabled || wanted.ttl.default_ms != stored.ttl.default_ms || wanted.string_ids != stored.string_ids)
@@ -423,11 +430,8 @@ StoredInfo identify_file(const std::string& path) {
 
 StoredInfo identify(const std::string& path) {
     if (!fs::is_directory(path)) return identify_file(path);
-    std::ifstream in(join(path, "DURABLE"), std::ios::binary);
     unsigned char m[32];
-    if (!in.read(reinterpret_cast<char*>(m), sizeof m) || std::memcmp(m, kMetaMagic, 8) != 0 ||
-        persist::from_little_endian<std::uint32_t>(m + 28) != persist::crc32(0, m, 28))
-        throw FormatError("not an hnsw-lite durable directory (no valid DURABLE file): " + path);
+    if (!read_meta_bytes(path, m)) throw FormatError("not an hnsw-lite durable directory (no valid DURABLE file): " + path);
     StoredInfo info;
     info.durable = true;
     switch (persist::from_little_endian<std::uint32_t>(m + 8)) {

@@ -554,10 +554,7 @@ int main(int argc, char** argv) {
         std::size_t limit = 0, recall = 100;
         for (std::size_t i = 2; i < args.size(); ++i) {
             const std::string& a = args[i];
-            auto next = [&]() -> const std::string& {
-                if (i + 1 >= args.size()) throw Usage(a + " needs a value");
-                return args[++i];
-            };
+            const auto next = [&]() -> const std::string& { return value_after(args, i); };
             if (cmd == "export" && a == "--format") format = next();
             else if (cmd == "export" && a == "--output") output = next();
             else if (cmd == "export" && a == "--no-vectors") vectors = false;

@@ -61,6 +61,11 @@ Loaded load(const std::string& path, bool in_place = false);
 std::size_t export_all(const Loaded& l, std::ostream& out, bool csv, bool vectors, std::size_t limit);
 
 std::string with_commas(std::uint64_t n);
+/// The value after the option args[i], which moves on to it; Usage if there is none.
+inline const std::string& value_after(const std::vector<std::string>& args, std::size_t& i) {
+    if (i + 1 >= args.size()) throw Usage(args[i] + " needs a value");
+    return args[++i];
+}
 /// A whole number given to the option `name`; Usage if it is not one.
 std::size_t count_arg(const std::string& name, const std::string& value);
 

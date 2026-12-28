@@ -19,6 +19,7 @@
 #include <span>
 #include <vector>
 
+#include "algorithms.h"
 #include "common.h"
 #include "payload_index.h"
 
@@ -87,10 +88,8 @@ struct Value {
             case FieldType::Keyword: return lhs.s == rhs.s;
             default: {
                 auto x = lhs.tags, y = rhs.tags;
-                std::sort(x.begin(), x.end());
-                x.erase(std::unique(x.begin(), x.end()), x.end());
-                std::sort(y.begin(), y.end());
-                y.erase(std::unique(y.begin(), y.end()), y.end());
+                sort_unique(x);
+                sort_unique(y);
                 return x == y;
             }
         }

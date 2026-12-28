@@ -39,18 +39,12 @@ public:
         if (node_count > kBitsetThreshold) {
             const std::size_t words = (node_count + 63) >> 6;
             if (bits_.size() < words) bits_.resize(words, 0);
-            std::uint64_t* const b = bits_.data();
-            const std::uint32_t* const d = dirty_.data();
-            for (std::size_t i = 0; i < dirty_len_; ++i) b[d[i]] = 0;
-            dirty_len_ = 0;
+            clear_dirty();
             use_bitset_ = true;
             return;
         }
         if (use_bitset_) {
-            std::uint64_t* const b = bits_.data();
-            const std::uint32_t* const d = dirty_.data();
-            for (std::size_t i = 0; i < dirty_len_; ++i) b[d[i]] = 0;
-            dirty_len_ = 0;
+            clear_dirty();
             use_bitset_ = false;
         }
         if (marks_.size() < node_count) marks_.resize(node_count, 0);
@@ -134,6 +128,14 @@ public:
     void set_epoch_for_testing(std::uint32_t epoch) { epoch_ = static_cast<std::uint8_t>(epoch); }
 
 private:
+    /// Clears the bits the last search set: only the words it touched.
+    void clear_dirty() {
+        std::uint64_t* const b = bits_.data();
+        const std::uint32_t* const d = dirty_.data();
+        for (std::size_t i = 0; i < dirty_len_; ++i) b[d[i]] = 0;
+        dirty_len_ = 0;
+    }
+
     std::vector<std::uint8_t> marks_;
     std::vector<std::uint64_t> bits_;
     std::vector<std::uint32_t> dirty_;

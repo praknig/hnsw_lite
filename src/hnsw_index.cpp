@@ -841,15 +841,7 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
 std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<Candidate>& sorted,
                                                 std::size_t max, const float* base_vector) const {
     // Equal distances (identical vectors) in an order that differs for every base
-    // node, a hash of the pair, not by node number: otherwise every copy would
-    // prefer the same lowest-numbered copies (hubs) and leave the rest unreachable.
-    // Most candidate lists have no ties, and then nothing is reordered.
-    auto tie = [base](NodeId q) {
-        std::uint64_t z = (std::uint64_t(base) << 32 | q) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    };
+    // node (see pair_hash): otherwise duplicates would become unreachable. Most candidate lists have no ties, and then nothing is reordered.
     bool ties = false;
     for (std::size_t i = 1; i < sorted.size() && !ties; ++i) ties = sorted[i].distance == sorted[i - 1].distance;
     std::vector<Candidate> reordered;
@@ -860,7 +852,7 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
         // go unreported (found by md50). The order is total, so sort is deterministic.
         std::sort(reordered.begin(), reordered.end(), [&](const Candidate& a, const Candidate& b) {
             if (a.distance != b.distance) return a.distance < b.distance;
-            const std::uint64_t ta = tie(a.id), tb = tie(b.id);
+            const std::uint64_t ta = pair_hash(base, a.id), tb = pair_hash(base, b.id);
             return ta != tb ? ta < tb : a.id < b.id;
         });
     }
@@ -1689,37 +1681,45 @@ bool HnswIndex::plan_holds(const InsertPlan* plan, NodeId ignore, NodeId slot) c
     });
 }
 
+std::vector<NodeId> HnswIndex::live_neighbors(NodeId node, int level) const {
+    const GraphStorage& graph = storage_.graph();
+    std::vector<NodeId> around;
+    for (NodeId nb : graph.links(node, level)) {
+        if (nb == kEmpty) break;
+        // Coverage: nb == node is impossible (lists never contain self-links).
+        if (nb != node && !storage_.ids().is_deleted(nb) && graph.level(nb) >= level) around.push_back(nb);  // GCOVR_EXCL_BR_LINE
+    }
+    return around;
+}
+
+std::vector<NodeId> HnswIndex::rechosen_links(NodeId n, NodeId node, int level, const std::vector<NodeId>& around) const {
+    const GraphStorage& graph = storage_.graph();
+    const IdMap& ids = storage_.ids();
+    std::vector<Candidate> options;
+    auto consider = [&](NodeId c) {
+        if (c == n || c == node || ids.is_deleted(c) || graph.level(c) < level) return;
+        options.push_back({distance_between(n, c), c});
+    };
+    for (NodeId c : graph.links(n, level)) {
+        if (c == kEmpty) break;
+        consider(c);
+    }
+    for (NodeId c : around) consider(c);
+    sort_unique_nodes(options);
+    return select_neighbors(n, options, level == 0 ? graph.M0() : graph.M());
+}
+
 void HnswIndex::simulate_repair(NodeId node, std::vector<InsertPlan::Relink>& relinks) const {
     // repair_neighbors as it would run now, writing nothing: what it reads, and so every
     // distance it computes (recorded by the caller), on the graph as it is. The real repair
     // then finds them recorded, but for pairs with the new version, which it computes.
     const GraphStorage& graph = storage_.graph();
-    const IdMap& ids = storage_.ids();
     for (int l = 0; l <= graph.level(node); ++l) {
-        std::vector<NodeId> around;
-        for (NodeId nb : graph.links(node, l)) {
-            if (nb == kEmpty) break;
-            if (nb != node && !ids.is_deleted(nb) && graph.level(nb) >= l) around.push_back(nb);  // GCOVR_EXCL_BR_LINE: as repair_neighbors
-        }
-        const std::size_t capacity = l == 0 ? graph.M0() : graph.M();
+        const std::vector<NodeId> around = live_neighbors(node, l);
         for (NodeId n : around) {
-            std::vector<Candidate> options;
-            auto consider = [&](NodeId c) {
-                if (c == n || c == node || ids.is_deleted(c) || graph.level(c) < l) return;
-                options.push_back({distance_between(n, c), c});
-            };
-            for (NodeId c : graph.links(n, l)) {
-                if (c == kEmpty) break;
-                consider(c);
-            }
-            for (NodeId c : around) consider(c);
-            std::sort(options.begin(), options.end());
-            options.erase(std::unique(options.begin(), options.end(),
-                                      [](const Candidate& a, const Candidate& b) { return a.id == b.id; }),
-                          options.end());
             const auto list = graph.links(n, l);
             relinks.push_back({l, n, std::vector<NodeId>(list.begin(), list.begin() + std::ptrdiff_t(GraphStorage::count(list))),
-                               select_neighbors(n, options, capacity)});
+                               rechosen_links(n, node, l, around)});
         }
         for (NodeId x : around)
             for (NodeId n : around)
@@ -1735,15 +1735,8 @@ void HnswIndex::repair_neighbors(NodeId node, const std::vector<InsertPlan::Reli
     // over), the new version now (taken). The same entry, another node: decided again.
     std::size_t next = 0;
     GraphStorage& graph = storage_.graph();
-    const IdMap& ids = storage_.ids();
     for (int l = 0; l <= graph.level(node); ++l) {
-        // The removed node's live neighbors on this level.
-        std::vector<NodeId> around;
-        for (NodeId nb : graph.links(node, l)) {
-            if (nb == kEmpty) break;
-            // Coverage: nb == node is impossible (lists never contain self-links).
-            if (nb != node && !ids.is_deleted(nb) && graph.level(nb) >= l) around.push_back(nb);  // GCOVR_EXCL_BR_LINE
-        }
+        const std::vector<NodeId> around = live_neighbors(node, l);
         const std::size_t capacity = l == 0 ? graph.M0() : graph.M();
         const auto own = graph.links(node, l);
         const bool level_holds = std::find(own.begin(), own.end(), fresh) == own.end();
@@ -1758,23 +1751,7 @@ void HnswIndex::repair_neighbors(NodeId node, const std::vector<InsertPlan::Reli
                     continue;
                 }
             }
-            // Options: n's own links plus the removed node's neighbors, minus the
-            // removed node, n itself, removed nodes and stale links.
-            std::vector<Candidate> options;
-            auto consider = [&](NodeId c) {
-                if (c == n || c == node || ids.is_deleted(c) || graph.level(c) < l) return;
-                options.push_back({distance_between(n, c), c});
-            };
-            for (NodeId c : graph.links(n, l)) {
-                if (c == kEmpty) break;
-                consider(c);
-            }
-            for (NodeId c : around) consider(c);
-            std::sort(options.begin(), options.end());
-            options.erase(std::unique(options.begin(), options.end(),
-                                      [](const Candidate& a, const Candidate& b) { return a.id == b.id; }),
-                          options.end());
-            graph.set_links(n, l, select_neighbors(n, options, capacity));
+            graph.set_links(n, l, rechosen_links(n, node, l, around));
         }
         // Each former neighbor lost an incoming link (the removed node's), and the
         // diversity rule above can leave one with none from this group: under
@@ -1850,24 +1827,17 @@ bool HnswIndex::remove(std::uint64_t id) {
     return true;
 }
 
-bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) {
-    detail::Timed timed(observed_, "update");
-    const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
-    const auto guard = lock_.write("update");
-    // No existence check first: invalid input is rejected even for an unknown ID
-    // (an unknown ID is logged, and replays as a no-op).
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-}
+bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) { return update_row(id, vector, nullptr); }
+bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) { return update_row(id, vector, &metadata); }
 
-bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+bool HnswIndex::update_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata) {
     detail::Timed timed(observed_, "update");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, metadata); }));
+    return replace(id, vector, metadata, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector) { return upsert(id, vector, plan_upsert(id, vector)); }
@@ -1884,26 +1854,25 @@ bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Up
     detail::Timed timed(observed_, "upsert");
     // Another index's plan, or another ID's, is not this insertion's: done directly then.
     const InsertPlan* const plan = prepared.owner_ == this && prepared.id_ == id && prepared.plan_ ? &*prepared.plan_ : nullptr;
-    const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
-    const bool exists = storage_.ids().find(id).has_value();  // logged as what it does: an update or an add
-    const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-    }));
-    if (replace(id, vector, nullptr, plan)) return false;
-    add_unlocked(id, vector, {}, false, plan);
-    return true;
+    return upsert_row(id, vector, nullptr, plan);
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
     detail::Timed timed(observed_, "upsert");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
+    return upsert_row(id, vector, &metadata, plan ? &*plan : nullptr);
+}
+
+bool HnswIndex::upsert_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata, const InsertPlan* plan) {
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
-    const bool exists = storage_.ids().find(id).has_value();
+    const bool exists = storage_.ids().find(id).has_value();  // logged as what it does: an update or an add
+    const Metadata none;
+    const Metadata& given = metadata ? *metadata : none;
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, &metadata) : walop::encode_add(id, vector, metadata);
+        return exists ? walop::encode_update(id, vector, metadata) : walop::encode_add(id, vector, given);
     }));
-    if (replace(id, vector, &metadata, plan ? &*plan : nullptr)) return false;
-    add_unlocked(id, vector, metadata, false, plan ? &*plan : nullptr);
+    if (replace(id, vector, metadata, plan)) return false;
+    add_unlocked(id, vector, given, false, plan);
     return true;
 }
 
@@ -2192,8 +2161,7 @@ std::size_t HnswIndex::remove_batch(std::span<const std::uint64_t> ids) {
     slots.reserve(ids.size());
     for (std::uint64_t id : ids)
         if (const auto node = storage_.ids().find(id)) slots.push_back(*node);  // unknown IDs are skipped
-    std::sort(slots.begin(), slots.end());
-    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());  // repeated IDs count once
+    sort_unique(slots);  // repeated IDs count once
     return timed.items = remove_slots(slots);
 }
 
@@ -2351,8 +2319,7 @@ void HnswIndex::restrict_to(const SearchOptions& options, std::vector<NodeId>& r
     rows.reserve(options.among->size());
     for (const std::uint64_t id : *options.among)
         if (const auto slot = storage_.ids().find(id)) rows.push_back(*slot);
-    std::sort(rows.begin(), rows.end());
-    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    sort_unique(rows);
     eligible.rows = &rows;
 }
 

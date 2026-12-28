@@ -11,23 +11,12 @@
 #include <limits>
 #include <stdexcept>
 
+#include "algorithms.h"
 #include "thread_pool.h"
 
 namespace vecdb {
 
 namespace {
-
-/// SplitMix64: portable, so the same seed gives the same choices everywhere.
-struct Random {
-    std::uint64_t state;
-    std::uint64_t next() {
-        std::uint64_t z = (state += 0x9E3779B97F4A7C15ull);
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    }
-    double uniform() { return double(next() >> 11) * 0x1.0p-53; }  // [0, 1)
-};
 
 /// Squared L2 distance, accumulated in double in a fixed order.
 double squared_distance(const float* a, const float* b, std::size_t dim) {
@@ -76,9 +65,9 @@ KMeansResult kmeans(std::span<const float> data, std::size_t dim, const KMeansPa
 
     // 1. k-means++ seeding: each new centroid is a point drawn with probability
     //    proportional to its squared distance from the nearest centroid so far.
-    Random rng{params.seed};
+    SplitMix64 rng(params.seed);
     std::vector<double> nearest(n);
-    std::size_t first = static_cast<std::size_t>(rng.next() % n);
+    std::size_t first = static_cast<std::size_t>(rng() % n);
     std::copy(point(first), point(first) + dim, centroid(0));
     for (std::size_t i = 0; i < n; ++i) nearest[i] = squared_distance(point(i), centroid(0), dim);
     for (std::size_t c = 1; c < k; ++c) {

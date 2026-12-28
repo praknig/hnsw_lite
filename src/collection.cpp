@@ -886,13 +886,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
             if (scope.size() == 1) l.results = std::move(results);
             else l.results.insert(l.results.end(), results.begin(), results.end());
         }
-        if (scope.size() > 1) {
-            const std::size_t n = std::min(depth, l.results.size());
-            std::partial_sort(l.results.begin(), l.results.begin() + static_cast<std::ptrdiff_t>(n), l.results.end(), [](const SearchResult& a, const SearchResult& b) {
-                return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
-            });
-            l.results.resize(n);
-        }
+        if (scope.size() > 1) keep_first(l.results, depth, NearestFirst());
         lists.push_back(std::move(l));
     };
     const auto graph = [&](const HnswIndex& index, const std::vector<float>& query, SearchOptions& so) {
@@ -956,9 +950,8 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         }
     }
     const std::size_t n = std::min(k, fused.size());
-    const auto better = [](const Fused& a, const Fused& b) { return a.score > b.score || (a.score == b.score && a.id < b.id); };
     if (o.diversity) {  // opt-in: maximal marginal relevance over every fused candidate
-        std::sort(fused.begin(), fused.end(), better);
+        std::sort(fused.begin(), fused.end(), BestScoreFirst());
         std::vector<double> relevance(fused.size());
         std::vector<std::optional<std::vector<float>>> vectors(fused.size());
         for (std::size_t i = 0; i < fused.size(); ++i) {
@@ -971,8 +964,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         for (const std::size_t i : order) chosen.push_back(fused[i]);
         fused.swap(chosen);
     } else {
-        std::partial_sort(fused.begin(), fused.begin() + static_cast<std::ptrdiff_t>(n), fused.end(), better);
-        fused.resize(n);
+        keep_first(fused, k, BestScoreFirst());
     }
     std::vector<CollectionHit> out(fused.size());
     for (std::size_t i = 0; i < fused.size(); ++i) {
@@ -1498,11 +1490,7 @@ std::size_t Collection::remove_expired() {
 std::uint64_t Collection::id_of(std::string_view key) {
     std::uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a, then a SplitMix64 finish to spread the bits
     for (const char c : key) h = (h ^ static_cast<unsigned char>(c)) * 0x100000001b3ull;
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ull;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebull;
-    return h ^ (h >> 31);
+    return mix_bits(h);
 }
 
 std::uint64_t Collection::keyed_id(std::string_view key, const Runtime& rt) const {

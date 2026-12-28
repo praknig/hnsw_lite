@@ -138,6 +138,7 @@ hnsw-lite/
 │   └── example_batch_range.cpp # Batch and range search
 ├── include/                    # Public headers (namespace vecdb)
 │   ├── common.h                # Layer 1: NodeId, kEmpty, kAlign, kMaxDim, round_up, small helpers
+│   ├── algorithms.h            # Portable random numbers, samples, sorted lists without repeats, best k results
 │   ├── aligned_block.h         # Layer 1: AlignedBlock, one aligned memory block
 │   ├── buffer.h                # Layer 1: Buffer, a growing array that can also point into a mapped file
 │   ├── arena.h                 # Layer 1: Arena, bump allocator

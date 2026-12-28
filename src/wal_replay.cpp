@@ -14,6 +14,11 @@ namespace vecdb {
 
 namespace {
 
+void refuse_with_log(IndexLock& lock, const ChangeLog& log) {
+    const auto guard = lock.read();
+    if (log.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
+}
+
 /// Replays records: skips aborted operations, and calls apply(op) for the others,
 /// which succeeded when they were made, so they must again. Only the final operation
 /// may fail (a stop can have left it unfinished): then it is dropped and this returns
@@ -95,10 +100,7 @@ std::optional<WalWriter> HnswIndex::detach_log() {
 }
 
 bool HnswIndex::replay(std::span<const WalRecord> records) {
-    {
-        const auto guard = lock_.read();
-        if (log_.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
-    }
+    refuse_with_log(lock_, log_);
     return replay_records(*this, records, [&](const walop::Op& op) {
         switch (op.type) {
             case walop::kCompact: (void)compact(); return true;
@@ -126,10 +128,7 @@ std::optional<WalWriter> FlatIndex::detach_log() {
 }
 
 bool FlatIndex::replay(std::span<const WalRecord> records) {
-    {
-        const auto guard = lock_.read();
-        if (log_.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
-    }
+    refuse_with_log(lock_, log_);
     return replay_records(*this, records, [&](const walop::Op& op) {
         if (op.type != walop::kTrainLists) return false;
         train_lists();
@@ -140,10 +139,7 @@ bool FlatIndex::replay(std::span<const WalRecord> records) {
 // ---------------------------------------------------------------- SparseIndex
 
 bool SparseIndex::replay(std::span<const WalRecord> records) {
-    {
-        const auto guard = lock_.read();
-        if (log_.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
-    }
+    refuse_with_log(lock_, log_);
     return replay_loop(records, [&](const walop::Op& op) {
         switch (op.type) {
             case walop::kSparseWrite: {
