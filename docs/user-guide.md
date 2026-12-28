@@ -538,7 +538,7 @@ auto capped = hnsw.search_range(query, 0.2f, /*max_results=*/100);     // at mos
 
 ```bash
 hnsw-lite inspect index.idx            # kind, format version, size, vectors, settings, metadata fields
-hnsw-lite verify  data.db/             # load (or recover) with every check: "OK", or exit status 1
+hnsw-lite verify  data.db/             # load (or recover) with every check, each node of a disk index included: "OK", or exit status 1
 hnsw-lite health  index.idx --recall-sample 200
 hnsw-lite export  docs.db/ --format csv --output docs.csv   # or JSON Lines; --limit N, --no-vectors
 hnsw-lite compact index.idx smaller.idx          # rebuilt without what was removed; or --in-place

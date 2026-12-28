@@ -87,6 +87,27 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 - **A durable directory whose creation was refused or interrupted could not be opened again** ("no snapshot in ... can be read"), for example after a first `open_durable()` with invalid settings. `DURABLE` is now written last, so the next attempt starts again. A directory left this way by an earlier version holds nothing but `DURABLE` and `LOCK`: delete it.
 - **`checkpoint()` could return without healing a failed log,** if the log failed on its first change after a checkpoint or creation; every later change was still refused. New: `WalWriter::restart()`.
 
+- **Several threads saving to one path could leave no file.** `Collection`, `SparseIndex` and `MultiVectorIndex` shared one temporary file name, so saves broke each other's files. Each now writes its own, as `HnswIndex` and `FlatIndex` did. A save to a full disk says so instead of "iostream error".
+- **A `FlatIndex` with PQ4 and a chosen `pq_subspaces` could not be loaded after `rebuild()`** ("codes have the wrong size"), from a file or a snapshot, and `health()` compared its codes with ones of another size.
+- **Search options are obeyed or refused, never ignored.** `FlatIndex::search_batch` and `search_range` ignored `SearchOptions::among`, and so could return IDs the caller had left out; batches, range searches and `DiskIndex` ignored `modifiers` and `diversity`; range searches, and batches over inverted lists, ignored `target_recall`. They now throw `std::invalid_argument`.
+- **`remove_where()` and `remove_expired()` could remove a document that another thread had just changed** so that it no longer matched (or had just renewed).
+- **`FlatIndex::search_batch` could hang** if a predicate changed the index, with a codec or inverted lists and several threads. It throws `std::logic_error`, as everywhere else. So does a predicate that changes another collection, with which two threads could have waited for each other for ever.
+- **Planner settings are all saved.** `acorn_below`, `acorn_ef_multiplier`, `fallback_factor`, `correlation_below` and `seeds` came back as their defaults from files, snapshots and logs. Files without changes to them are byte for byte as before.
+- **An empty collection checks queries:** a vector of the wrong length, a NaN or an invalid `diversity` was accepted until the first document was stored.
+- `k` above a quarter of the largest `size_t` returned 20 results where candidates are re-scored or fused; it returns all.
+- `hnsw-lite verify` reads every node of a disk index (`DiskIndex::verify()`), and no longer says OK when only a search would have found the damage. `DiskIndex::build` refuses sizes that `open` would refuse.
+- Two servers can no longer start on one empty data directory.
+- JSON `facets` with `ids` accepts `tenant`, as documented (`CollectionTenant::facets_for`), and the OpenAPI description of `recommend` lists only the options it takes.
+- `Collection::options()` read the maintenance policy while `set_maintenance()` wrote it (a data race).
+- **Python: `usearch.Index.view()` checks the file.** A damaged one gave wrong results or crashed Python.
+- **Python: dates given to an index's `upsert`, `update` and `set_metadata`** as `datetime64[ns]` were stored as nanoseconds. Every index method now takes dates, missing values and dict filters as `add()` and `search()` do.
+- **Python: Arrow and Parquet exports kept no metadata field named `key`, `expires_at` or `sparse`** if the collection had no column of that name.
+- `bench_baseline --files` ignored the metric and every argument after it.
+
+### Security
+
+- The vcpkg port checks the SHA-512 digest of the release it downloads.
+
 ## 0.4.1 (2026-12-23)
 
 ### Fixed

@@ -217,9 +217,9 @@ Rules, checked **before anything changes** (a violation throws `std::invalid_arg
 
 **Limitations:**
 - Changes run **one at a time** (searches run in parallel with each other, and wait for the running change).
-- `remove_where` finds the matches first and removes them under a separate exclusive lock: a matching document added in between stays, as if added afterwards.
+- `remove_where` finds the matches first and removes them under a separate exclusive lock: a matching document added in between stays, as if added afterwards, and so does one changed in between that no longer matches.
 - If restoring after an out-of-memory failure *also* fails (a second failure in the same change), the sides may disagree; the collection then refuses further changes (`std::runtime_error`) until reopened. This needs two allocation failures in one change.
-- Calling a change from inside a search's predicate on the same collection throws `std::logic_error`.
+- Calling a change from inside a search's predicate, on this collection or any other object, throws `std::logic_error`.
 
 ### 2.6 Reading documents
 
@@ -367,7 +367,7 @@ struct CollectionHit {
 Each hit says **which sides found it**, at what rank, and with what raw distance or score, so you can explain or re-rank results. Ties in `score` are broken by smaller ID.
 
 **Limitations:**
-- Searching an empty collection, or with `k = 0`, returns no hits.
+- Searching an empty collection, or with `k = 0`, returns no hits. The query and the options are checked all the same.
 - Text queries use the same BM25 tokenizer as documents. By default it takes lowercase runs of letters and digits, with **no stemming** ("apples" does not match "apple") and no stop-word removal; `CollectionOptions::bm25.stem`, `stop_words` and `unicode` (opt-in, fixed at creation) add English stemming, stop-word removal and Unicode-aware tokens. For other languages or analysis, tokenize your way and use the sparse side.
 - The dense side is approximate (HNSW): a document can occasionally be missed. Raise `ef` for better recall.
 
@@ -694,8 +694,8 @@ struct SearchOptions {
 | `stats` | If set, filled with what the search did (`SearchStats`, below). |
 | `range_expand_outside` | Range searches only: how many hops the search may take through vectors *outside* the radius to reach more of the region (more finds more, at more cost). |
 | `deadline`, `cancel` | Stop when the moment passes, or when another thread sets the flag: the search returns the best results found so far (sorted and valid, possibly incomplete) and sets `stats->stopped_early`. Checked every few dozen steps. |
-| `modifiers` | Opt-in re-scoring by metadata (below). |
-| `diversity` | Opt-in MMR over a candidate pool of max(4k, 20) (or the modifiers' `pool`), dense indexes only (`SparseIndex` throws `std::invalid_argument`): as for [collections](#27-searching). Results then carry `score` (their relevance, or the modified score). |
+| `modifiers` | Opt-in re-scoring by metadata (below), in `search` and `search_by_id` of the dense indexes in memory and in `SparseIndex::search`. Batches, range searches and `DiskIndex` throw `std::invalid_argument`. |
+| `diversity` | Opt-in MMR over a candidate pool of max(4k, 20) (or the modifiers' `pool`), dense indexes in memory only, `search` and `search_by_id` (`SparseIndex`, `DiskIndex`, batches and range searches throw `std::invalid_argument`): as for [collections](#27-searching). Results then carry `score` (their relevance, or the modified score). |
 
 **How filtered searches are planned.** A filter that matches few vectors would make a graph search walk through many non-matching ones. So the planner estimates how many vectors match (exactly, from a [payload index](#46-searching), or from a sample of `sample_size` vectors) and:
 
@@ -759,7 +759,7 @@ Other searches:
 | `std::vector<FacetResult> facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter = std::nullopt) const` | **Faceted counts**: per request, how many vectors hold each value of a field, over every vector or those matching `filter` (see *Faceted search* below). |
 | `std::vector<FacetResult> facets_for(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests) const` | The same over the vectors with these IDs, such as a search's top hits (unknown IDs skipped, repeats counted once). |
 | `Schema schema() const`, `std::vector<std::string> payload_indexes() const` | The metadata schema in force (its fields so far, for a dynamic schema), and the fields with a payload index. |
-| `void set_planner_params(const PlannerParams& p)`, `PlannerParams planner_params() const` | The index's default planner settings. Of these, `save` and the log keep only `max_exact_matches`, `max_exact_fraction`, `sample_size` and `max_ef_multiplier`: set the others again after loading or reopening. |
+| `void set_planner_params(const PlannerParams& p)`, `PlannerParams planner_params() const` | The index's default planner settings: saved with the index, and kept by the log. (A file in which `acorn_below`, `acorn_ef_multiplier`, `fallback_factor`, `correlation_below` or `seeds` differs from its default cannot be read by version 0.4.1 or older; other files can.) |
 | `void distances(queries, ids, out) const` | The distance of each query to each of the vectors stored under `ids`: `out[q * ids.size() + i]`. Throws `std::invalid_argument` for an unknown ID or an `out` of another size. |
 
 **Score modifiers (opt-in): re-ranking by metadata.** `SearchOptions::modifiers` (also in `HybridOptions` and `CollectionSearchOptions`) re-scores the results by metadata, in C++, with no callback per node:
@@ -977,7 +977,7 @@ A search ranks candidates by PQ distance in memory, reads the best unread ones f
 
 `BlockFile` is the positional file reader underneath (`read(offset, buffer, n)`, `size()`), safe from many threads at once; `set_simulated_latency(std::chrono::microseconds)` delays every read, for tests and benchmarks (the same as `DiskOpenOptions::simulated_latency`).
 
-Other methods: `search_batch(queries, k, params, threads = 0, options)`; `search_by_id(id, k, params, options, include_self = false)`; `contains`, `get_vector`, `get`, `scan` (records read from disk on demand); `health(options)` (reads every node once; churn is always 0); `size`, `dim`, `metric`, `max_degree`, `medoid`, `id_of(node)`, `node_of(id)`, `codec()`, `metadata()`, `read_node(node)` (one node as stored, for tools).
+Other methods: `search_batch(queries, k, params, threads = 0, options)`; `search_by_id(id, k, params, options, include_self = false)`; `contains`, `get_vector`, `get`, `scan` (records read from disk on demand); `health(options)` (reads every node once; churn is always 0); `verify()` (reads every node, and throws `FormatError` if one is damaged: opening checks only what is held in memory); `size`, `dim`, `metric`, `max_degree`, `medoid`, `id_of(node)`, `node_of(id)`, `codec()`, `metadata()`, `read_node(node)` (one node as stored, for tools).
 
 **Limitations:**
 - **Read-only.** No adds, updates or removals: build again.
@@ -1682,6 +1682,7 @@ class CollectionTenant {
     std::size_t count_where(const Filter& filter) const;
     CollectionPage scan(const CollectionScanOptions& options = {}) const;
     std::vector<FacetResult> facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter = std::nullopt) const;
+    std::vector<FacetResult> facets_for(std::span<const std::uint64_t> ids, const std::vector<FacetRequest>& requests) const;
     std::vector<CollectionHit> search(const CollectionQuery& query, std::size_t k, const CollectionSearchOptions& options = {}) const;
     std::vector<CollectionGroup> search_groups(const CollectionQuery& query, const GroupBy& group_by, const CollectionSearchOptions& options = {}) const;
     std::vector<CollectionHit> recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options = {}) const;
@@ -2400,6 +2401,7 @@ class DiskIndex {
     std::optional<Record> get(std::uint64_t id) const;
     Page scan(const ScanOptions& options = {}) const;
     HealthReport health(const HealthOptions& options = {}) const;
+    void verify() const;
     std::uint64_t blocks_read() const;
     void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {});
 };
@@ -2445,6 +2447,7 @@ struct SparseRecord {
 ```cpp
 class SparseIndex {
     explicit SparseIndex(Schema schema = Schema::dynamic());
+    static SparseVector normalized(const SparseVector& v);
     void add(std::uint64_t id, const SparseVector& vector, const Metadata& metadata = {});
     bool remove(std::uint64_t id);
     std::size_t remove_batch(std::span<const std::uint64_t> ids);

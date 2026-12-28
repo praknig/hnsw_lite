@@ -400,7 +400,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `CollectionHit` | `id`, `key`, `score`, `base_score`, `vector_rank`, `text_rank`, `sparse_rank`, `vector_distance`, `text_score`, `sparse_score`, `vectors`, `metadata`, `text` |
 | `Collection::scan(options)` → `CollectionPage { documents, next }` | Every document, a page at a time in ascending ID order, optionally filtered; `CollectionScanOptions { filter, limit, after, with_vectors, with_text, with_metadata }` |
 | `CollectionOptions::vectors`, `VectorField { name, dim, metric, multi, hnsw }`; `Document::vectors`, `CollectionQuery::vectors`, `CollectionSearchOptions::vector_weights`, `CollectionHit::vectors` | Named vectors |
-| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has most of the collection's operations (not `remove_batch`, `set_metadata_where`, `facets_for`, or `set_metadata` by key), on one tenant's documents, and `clear()` |
+| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has most of the collection's operations (not `remove_batch`, `set_metadata_where`, or `set_metadata` by key), on one tenant's documents, and `clear()` |
 | `rebuild(options)` | Every graph built again, text and sparse sides compacted, while searches and changes continue |
 | `vector_index(field, tenant)`, `multivector_index(field, tenant)` | Read-only access to named vectors' indexes |
 

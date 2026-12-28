@@ -64,7 +64,7 @@ With Visual Studio, programs are placed in `build\Release\`.
 
 ### What a successful run looks like
 
-CTest runs the tests as 84 entries: 80 for `test_comprehensive` (one per group, the heaviest in shards), and one each for the C interface, the command-line tool, the adversarial and the race tests. Each of the 80 runs one group, or one shard of a heavy group, so its log starts with a line such as `16 of 1135 tests selected`: that entry's share, not tests left out. Together the 80 run all 1,135 tests; `test_comprehensive` on its own runs them all in one process.
+CTest runs the tests as 86 entries: 82 for `test_comprehensive` (one per group, the heaviest in shards), and one each for the C interface, the command-line tool, the adversarial and the race tests. Each of the 82 runs one group, or one shard of a heavy group, so its log starts with a line such as `16 of 1161 tests selected`: that entry's share, not tests left out. Together the 82 run all 1,161 tests; `test_comprehensive` on its own runs them all in one process.
 
 ```
 100% tests passed, 0 tests failed out of 84
@@ -73,7 +73,7 @@ CTest runs the tests as 84 entries: 80 for `test_comprehensive` (one per group, 
 The same tests can be run directly, which shows each test by name. See [Testing](testing.md) for everything the test runner can do.
 
 ```bash
-./build/test_comprehensive                   # all 1,135 tests
+./build/test_comprehensive                   # all 1,161 tests
 ./build/test_comprehensive --group filter    # one group
 ./build/test_comprehensive --list            # every test name
 ```
@@ -163,7 +163,7 @@ The repository holds a vcpkg port in `ports/`, used as an overlay port:
 vcpkg install hnsw-lite --overlay-ports=path/to/hnsw_lite/ports
 ```
 
-then the same `find_package(hnsw_lite CONFIG REQUIRED)` with vcpkg's toolchain file. It builds a static library; it downloads the release tag named by `ports/hnsw-lite/vcpkg.json`'s version (until that release's `SHA512` is filled in in `portfile.cmake`, vcpkg stops and reports the value to put there). To build an unreleased checkout instead, set `HNSW_LITE_SOURCE_DIR` to it and add `VCPKG_KEEP_ENV_VARS=HNSW_LITE_SOURCE_DIR`.
+then the same `find_package(hnsw_lite CONFIG REQUIRED)` with vcpkg's toolchain file. It builds a static library; it downloads the release tag named by `ports/hnsw-lite/vcpkg.json`'s version, and refuses an archive that differs from the `SHA512` in `portfile.cmake`. To build an unreleased checkout instead, set `HNSW_LITE_SOURCE_DIR` to it and add `VCPKG_KEEP_ENV_VARS=HNSW_LITE_SOURCE_DIR`.
 
 ### Option 5: Conan
 

@@ -150,7 +150,7 @@ hits = col.search(text="how do I reset my password", k=10, rerank=model, rerank_
 
 ## Dates and score modifiers
 
-Dates are stored as milliseconds since 1970 (UTC). In a collection's metadata, in `add()` of the index classes and in dict filters, `datetime`, `date`, pandas `Timestamp` and NumPy `datetime64` values convert automatically (naive datetimes are taken as UTC); `hl.to_ms(x)` converts explicitly (for `hl.Filter` functions), and `hl.parse_date`, `hl.format_date` and `hl.now_ms` are there too. With an index's `upsert`, `update` and `set_metadata`, call `hl.to_ms()` yourself:
+Dates are stored as milliseconds since 1970 (UTC). In metadata and in dict filters, of collections and of the index classes, `datetime`, `date`, pandas `Timestamp` and NumPy `datetime64` values convert automatically (naive datetimes are taken as UTC); `hl.to_ms(x)` converts explicitly (for `hl.Filter` functions), and `hl.parse_date`, `hl.format_date` and `hl.now_ms` are there too:
 
 ```python
 docs.upsert(1, vector=v, metadata={"published": datetime.date(2024, 5, 17)})
@@ -398,7 +398,7 @@ Where the results are not the same as the real library's:
 
 ## Arrow, Parquet and importers
 
-**Arrow and Parquet** (needs `pyarrow`). A collection exports to Arrow in the columns `to_pandas()` uses: `id`, `key` and `expires_at` when used, `vector` as a fixed-size list of float32, `sparse` as a struct of `indices` and `values`, `vectors` for named vectors, `text`, then one column per metadata field (renamed `metadata_<name>` on a clash), with one schema derived from the collection's field types:
+**Arrow and Parquet** (needs `pyarrow`). A collection exports to Arrow in the columns `to_pandas()` uses: `id`, `key` and `expires_at` when used, `vector` as a fixed-size list of float32, `sparse` as a struct of `indices` and `values`, `vectors` for named vectors, `text`, then one column per metadata field (`metadata_<name>` for a field named as one of these columns, whether the collection has that column or not; `upsert_arrow()` takes the prefix off again), with one schema derived from the collection's field types:
 
 ```python
 table = col.to_arrow()                       # a pyarrow.Table
@@ -440,7 +440,7 @@ f = F.eq("lang", "en") & (F.ge("year", 2020) | F.has_tag("tags", "featured")) & 
 | `Filter.geo_box(lat_field, lon_field, south, west, north, east)` | inside a box, edges included; west > east crosses the antimeridian |
 | `a & b`, `a \| b`, `~a` | and, or, not (Python's `and`, `or` and `not` cannot be overloaded: use the operators) |
 
-Every collection method that takes a filter, and `search()` and `facets()` of the index classes, take a **dict** too (for the other index methods, wrap it: `hl.as_filter({...})`); all of its entries must hold:
+Every method that takes a filter, of collections and of the index classes, takes a **dict** too; all of its entries must hold:
 
 | Dict | Matches |
 |---|---|
@@ -536,6 +536,6 @@ The `Wheels` workflow (`.github/workflows/wheels.yml`) builds and tests every wh
    ```
 
 3. The workflow builds the 20 wheels (CPython 3.9 to 3.13 on four platforms) and the source distribution, tests each wheel in a clean environment, checks that the tag matches `__version__` (refusing to publish otherwise), checks the files with `twine`, and uploads them.
-4. In `ports/hnsw-lite/portfile.cmake`, set `SHA512` to the new tag's archive: with `SHA512 0`, `vcpkg install hnsw-lite --overlay-ports=ports` stops and prints the right value.
+4. In `ports/hnsw-lite/portfile.cmake`, set `SHA512` to the digest of the new tag's archive: `curl -L https://github.com/praknig/hnsw_lite/archive/v<version>.tar.gz | sha512sum`. vcpkg refuses an archive with another digest, so a tag must not move afterwards.
 
 PyPI never accepts the same version twice: a mistake is fixed by releasing the next version.

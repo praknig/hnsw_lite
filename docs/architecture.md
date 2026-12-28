@@ -227,7 +227,7 @@ hnsw-lite/
 ├── bindings/                   # Rust, Go and Node.js, on the C interface
 ├── tests/
 │   ├── data/                   # Golden files of format versions 1 to 3 (flat, HNSW, IVF, codecs), for compatibility; the vocabulary the English stemmer is checked against
-│   ├── comprehensive/          # All 1,135 tests, one file per group, with a built-in runner (test_main.cpp)
+│   ├── comprehensive/          # All 1,161 tests, one file per group, with a built-in runner (test_main.cpp)
 │   ├── test_adversarial.cpp    # Tries to break it: absurd sizes, leaks, unbounded growth
 │   ├── test_races.cpp          # Threads deliberately colliding on every kind of operation
 │   ├── test_c_abi.c            # The C interface, used from C
@@ -466,7 +466,7 @@ A failure in steps 1 to 3 abandons the new version like a failed insert, restori
 
 | Section | Flat | HNSW |
 |---|---|---|
-| `CONF` | Dimension, metric; version 3: truncation, keep-full-vectors and vector-values flags | Dimension, metric, `M`, `ef_construction`, seed, graph repair, the planner's `max_exact_matches`, `max_exact_fraction`, `sample_size` and `max_ef_multiplier` (the other planner settings are not saved: set them again after loading); version 3: the same three |
+| `CONF` | Dimension, metric; version 3: truncation, keep-full-vectors and vector-values flags | Dimension, metric, `M`, `ef_construction`, seed, graph repair, the planner's `max_exact_matches`, `max_exact_fraction`, `sample_size` and `max_ef_multiplier`; version 3: the same three, then the planner's other five settings if one of them differs from its default |
 | `NODE` | Each vector with its user ID; the vector as given when kept (cosine since version 2, truncation in version 3); no vector values with codes only (version 3) | Each slot, live or removed: user ID, removed flag, level, vector (none with codes only), the vector as given when kept, then the links on each level |
 | `CODC` (version 3) | Quantization settings; when trained, the codec's state and every slot's code; the number of PQ parts last | The same |
 | `IVFL` (version 3) | Inverted-file settings; when trained, the centroids and each row's list | |
