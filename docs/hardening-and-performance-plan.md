@@ -2,7 +2,7 @@
 
 > **Status: hardening completed; performance items partly open.** The open items are tracked in the [features](feature-catalog.md#open-features). Kept as a record of the design decisions.
 
-This plan combines two pieces of work that depend on each other: closing the edge cases a design review found, and making search and build faster. It sets out what will be done, in which order, and how each step is proven. Nothing here is implemented yet.
+This plan combines two pieces of work that depend on each other: closing the edge cases a design review found, and making search and build faster. It sets out what will be done, in which order, and how each step is proven.
 
 Related documents: the [core capabilities plan](core-capabilities-plan.md) (persistence and concurrency, which this plan schedules), [Performance and tuning](performance.md) (current benchmarks) and [Testing](testing.md).
 
@@ -179,11 +179,11 @@ Decisions applied: **D1** (levels identical on every platform; a fixed-answer te
 
 | Phase | Status |
 |---|---|
-| 0. Measure | **Baseline done here** on generated data (see [Performance and tuning](performance.md#baseline-for-performance-work-phase-0)); real datasets still to run on a quiet machine |
+| 0. Measure | **Baseline done here** on generated data (see [Performance and tuning](performance.md#baseline-for-performance-work-phase-0)); real datasets since published on the `benchmarks` branch |
 | 1. Harden | **Done** (see Phase 1 results) |
-| 2. Quick wins | Not started |
+| 2. Quick wins | **Done** (prefetching, thread-local buffers, smaller visited marks, unchecked accessors) |
 | 3. Concurrency stage A (one lock) | **Done** (see [Thread safety](architecture.md#thread-safety)) |
-| 4. Layout decision | SQ8 part **done** (decision D4; see the [compression and index types plan](compression-and-index-types-plan.md)); node layout not started |
-| 5. Persistence | **Done** (file format version 1, now version 3; see [Architecture and design](architecture.md#saving-and-loading)) |
+| 4. Layout decision | SQ8 part **done** (decision D4; see the [compression and index types plan](compression-and-index-types-plan.md)); node layout **done** as an option (`colocate_links`) |
+| 5. Persistence | **Done** (file format version 1, now version 3, and 4 for mapped files; see [Architecture and design](architecture.md#saving-and-loading)) |
 | 6. Parallel build | **Done** (`add_batch`; see [Parallel building](architecture.md#parallel-building-add_batch)) |
-| 7. Filtered and Flat speed | Not started |
+| 7. Filtered and Flat speed | **Partly done:** posting lists and kept lists of a filter's matches; open: one flat query on several threads |

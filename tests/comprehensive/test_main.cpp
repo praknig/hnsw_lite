@@ -141,8 +141,8 @@ int main(int argc, char** argv) {
         } else if (arg == "--fail-fast") {
             fail_fast = true;
         } else if (arg == "--write-golden") {
-            // Rewrites the format version 1 golden files in tests/data. Only for a
-            // deliberate format change: the files guard compatibility.
+            // Rewrites golden files in tests/data. Only for a deliberate format
+            // change: the files guard compatibility.
             // Writes the current format version's files; older versions' files are
             // frozen and must never be rewritten.
             golden_hnsw()->save(golden_path("golden_hnsw_v3.bin"));

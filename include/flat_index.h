@@ -51,8 +51,8 @@ namespace vecdb {
  * Results are exact, sorted closest first; equal distances are ordered by
  * internal position (insertion order until a removal moves a vector).
  *
- * Threading: one writer at a time, with no searches running. Searches (also
- * batch and range) may run at the same time when no writer is active.
+ * Threading: safe from any number of threads; searches (also batch and range)
+ * run in parallel, changes one at a time (see IndexLock in thread_pool.h).
  */
 class FlatIndex {
 public:
@@ -87,12 +87,6 @@ public:
     void add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors,
                    std::span<const Metadata> metadata, std::size_t threads = 0, const OperationOptions& options = {});
 
-    /// The vector stored for `id`, exactly as it was given to add() or update()
-    /// (for cosine indexes, before normalization: the original is kept for this),
-    /// or nothing if `id` is not stored.
-    /// "More like this": searches with the vector stored for `id`, under one lock
-    /// (so it cannot change in between). Returns nothing if `id` is not stored.
-    /// The record itself is left out unless `include_self` is true.
     /// A health report (see health.h): storage, IVF list balance and drift,
     /// compression drift, an estimate of recall, and the removals and updates
     /// since the last upkeep. Takes the shared lock; then runs sampled searches.
@@ -144,9 +138,15 @@ public:
     void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
+    /// "More like this": searches with the vector stored for `id`, under one lock
+    /// (so it cannot change in between). Returns nothing if `id` is not stored.
+    /// The record itself is left out unless `include_self` is true.
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, const SearchOptions& options = {},
                                                          bool include_self = false) const;
 
+    /// The vector stored for `id`, exactly as it was given to add() or update()
+    /// unless QuantizationParams (keep_full_vectors, originals) says to keep less;
+    /// or nothing if `id` is not stored.
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
 
     /// Codec functions: as on HnswIndex (train now, whether trained, a stored code).
@@ -315,8 +315,8 @@ public:
     /// suffix) and then renamed into place, so a failure never damages an
     /// existing file at `path`, and saves to one path at the same time each
     /// produce a complete file (the last one wins). Searches may run during a save;
-    /// changes attempted during one throw std::logic_error. Throws
-    /// std::runtime_error if the file cannot be written.
+    /// changes wait until it finishes. Throws std::runtime_error if the file
+    /// cannot be written.
     void save(const std::string& path, const OperationOptions& options = {}) const;
 
     /// Saves to a stream (for example a std::ostringstream).

@@ -18,7 +18,7 @@ pip install hnsw-lite-lib
 docker run -p 127.0.0.1:8080:8080 -v hnsw-lite-data:/data ghcr.io/praknig/hnsw-lite:latest
 ```
 
-The image, the modules below and `hnsw-lite-migrate` come with the release after 0.4.1. A host directory mounted at `/data` must be writable by user 10001.
+The image, `hnsw-lite-migrate` and the modules below other than `hnswlib` come with the release after 0.4.1. A host directory mounted at `/data` must be writable by user 10001.
 
 ### Trying it on existing code
 
@@ -44,7 +44,7 @@ from hnsw_lite_lib.qdrant import QdrantClient, models  # replaces: from qdrant_c
 | `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document`, `errors` | servers, tenants, a default embedding model (pass an `embedding_function`) |
 | `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
 
-What is not covered raises an error rather than being ignored. No module reads the files of the library it stands in for: convert those with the commands below. More in [docs/python.md](docs/python.md#coming-from-other-libraries).
+What is not covered and would change the results raises an error rather than being ignored; settings for storage and tuning are accepted and have no effect. No module reads the files of the library it stands in for: convert those with the commands below. More in [docs/python.md](docs/python.md#coming-from-other-libraries).
 
 Convert existing on-disk indexes in one command:
 
@@ -67,6 +67,8 @@ hnsw-lite-migrate chroma  ./chroma_db my_collection ./out_durable_dir
 | **Corruption & Durability Red-Team** | **2,184/2,184** bitflips/truncations & **9/9** forged-CRC attacks rejected; **80/80** WAL crash recoveries clean | Verified under ASan + UBSan + LSan with 0 crashes, 0 UB, 0 leaks (≥99% line / ≥97% branch coverage in CI) |
 
 Not in this table, and faster in some of these workloads: in a separate run at 95% recall on 4 cores, Intel's SVS (Vamana) answered 10% more single queries on SIFT-1M (8,561 against 7,769 per second; in batches hnsw-lite led, 27,287 to 23,406), and on GloVe ScaNN led clearly (888 against 616 single, 8,349 against 1,707 in batches).
+
+The SIFT-1M and concurrent-read figures of hnsw-lite are from an index opened with `open_mmap`; the charts show the in-memory index beside it (at 1M × 128d and the same recall, about 3,000 queries per second on one thread and 11,500 on four).
 
 ![SIFT-1M Search Pareto Frontier](docs/images/sift1m_pareto.png)
 ![Concurrent Read Scaling, Mixed Read/Write Contention & HTTP Server Load](docs/images/load_testing.png)
@@ -95,12 +97,12 @@ Not in this table, and faster in some of these workloads: in a separate run at 9
 - **From other languages:** a stable C interface, and bindings for Rust, Go and Node.js.
 - **LangChain and LlamaIndex** vector stores, with hybrid search and filters.
 - **Durability:** a write-ahead log with snapshots: `open_durable()` recovers every acknowledged change after a crash, with three flush modes.
-- **Health reports and upkeep:** reachability, degrees, estimated recall and drift on every index type; incremental `upkeep()` (like a database's vacuum), `rebuild()` retraining compression and IVF lists while the index stays in use, and optional automatic compaction.
+- **Health reports and upkeep:** reachability, degrees, estimated recall and drift on every index of dense vectors; incremental `upkeep()` (like a database's vacuum), `rebuild()` retraining compression and IVF lists while the index stays in use, and optional automatic compaction.
 - **Disk-based index (DiskANN-style):** indexes larger than memory, built within a memory budget and searched with a few disk reads per query (concurrently), with filters.
 - **Inverted file (IVF, and IVF-PQ):** scan only the lists nearest to a query, with filters and every codec.
 - **Compression (SQ8, binary, PQ, half precision) and Matryoshka truncation:** one byte, four, two or one bits per dimension, one byte per part of the vector (PQ), or two bytes per dimension (float16 and bfloat16, which halve vector memory with almost no recall lost), searched with codes and re-ranked at full precision; or index only the first dimensions of embeddings trained for it; optionally keep only the codes (about a quarter of the memory) (more codecs and index types are [planned](docs/compression-and-index-types-plan.md)).
 - **Faceted search:** counts by field ("120 in English, 40 in French") over everything, a filter's matches or a search's top hits: top values, numeric range buckets, distinct counts. Payload indexes keep posting lists, so selective filters and facets read only matching documents (measured: up to 1,532× faster on 300,000 documents)
-- **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it; `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
+- **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it (`health` needs dense vectors, so not for a sparse index); `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
 - **The API of 7 Python libraries:** `from hnsw_lite_lib import hnswlib, faiss, annoy, voyager, usearch, chromadb, qdrant` has the core of hnswlib, Faiss, Annoy, Voyager, USearch, local ChromaDB and local Qdrant ([what is covered](#trying-it-on-existing-code)), tested against each library itself
 - **Data in and out:** Arrow and Parquet (streamed), and importers from hnswlib files, FAISS indexes and Chroma collections
 - **Reranking:** a cross-encoder (or any model) re-scores the best candidates

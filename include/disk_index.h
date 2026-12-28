@@ -118,7 +118,8 @@ struct DiskIndexParams {
 struct LargeBuildParams {
     DiskIndexParams index;
     /// Memory for vectors and graphs while building one partition (bytes). The
-    /// PQ codes, IDs and metadata (what a search holds in memory) come on top.
+    /// PQ codes, IDs and metadata (what a search holds in memory) and the merged graph
+    /// (4 x R bytes per vector) come on top.
     std::size_t memory_budget = std::size_t(1) << 30;
     /// Partitions each vector joins: at least 2 when there are several, so that
     /// neighboring partitions share vectors and their graphs connect.

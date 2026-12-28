@@ -16,7 +16,7 @@ it. ([Python](python.md) has its own, which is more complete.)
 ## Building it
 
 ```bash
-cmake -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON
+cmake -B build -DCMAKE_BUILD_TYPE=Release -DHNSW_LITE_BUILD_C=ON -DHNSW_LITE_BUILD_TOOLS=OFF
 cmake --build build --target hnsw_lite_c      # libhnsw_lite_c.so, .dylib or hnsw_lite_c.dll
 cmake --install build --prefix /usr/local     # also the header and hnsw_lite_c.pc for pkg-config
 cc program.c $(pkg-config --cflags --libs hnsw_lite_c)
@@ -49,7 +49,7 @@ does everything through one function, with JSON in and out:
 
 ```c
 hnsw_lite_collection* docs = NULL;
-hnsw_lite_collection_open("/data/docs", "{\"dim\": 768}", &docs);
+hnsw_lite_collection_open("/data/docs", "{\"dim\": 2}", &docs);
 
 char* result = NULL;
 hnsw_lite_collection_call(docs, "search",
@@ -62,7 +62,7 @@ hnsw_lite_collection_free(docs);
 - **Errors.** Every function that can fail returns a status, `HNSW_LITE_OK` being 0. The
   others are `INVALID_ARGUMENT`, `NOT_POSSIBLE` (not in this state), `BAD_FILE`, `FAILED`
   (files, disk space) and `OUT_OF_MEMORY`; `hnsw_lite_last_error()` says exactly what was
-  wrong, per thread. A failed call changes nothing and leaves its results as they were.
+  wrong, per thread. A failed call changes nothing, unless said otherwise, and leaves its results as they were.
 - **Memory.** Strings returned through a `char**` are freed with `hnsw_lite_string_free()`,
   objects with their own `…_free()`. Nothing else is to be freed.
 - **Threads.** Everything may be called from several threads at once, also on one object;
@@ -114,12 +114,12 @@ Of a **collection**:
 | Member | Default | |
 |---|---|---|
 | `dim` | 0 | values per vector; 0: no vectors |
-| `metric` | `"cosine"` | or `"l2"`, `"ip"`, `"l1"`, `"hamming"` |
+| `metric` | `"cosine"` | or `"l2"`, `"ip"` (`"inner_product"` in `info`), `"l1"`, `"hamming"` |
 | `preset`, `expected_size` | `"balanced"`, 100000 | or `"high_recall"`, `"low_memory"`: what is not given below comes from it |
 | `hnsw` | the preset's | `{"M": …, "ef_construction": …, "quantization": {…}, …}`, as for an index |
 | `ef` | the preset's | the default beam width of searches |
 | `text`, `sparse`, `store_text` | true, false, true | what else documents are searched by |
-| `bm25` | | `{"k1": 1.2, "b": 0.75, "avg_doc_length": …, "unicode": true, "stop_words": …, "stem": …}` |
+| `bm25` | | `{"k1": 1.2, "b": 0.75, "avg_doc_length": …, "unicode": false, "stop_words": …, "stem": …}` |
 | `vectors` | none | named vectors: `[{"name": "title", "dim": 384, "metric": "cosine", "multi": false, "hnsw": {…}}]` |
 | `string_ids` | false | documents are named by strings (keys) |
 | `tenant_field` | none | the metadata field that says whose a document is |
@@ -127,8 +127,11 @@ Of a **collection**:
 | `schema`, `durability` | | as for an index |
 | `maintenance` | `"background"` | or `"manual"`: only when `maintain` is called |
 
-What a durable collection was created with is stored in it, and must match when it is opened
-again.
+A durable collection keeps its settings. When it is opened again, `dim`, `metric`, `text`,
+`sparse`, `vectors`, `tenant_field` and the text analysis of `bm25` must be the same; `hnsw`,
+`schema` and the rest come from the directory, whatever is given; `ef`, `maintenance` and
+`durability` are not stored: give them each time. `string_ids` and `ttl` can be switched on
+this way, but not off.
 
 ## Documents
 
@@ -142,8 +145,8 @@ again.
  "expires_at": "2030-01-01"}
 ```
 
-Only `id` is required. With `string_ids`, it is a string (or the number of an existing
-document); documents and results then have both, `"id"` and `"key"`, and a document may be
+Only `id` (or `key`, below) is required. With `string_ids`, it is a string; a number is taken
+too, as the number of a document (a new one then has no key); documents and results then have both, `"id"` and `"key"`, and a document may be
 named by its `key`, so that what `get` and `scan` return can be stored again as it is. Metadata values are
 numbers, booleans, strings, arrays of strings (tags) or dates; a whole number given for a
 field of floats becomes one. `null` means the field has no value. `expires_at` is a date or
@@ -186,6 +189,11 @@ A collection's `search` takes one or more of `vector`, `text`, `sparse` and `vec
 | `with_metadata`, `with_text` | false | in the results |
 | `tenant`, `all_tenants` | | in a collection with a tenant field, one of them is required |
 
+`decay` also takes `origin` (a date or milliseconds; now), `shape` (`"exponential"` or
+`"linear"`), `missing` and `floor`, and its half-life as `half_life` (milliseconds),
+`half_life_seconds`, `half_life_minutes` or `half_life_hours`; `multiply` can be
+`{"field": "popularity", "missing": 1, "min": 0, "max": 10}`.
+
 It answers `{"hits": [{"id", "key", "score", "vector_rank", "vector_distance", "text_rank",
 "text_score", …, "metadata", "text"}], "stopped_early": false}`, best first; members that do
 not apply are left out.
@@ -204,9 +212,9 @@ with ¹.
 | `scan` | `filter`, `limit`, `after`, `with_vectors`, `with_text`, `with_metadata` | `documents` by ascending ID, and `next`: the `after` of the next page, or `null` |
 | `count` | `filter` | `count` |
 | `search` | above | `hits`, `stopped_early` |
-| `search_groups` | also `group_by`, `groups`, `per_group`, `max_candidates` | `groups` of `value` and `hits` |
-| `recommend` | `positive`, `negative` (ids), `k` and search options | `hits` |
-| `facets` | `fields` (names, or `{"field", "limit", "ranges", "distinct"}`); `filter` or `ids` | per field: `total`, `missing`, `values` or `buckets` |
+| `search_groups` | as `search`, without `k`; also `group_by`, `groups` (10), `per_group` (3), `max_candidates` (all) | `groups` of `value` and `hits`, `stopped_early` |
+| `recommend` | `positive`, `negative` (ids), `k`, `filter`, `ef`, `target_recall`, `timeout_ms`, `with_metadata`, `with_text` | `hits`, `stopped_early` |
+| `facets` | `fields` (names, or `{"field", "limit", "ranges", "distinct"}`); `filter` or `ids` | per field: `total`, `missing`, and `values` with `other` (the count of the values beyond `limit`), or `buckets`; `distinct` if asked for |
 | `info`¹, `tenants`¹ | | settings, sizes; tenants and their sizes |
 | `clear_tenant` | `tenant` | `removed` |
 | `create_payload_index`¹ | `field` | |
@@ -219,7 +227,8 @@ before it are stored; the error says how many.
 ## Index operations
 
 For `hnsw_lite_index_call()`: `info`, `count_where`, `remove_where`, `set_metadata_where`
-(`filter`, `metadata`), `facets`, `scan`, `create_payload_index`, `train_codec`, `rebuild`
+(`filter`, `metadata`), `facets` and `scan` (as for a collection, but `facets` takes no `ids`,
+and `scan` answers `records`), `create_payload_index`, `train_codec`, `rebuild`
 (`retrain`), `health` (`recall_sample`, `retrain_sample`), `checkpoint`; HNSW: `compact`,
 `reorder`, `upkeep` (`max_nodes`); flat: `train_lists`.
 

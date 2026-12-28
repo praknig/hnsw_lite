@@ -4,11 +4,12 @@
  *        each optional, with metadata, under one ID space; hybrid search by
  *        default; durable as a whole.
  *
- * A Collection keeps up to three sides, each holding the documents that have
- * that part:
+ * A Collection keeps up to three sides, and a graph for each named vector, each
+ * holding the documents that have that part:
  *  - dense:  an HnswIndex of the documents' vectors (options.dim > 0);
  *  - text:   a SparseIndex of BM25 weights of the documents' text (options.text);
- *  - sparse: a SparseIndex of learned sparse vectors such as SPLADE (options.sparse).
+ *  - sparse: a SparseIndex of learned sparse vectors such as SPLADE (options.sparse);
+ *  - named vectors: an HnswIndex or a MultiVectorIndex each (options.vectors).
  * Text and learned sparse vectors are kept apart because their term numbers
  * mean different things. Metadata, text and the ID table live in the
  * collection itself, so filters reach every side.
@@ -18,7 +19,7 @@
  * earlier ones are restored. If even that fails, the collection refuses further
  * changes (searches continue) until it is reopened.
  *
- * search() takes any combination of a vector, text and a sparse vector: one
+ * search() takes any combination of a vector, text, a sparse vector and named vectors: one
  * side gives that side's ranking, several are fused by Reciprocal Rank Fusion
  * (or weighted scores).
  */
@@ -62,7 +63,7 @@ struct MaintenancePolicy {
     // Checkpoints (durable collections): the log since the last snapshot.
     std::uint64_t checkpoint_bytes = 64ull << 20;
     std::uint64_t checkpoint_records = 100000;
-    std::chrono::seconds checkpoint_age{600};  ///< and any record waiting longer than this
+    std::chrono::seconds checkpoint_age{600};  ///< and once this long has passed since the last one, if anything was logged
     // The dense side.
     double health_check_churn = 0.05;  ///< check reachability past this; upkeep if anything is wrong
     double upkeep_churn = 0.2;         ///< upkeep past this, whatever the health
@@ -194,7 +195,7 @@ struct CollectionScanOptions {
     std::optional<Filter> filter;        ///< only documents matching it (all if empty)
     std::size_t limit = 100;             ///< documents per page, at least 1
     std::optional<std::uint64_t> after;  ///< continue after this ID (CollectionPage::next of the previous page)
-    bool with_vectors = true;            ///< the dense and sparse vectors
+    bool with_vectors = true;            ///< the dense, sparse and named vectors
     bool with_text = true;
     bool with_metadata = true;           ///< keys and expiry times come back either way
 };
@@ -221,7 +222,7 @@ struct CollectionSearchOptions {
     double rrf_k = 60.0;
     double vector_weight = 1.0, text_weight = 1.0, sparse_weight = 1.0;
     std::size_t candidates = 0;  ///< per side; 0: max(4 * k, 20)
-    std::size_t ef = 0;          ///< dense beam width; 0: max(candidates, 64)
+    std::size_t ef = 0;          ///< dense beam width; 0: CollectionOptions::ef, else 64; at least `candidates`
     std::map<std::string, double> vector_weights;  ///< of named vectors; 1 where not given
     /// Choose the dense beam (the main and the single named vectors) for this recall instead
     /// of `ef`: see SearchOptions::target_recall.
@@ -244,8 +245,8 @@ struct CollectionSearchOptions {
     std::optional<ScoreModifiers> modifiers;
     /// Opt-in diversity (maximal marginal relevance): 1 keeps the ranking, lower
     /// values trade relevance for variety, choosing each next hit by
-    /// diversity x relevance - (1 - diversity) x its highest cosine similarity to
-    /// the hits already chosen. In [0, 1]; needs a dense side.
+    /// diversity x relevance (the score divided by the best hit's) - (1 - diversity) x
+    /// its highest cosine similarity to the hits already chosen. In [0, 1]; needs a dense side.
     std::optional<double> diversity;
 };
 
@@ -354,8 +355,10 @@ public:
     ~Collection();
 
     /// A durable collection in `dir`: created, or recovered (see durable.h).
-    /// When recovering, dim, metric and the sides must match the stored ones
-    /// (std::invalid_argument); other options come from the directory.
+    /// When recovering, dim, metric, the sides, the named vectors, tenant_field and the text
+    /// analysis (bm25.unicode, stop_words, stem) must match the stored ones
+    /// (std::invalid_argument); durability, maintenance, ef and hnsw.colocate_links come from
+    /// `options`, which can also switch ttl and string_ids on; the rest from the directory.
     static std::unique_ptr<Collection> open(const std::string& dir, CollectionOptions options, RecoveryStats* stats = nullptr);
     /// A snapshot and a new log segment (durable collections only: std::logic_error).
     std::uint64_t checkpoint();
@@ -381,13 +384,10 @@ public:
     bool contains(std::uint64_t id) const;
     std::size_t size() const;
     std::size_t count_where(const Filter& filter) const;
-    /// Faceted counts (see facets.h): for each request, how many documents hold each value
-    /// of a metadata field, over every document or those matching `filter`; expired
-    /// documents are never counted. Throws std::invalid_argument for an invalid request,
-    /// or an unknown field under a strict schema, before counting anything.
     /// Keeps exact value counts for a keyword, boolean or tag-set metadata field: facets
-    /// over every document then read the counts instead of the documents, and the query
-    /// planner counts matches exactly. Logged for durable collections, kept by save().
+    /// over every document then read the counts instead of the documents, and count_where,
+    /// remove_where, set_metadata_where, scan and group-by read only the documents that can
+    /// match (search() still estimates matches from a sample). Logged for durable collections, kept by save().
     /// Throws std::invalid_argument for an unknown field, or an integer or float one.
     void create_payload_index(std::string_view field);
     /// The metadata schema in force: its mode, and every field with its type (for a
@@ -395,6 +395,10 @@ public:
     Schema schema() const;
     /// The metadata fields with a payload index.
     std::vector<std::string> payload_indexes() const;
+    /// Faceted counts (see facets.h): for each request, how many documents hold each value
+    /// of a metadata field, over every document or those matching `filter`; expired
+    /// documents are never counted. Throws std::invalid_argument for an invalid request,
+    /// or an unknown field under a strict schema, before counting anything.
     std::vector<FacetResult> facets(const std::vector<FacetRequest>& requests, const std::optional<Filter>& filter = std::nullopt) const;
     /// Faceted counts over the documents with these IDs, such as a search's top hits. IDs
     /// not stored (or expired) are skipped; a repeated ID is counted once.
@@ -455,8 +459,7 @@ public:
     /// Changes only the given fields of the document stored under `key`; false if
     /// there is none (a document stored under another key is never touched).
     bool set_metadata(std::string_view key, const Metadata& metadata);
-    /// The runtime settings for expiry and string keys, after load() (which starts
-    /// with both off) or at any time. Throws std::invalid_argument if a strict
+    /// The runtime settings for expiry and string keys, at any time. Throws std::invalid_argument if a strict
     /// schema lacks the reserved field (_expires_at, an Int; _key, a Keyword):
     /// declare it when creating the collection.
     void set_ttl(const TtlOptions& ttl);
@@ -470,8 +473,9 @@ public:
     /// Runs the maintenance that is due (see MaintenancePolicy): a health check and
     /// upkeep of the dense side within `budget` (0: no limit), a rebuild if its
     /// codec drifted (once started, a rebuild runs to the end), then a checkpoint if
-    /// the log has grown. Searches and changes continue meanwhile. Maintenance is not
-    /// logged: the next snapshot keeps its effect. Refused from inside a search
+    /// the log has grown; expired documents are removed. Searches and changes continue
+    /// meanwhile, except that upkeep holds the dense side alone. Maintenance is not
+    /// logged: the next snapshot keeps its effect (none is written if no change was logged). Refused from inside a search
     /// (std::logic_error).
     MaintenanceReport maintain(std::chrono::milliseconds budget = std::chrono::milliseconds(0));
     /// Builds every graph again from its live vectors (retraining codecs, unless told not

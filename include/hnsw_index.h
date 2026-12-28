@@ -140,10 +140,9 @@ bool insert_planning();
  *  - Layer 1: Storage (VectorStore + GraphStorage + IdMap kept in sync).
  *  - Layer 2: the DistanceFn for `metric`, looked up once in the constructor.
  *
- * Threading: one writer (add/remove/compact) at a time, with no searches
- * running. Several search() calls may run at the same time when no writer is
- * active; each borrows its own VisitedList from a thread-safe pool.
-
+ * Threading: safe from any number of threads; changes run one at a time (see
+ * IndexLock in thread_pool.h). Each search borrows its own VisitedList from a
+ * thread-safe pool.
  */
 class HnswIndex {
 public:
@@ -158,8 +157,8 @@ public:
     void add(std::uint64_t id, std::span<const float> vector, const Metadata& metadata = {});
 
     /// Adds many vectors at once. `vectors` holds ids.size() vectors back to
-    /// back; `metadata`, if given, has one entry per vector. The index's lock is
-    /// held throughout, so searches wait and then see all of the batch or none of it.
+    /// back; `metadata`, if given, has one entry per vector. Searches run
+    /// between its short exclusive steps, and see all of the batch or none of it.
     ///
     /// **All or nothing.** Every vector, ID (against the index and within the
     /// batch) and metadata entry is checked before anything changes; any problem
@@ -168,8 +167,8 @@ public:
     /// **Threads.** Vectors that reuse removed slots are linked one at a time,
     /// exactly as add() would; the rest are linked into the graph on `threads`
     /// threads (0: all cores). With one thread the result is identical to calling
-    /// add() for each vector in order; with more, the graph differs between runs
-    /// (search quality does not).
+    /// add() for each vector in order; with more, the graph is another one
+    /// (of the same quality), the same for any number of threads above one.
     ///
     /// If memory runs out while linking, the batch's vectors are removed again:
     /// none of them remains, and every earlier vector is still stored and
@@ -182,12 +181,6 @@ public:
     void add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors,
                    std::span<const Metadata> metadata, std::size_t threads = 0, const OperationOptions& options = {});
 
-    /// The vector stored for `id`, exactly as it was given to add() or update()
-    /// (for cosine indexes, before normalization: the original is kept for this),
-    /// or nothing if `id` is not stored.
-    /// "More like this": searches with the vector stored for `id`, under one lock
-    /// (so it cannot change in between). Returns nothing if `id` is not stored.
-    /// The record itself is left out unless `include_self` is true.
     /// A health report: storage, graph structure, an estimate of recall, and the
     /// removals and updates since the last upkeep (see health.h). Takes the shared
     /// lock, so searches continue meanwhile; then runs the sampled searches.
@@ -206,7 +199,8 @@ public:
     /// all slots (0: off, the default; at most 0.9). Runs inside the change that
     /// crosses the threshold, which then takes as long as a compact(); if it fails
     /// (out of memory) the change still stands and the next one tries again. A
-    /// runtime setting: not saved with the index.
+    /// runtime setting: not saved with the index, so set it again after loading or
+    /// reopening.
     void set_auto_compact(double fraction);
     double auto_compact() const;
 
@@ -260,9 +254,15 @@ public:
     void observe(std::shared_ptr<Observer> observer, ObserveOptions options = {}) { observed_.set(std::move(observer), std::move(options)); }
     bool durable() const { return durable_ != nullptr; }
 
+    /// "More like this": searches with the vector stored for `id`, under one lock
+    /// (so it cannot change in between). Returns nothing if `id` is not stored.
+    /// The record itself is left out unless `include_self` is true.
     std::optional<std::vector<SearchResult>> search_by_id(std::uint64_t id, std::size_t k, std::size_t ef = 64,
                                                          const SearchOptions& options = {}, bool include_self = false) const;
 
+    /// The vector stored for `id`, exactly as it was given to add() or update()
+    /// unless QuantizationParams (keep_full_vectors, originals) says to keep less;
+    /// or nothing if `id` is not stored.
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
     /// The distance of each of one or more queries (one after another) to each of the
     /// vectors stored under `ids`, computed in full (from the codes if the index keeps
@@ -486,9 +486,10 @@ public:
     /// compaction leaves the index untouched and throws Cancelled.
     CompactStats compact(const OperationOptions& options = {});
 
-    /// Renumbers the nodes so that the graph is stored in the order a search walks
-    /// it (breadth-first from the entry point on level 0; nodes it cannot reach
-    /// follow): nodes expanded one after another then sit in neighboring memory,
+    /// Renumbers the nodes so that neighbors are stored near
+    /// each other (grouped by nearest k-means centroid, about 1,024 nodes a group,
+    /// breadth-first within a group; small, codes-only and Hamming indexes:
+    /// breadth-first alone): nodes expanded one after another then sit in neighboring memory,
     /// and fetching one brings in data the next will need. The graph itself is
     /// unchanged: every node keeps its vector, level, links, code and metadata, so
     /// searches return the same results (in the same order, except among exactly
@@ -500,14 +501,13 @@ public:
     /// the slots reclaimed.
     CompactStats reorder(const OperationOptions& options = {});
 
-    /// Number of live vectors.
     /// Saves the whole index (vectors, graph, metadata, settings) to `path`. It is
     /// written to a temporary file next to it ("<path>.tmp-" and a unique
     /// suffix) and then renamed into place, so a failure never damages an
     /// existing file at `path`, and saves to one path at the same time each
     /// produce a complete file (the last one wins). Searches may run during a save;
-    /// changes attempted during one throw std::logic_error. Throws
-    /// std::runtime_error if the file cannot be written.
+    /// changes wait until it finishes. Throws std::runtime_error if the file
+    /// cannot be written.
     void save(const std::string& path, const OperationOptions& options = {}) const;
 
     /// Saves to a stream (for example a std::ostringstream).
@@ -546,6 +546,7 @@ public:
     /// Whether this index was opened with open_mmap().
     bool is_mapped() const { return mapped_ != nullptr; }
 
+    /// Number of live vectors.
     std::size_t size() const {
         const auto guard = lock_.read();
         return live_;
@@ -675,9 +676,6 @@ private:
     std::vector<Candidate> exact_scan(const float* query, std::size_t k, const Eligibility& eligible,
                                       SearchStats& stats) const;
 
-    /// HNSW heuristic: from `sorted` (closest first) keeps a candidate only if it
-    /// is closer to the base node than to every already-kept neighbor and is not
-    /// an exact copy of one, up to `max`.
     /// Level 0 the ACORN way (filtered searches): only eligible nodes are scored
     /// and kept; an ineligible neighbor is looked through to its own neighbors.
     /// Whether matches are scarcer around `node` than in the whole index (a share of
@@ -723,6 +721,9 @@ private:
         }
     };
     NodeDistance node_distance(const float* query) const;
+    /// HNSW heuristic: from `sorted` (closest first) keeps a candidate only if it
+    /// is closer to the base node than to every already-kept neighbor and is not
+    /// an exact copy of one, up to `max`.
     std::vector<NodeId> select_neighbors(NodeId base, const std::vector<Candidate>& sorted,
                                          std::size_t max, const float* base_vector = nullptr) const;  // base_vector: base not stored yet
 

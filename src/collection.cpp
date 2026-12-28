@@ -597,7 +597,7 @@ std::size_t Collection::remove_where(const Filter& filter) {
         const auto lock = read_lock(mutex_, this);
         for (const NodeId n : matching(filter)) ids.push_back(id_of_[n]);
     }
-    // Resolved and removed under one exclusive lock: a document added meanwhile
+    // Resolved under a shared lock, removed under a later exclusive one: a document added meanwhile
     // that matches stays (as if it came after), one removed meanwhile is skipped.
     return timed.items = remove_some(ids, nullptr);
 }

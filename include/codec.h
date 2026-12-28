@@ -40,7 +40,7 @@ enum class CodecKind : std::uint8_t {
     PQ = 3,      ///< product quantization: one byte per part of the vector
     F16 = 4,     ///< half precision (IEEE float16): two bytes per dimension, values up to 65504
     BF16 = 5,    ///< bfloat16: two bytes per dimension, float32's range with 8 bits of precision
-    RaBitQ = 6,  ///< RaBitQ: one bit per dimension (rounded up to a power of two) and two numbers per vector
+    RaBitQ = 6,  ///< RaBitQ: one bit per dimension (rounded up to whole bytes) and two numbers per vector
     RaBitQ2 = 7,  ///< RaBitQ with 2 bits per dimension
     RaBitQ4 = 8,  ///< RaBitQ with 4 bits per dimension (8 times smaller than floats): close to full precision by itself
     PQ4 = 9,      ///< product quantization with 16 centroids per part, 4 bits each; whole-index scans compare 32 codes at once
@@ -59,8 +59,8 @@ enum class OriginalsKind : std::uint8_t {
 };
 
 /// How an index stores its vectors in compact form (see the compression and
-/// index types plan). Full-precision vectors are kept as well, for re-ranking
-/// and get_vector().
+/// index types plan). Full-precision vectors are kept as well by default
+/// (keep_full_vectors), for re-ranking and get_vector().
 struct QuantizationParams {
     CodecKind codec = CodecKind::None;  ///< None: full precision only, as before
     /// Train the codec automatically once this many vectors are stored (0: only
@@ -560,7 +560,7 @@ private:
 };
 
 /// Creates an untrained codec of the given kind (nullptr for CodecKind::None);
-/// `pq_subspaces` is used by PQ only.
+/// `pq_subspaces` is used by PQ and PQ4 only.
 std::unique_ptr<VectorCodec> make_codec(CodecKind kind, std::size_t dim, Metric metric, std::size_t pq_subspaces = 0);
 
 }  // namespace vecdb

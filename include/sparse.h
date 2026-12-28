@@ -87,8 +87,8 @@ public:
     /// options.deadline and options.cancel (best results so far) and
     /// options.stats; Strategy::ForceExact reads the posting lists in full, ForceGraph
     /// skips through them (Auto: whichever should be faster; the results are the same).
-    /// Other options do not apply. Throws std::invalid_argument
-    /// for an invalid query.
+    /// options.among and options.modifiers apply too; options.diversity throws
+    /// std::invalid_argument, as does an invalid query. Other options do not apply.
     std::vector<SearchResult> search(const SparseVector& query, std::size_t k, const SearchOptions& options = {}) const;
 
     /// Live documents containing `term` (for IDF weights, as Bm25 uses).

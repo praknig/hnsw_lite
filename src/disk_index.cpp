@@ -543,7 +543,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
 
     // 2. One pass: each vector joins its `replicas` nearest partitions that are not
     // full (k-means does not balance partitions; a full one would exceed the
-    // budget), and gets its PQ code. P allows 25% slack, so there is room.
+    // budget), and gets its PQ code. P allows two thirds of slack, so there is room.
     std::vector<std::uint8_t> codes(n * pq.code_size());
     std::vector<std::ofstream> members(partitions);
     std::vector<std::size_t> sizes(partitions, 0);

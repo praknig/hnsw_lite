@@ -255,7 +255,7 @@ Searches wait 5 to 9 times less during collection writes. Additions get it for n
 | Former, 4 threads | 4,764 ms | 1 | 4,764 ms | 4,764 ms |
 | Now, 4 threads | 5,833 ms | 23 | 71 ms (a chunk of up to 256) | 1,258 ms |
 
-Searches wait 67 to 1,500 times less. Applying links is now sequential (about a fifth of the work here) where the former parallel path also applied them in parallel: on many cores a batch may take longer than before (one core cannot show it); a bulk-load mode for batches nobody searches alongside is on the roadmap.
+Searches wait 67 to 1,500 times less. When this was measured, links were applied on one thread (about a fifth of the work here); they are applied on the batch's threads since. A bulk-load mode for batches nobody searches alongside is on the roadmap.
 ### Group-by
 
 Filling groups by searching among each group's members, instead of widening the whole search until every group is full (50,000 chunks in documents of 8, a payload index on the document field; one shared virtual core):
@@ -278,7 +278,7 @@ Profiled with Callgrind (exact instruction counts), 2,000 searches of 20,000 vec
 | Only the order the caller needs: the best `k` sorted, or none when re-ranking (which sorts again) | -2.4% |
 | **Together** | **-8.7%** |
 
-Comparing candidates as single 64-bit keys (the same order) saved 0.5% here; it came later with a heap written for them, together with a search loop for each kind of code, smaller visited lists, SIMD tails and hardware CRC-32. Beyond this, the cost at scale is memory: links, visited marks and vectors read at random; layout and prefetching are the next levers, to be measured where the index exceeds the cache.
+Comparing candidates as single 64-bit keys (the same order) saved 0.5% here; it came later with a heap written for them, together with a search loop for each kind of code, smaller visited lists, SIMD tails and hardware CRC-32. Beyond this, the cost at scale is memory: links, visited marks and vectors read at random; prefetching and layout were the next levers, and both are done since (see [Links beside their vectors](#links-beside-their-vectors)).
 
 **Batches and thread counts.** `search_batch` hands queries to the pool's threads through one atomic counter. Asking for another thread count than the last call rebuilds the pool, which costs milliseconds on Windows: in a benchmark that varies the count on every short run, that is what scaling looks like it stops at. Keep the count the same across calls (0, the default, is one per hardware thread).
 

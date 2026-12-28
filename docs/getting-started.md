@@ -64,10 +64,10 @@ With Visual Studio, programs are placed in `build\Release\`.
 
 ### What a successful run looks like
 
-CTest runs the tests as 80 entries (one per group, the heaviest in shards). Each CTest entry runs one group, or one shard of a heavy group, so its log starts with a line such as `12 of 1,135 tests selected`: that entry's share, not tests left out. Together the 65 entries run all 971 tests; `test_comprehensive` on its own runs them all in one process.
+CTest runs the tests as 84 entries: 80 for `test_comprehensive` (one per group, the heaviest in shards), and one each for the C interface, the command-line tool, the adversarial and the race tests. Each of the 80 runs one group, or one shard of a heavy group, so its log starts with a line such as `16 of 1135 tests selected`: that entry's share, not tests left out. Together the 80 run all 1,135 tests; `test_comprehensive` on its own runs them all in one process.
 
 ```
-100% tests passed, 0 tests failed out of 65
+100% tests passed, 0 tests failed out of 84
 ```
 
 The same tests can be run directly, which shows each test by name. See [Testing](testing.md) for everything the test runner can do.
@@ -96,10 +96,12 @@ Pass these to the first `cmake` command, for example `-DHNSW_LITE_BUILD_TESTS=OF
 
 | Option | Default | Effect |
 |---|---|---|
-| `HNSW_LITE_BUILD_TESTS` | ON when hnsw-lite is the main project, OFF when included in another | Builds `test_comprehensive`, `test_adversarial` and `test_races` (and `test_cli` with the tool) and registers them with CTest |
+| `HNSW_LITE_BUILD_TESTS` | ON when hnsw-lite is the main project, OFF when included in another | Builds `test_comprehensive`, `test_adversarial` and `test_races` (and `test_cli` with the tool, `test_c_abi` with the C interface) and registers them with CTest |
 | `HNSW_LITE_BUILD_BENCHMARKS` | Same | Builds `bench_distance`, `bench_search`, `bench_baseline`, `bench_codecs`, `bench_durability` and `bench_locality` |
 | `HNSW_LITE_BUILD_EXAMPLES` | Same | Builds the three example programs |
-| `HNSW_LITE_BUILD_TOOLS` | Same | Builds the `hnsw-lite` command-line tool (`inspect`, `verify`, `health`, `export`) |
+| `HNSW_LITE_BUILD_TOOLS` | Same | Builds the `hnsw-lite` command-line tool (`inspect`, `verify`, `health`, `export`, `compact`, `convert`, `serve`) |
+| `HNSW_LITE_BUILD_C` | ON when hnsw-lite is the main project (not for the Python build), OFF when included in another | Builds the [C interface](c-api.md) as a shared library, `hnsw_lite_c` |
+| `HNSW_LITE_BUILD_SERVER` | ON | Builds the [HTTP server](server.md) into the library, and `serve` into the tool |
 | `HNSW_LITE_BUILD_PYTHON` | OFF | Builds the Python extension module (`hnsw_lite_lib._core`); `pip install .` turns it on for you |
 | `HNSW_LITE_SANITIZE` | OFF | Adds AddressSanitizer and UndefinedBehaviorSanitizer with GCC or Clang (ignored with MSVC). They work on Linux and macOS, not with MinGW |
 | `HNSW_LITE_INSTALL` | ON when hnsw-lite is the main project (not for the Python build), OFF when included in another | Adds the install rules: `cmake --install` puts the library, its headers (in `include/hnsw_lite/`) and a CMake package in the prefix |
@@ -147,11 +149,11 @@ cmake --install build
 ```
 
 ```cmake
-find_package(hnsw_lite 0.1 REQUIRED)   # with -DCMAKE_PREFIX_PATH=$HOME/.local if that prefix is not searched
+find_package(hnsw_lite 0.4 REQUIRED)   # with -DCMAKE_PREFIX_PATH=$HOME/.local if that prefix is not searched
 target_link_libraries(my_app PRIVATE hnsw_lite::hnsw_lite)
 ```
 
-The headers are installed in `include/hnsw_lite/`. Write `#include "hnsw_index.h"`: it works in every setup (FetchContent, add_subdirectory, an installed package, vcpkg, Conan); `#include <hnsw_lite/hnsw_index.h>` works only with an installed package. The package accepts the same minor version only (`0.1` finds 0.1.x, not 0.2): before 1.0, a minor version may change the API.
+The headers are installed in `include/hnsw_lite/`. Write `#include "hnsw_index.h"`: it works in every setup (FetchContent, add_subdirectory, an installed package, vcpkg, Conan); `#include <hnsw_lite/hnsw_index.h>` works only with an installed package. The package accepts the same minor version only (`0.4` finds 0.4.x, not 0.5): before 1.0, a minor version may change the API.
 
 ### Option 4: vcpkg
 
@@ -161,7 +163,7 @@ The repository holds a vcpkg port in `ports/`, used as an overlay port:
 vcpkg install hnsw-lite --overlay-ports=path/to/hnsw_lite/ports
 ```
 
-then the same `find_package(hnsw_lite CONFIG REQUIRED)` with vcpkg's toolchain file. It builds a static library; it downloads the release tag named by `ports/hnsw-lite/vcpkg.json`'s version. To build an unreleased checkout instead, set `HNSW_LITE_SOURCE_DIR` to it and add `VCPKG_KEEP_ENV_VARS=HNSW_LITE_SOURCE_DIR`.
+then the same `find_package(hnsw_lite CONFIG REQUIRED)` with vcpkg's toolchain file. It builds a static library; it downloads the release tag named by `ports/hnsw-lite/vcpkg.json`'s version (until that release's `SHA512` is filled in in `portfile.cmake`, vcpkg stops and reports the value to put there). To build an unreleased checkout instead, set `HNSW_LITE_SOURCE_DIR` to it and add `VCPKG_KEEP_ENV_VARS=HNSW_LITE_SOURCE_DIR`.
 
 ### Option 5: Conan
 
@@ -171,7 +173,7 @@ then the same `find_package(hnsw_lite CONFIG REQUIRED)` with vcpkg's toolchain f
 conan create path/to/hnsw_lite -s compiler.cppstd=20
 ```
 
-then `hnsw-lite/0.1.0` in your `conanfile.txt` or `conanfile.py` requirements, and the same `find_package(hnsw_lite)` and target through Conan's `CMakeDeps`. Static library only; `fPIC` is an option.
+then `hnsw-lite/0.4.1` in your `conanfile.txt` or `conanfile.py` requirements, and the same `find_package(hnsw_lite)` and target through Conan's `CMakeDeps`. Static library only; `fPIC` is an option.
 
 ### Your first program
 
@@ -214,5 +216,5 @@ All public names live in the `vecdb` namespace. Include `hnsw_index.h` for `Hnsw
 | `cl` or MSVC not found | Use **Developer PowerShell for VS 2022**, not a plain PowerShell window. |
 | Everything is very slow | You are probably running a Debug build. Rebuild with `-DCMAKE_BUILD_TYPE=Release` (or `--config Release` with Visual Studio). |
 | `std::span` or other C++20 errors in your project | Set `CMAKE_CXX_STANDARD` to 20 in your own `CMakeLists.txt`. |
-| A test reports `SKIP` | Expected in two cases: tests that need another operating system's features (on Windows, one that reads memory through Linux's `/proc` and one that needs POSIX `fork()`, so 959 passed and 2 skipped; on macOS, the `/proc` one only); and under the sanitizers, the out-of-memory tests, which need a custom memory allocator that the sanitizers replace. |
-| Your CPU lacks AVX2 or AVX-512 | Nothing to do: a slower version is chosen automatically, with identical results. The test output's first line shows which one (`kernel: ...`). |
+| A test reports `SKIP` | Expected in two cases: tests that need another operating system's features (on Windows, one that reads memory through Linux's `/proc`, one that needs POSIX `fork()` and one that replaces a mapped file, so 1,132 passed and 3 skipped; on macOS, the `/proc` one only); and under the sanitizers, the out-of-memory tests, which need a custom memory allocator that the sanitizers replace. |
+| Your CPU lacks AVX2 or AVX-512 | Nothing to do: a slower version is chosen automatically, with the same results up to the last digits of float distances. The test output's first line shows which one (`kernel: ...`). |

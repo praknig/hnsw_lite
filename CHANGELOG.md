@@ -63,6 +63,11 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   stored as text with `--mixed-as-text`.
 - A `Dockerfile` for `hnsw-lite serve`, and an image for each release.
 
+### Performance
+
+- **Faster searches, builds, loads and saves.** Vectors are fetched ahead during searches, visited marks take one bit per vector in large indexes, candidates sit in a heap written for them, filtered searches test lists of matches kept as bits, codes-only builds and loads are faster, files are written in one pass, and checksums use the CPU's carry-less multiplication where it has it.
+- **`add_batch` applies links on several threads,** and gives the same graph for every thread count above one.
+
 ### Fixed
 
 - **Filters matching about 1% to 3% of a large `HnswIndex` missed results** when the field had no payload index (and, at 2% to 3%, with one): SIFT1M at 1%, recall@10 0.75 at `ef` 16 and 0.95 at 256. The planner now counts a filter's matches when its sample finds few, and scans up to 3% of the vectors (50,000 at most) exactly: recall 1.00, in less time. Custom predicates are still sampled.

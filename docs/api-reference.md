@@ -1,6 +1,6 @@
 # API reference
 
-The public classes and functions, grouped by header. All names are in the `vecdb` namespace; internal helpers are left out (the namespaces `detail`, `walop`, `persist` and `wal`: index internals, log record encoding, file serialization and syncing files to disk). For how to use them together, see the [User guide](user-guide.md).
+The public classes and functions, grouped by header. All names are in the `vecdb` namespace; internal helpers are mostly left out (the namespaces `detail`, `walop`, `persist` and `wal`: index internals, log record encoding, file serialization and syncing files to disk). For how to use them together, see the [User guide](user-guide.md).
 
 Most programs need only `FlatIndex` or `HnswIndex` with `SearchOptions`, `Filter` and `Metadata`. The lower layers (`Storage`, `VectorStore`, `get_distance()` and the rest) are public too, for building other kinds of index.
 
@@ -70,7 +70,7 @@ Not copyable, movable. Frees its memory in the destructor.
 | `move_slot(from, to)`, `pop_back_slot()` | Used by Flat's swap-with-last removal |
 | `add_unmapped(external)`, `occupy_unmapped(slot, external)` | A live slot holding a user ID without being findable (the new version during an update) |
 | `repoint(external, slot)`, `retire(slot)` | Switches a user ID to another slot; frees a slot `find()` no longer points to |
-| `size()` | Number of registered IDs |
+| `size()`, `mapped()` | Number of slots, free ones included; number of registered IDs |
 | `is_retired(slot)`, `is_pending(slot)` | Removed from the graph (what linking skips), or pending: a batch's slot not yet published, live for its linking, absent for readers (`is_deleted` is true for both) |
 | `mark_pending(slot)`, `publish(slot)` | A batch's slot made pending, then visible |
 | `reserve_entries(k)`, `map_unmapped(slot)` | Room for `k` more IDs; then makes an unmapped slot findable by its ID without failing (a batch's publication) |
@@ -104,14 +104,15 @@ Not copyable, movable. Frees its memory in the destructor.
 
 | Name | Description |
 |---|---|
-| `enum class Metric { L2, InnerProduct, Cosine }` | Which distance to compute |
-| `enum class Isa { Scalar, Avx2, Avx512, Neon }` | Which instruction set a kernel uses |
+| `enum class Metric { L2, InnerProduct, Cosine, L1, Hamming }` | Which distance to compute |
+| `enum class Isa { Scalar, Avx2, Avx512, Neon, Avx512Vnni, Avx512Fp16, NeonDot, NeonFp16 }` | Which instruction set a kernel uses |
 | `DistanceFn` | `float (*)(const float* a, const float* b, std::size_t n)` |
 | `get_distance(metric)` | Fastest kernel for this CPU; never `nullptr` |
 | `get_distance(metric, isa)` | A specific version, or `nullptr` if this build or CPU cannot run it |
 | `isa_supported(isa)` | True if `isa` is compiled in and this CPU can run it |
 | `active_isa()` | The version `get_distance(metric)` uses |
-| `isa_name(isa)` | `"scalar"`, `"avx2"`, `"avx512"` or `"neon"` |
+| `isa_name(isa)` | `"scalar"`, `"avx2"`, `"avx512"`, `"neon"`, `"avx512_vnni"`, `"avx512_fp16"`, `"neon_dotprod"` or `"neon_fp16"` |
+| `pack_bits`, `unpack_bits`, `packed_bits_dim(dim)`, `bits_from_bytes` | For `Metric::Hamming`: vectors of 0s and 1s to and from the packed form indexes store; embeddings that arrive as bytes |
 | `normalize(span<float>)` | Scales a vector to length 1 in place, computing in double so very small vectors work; a zero vector is left unchanged |
 
 ## `search_result.h`
@@ -156,13 +157,11 @@ Not copyable, movable. Frees its memory in the destructor.
 | `add_batch(ids, vectors, [metadata], threads)` | Adds many vectors, all or nothing; on the calling thread. `HnswIndex`: stored pending, linked in short exclusive steps while searches run, published together |
 | `search_by_id(id, k, ...)`, `remove_batch(ids)` | Search with a stored record's vector (empty optional if not stored; the record itself left out unless `include_self`); remove many IDs, skipping unknown ones. Do not range-for over `*search_by_id(...)` directly: store the optional first |
 | `get_vector(id)`, `get(id)`, `scan(options)` | Read back one vector (exactly as given; cosine indexes keep the original), one record, or pages of records in ascending ID order (`ScanOptions`: `filter`, `limit`, `after`, `with_vectors`, `with_metadata`; `Page`: `records`, `next`) |
-| `search_groups(query, GroupBy{field, groups, per_group, max_candidates}, options)` → `std::vector<CollectionGroup>` | Group-by: the best values of a field, each with its best documents. The search widens until the groups are found; a group still short is filled by an exact search among its members (up to 4,096; a filtered search beyond), so a payload index on the field keeps it cheap. With an exact single-list search the result equals grouping the full ranking. With `max_candidates`, everything comes from the best `max_candidates` documents |
-| `recommend(Recommend{positive, negative}, k, options)` → `std::vector<CollectionHit>` | Documents like some examples and unlike others, by their vectors |
 | `remove_where(filter)`, `set_metadata_where(filter, changes)`, `count_where(filter)` | Remove, change metadata of, or count every vector matching a filter; return how many matched. `remove_where` always completes; `set_metadata_where` is all or nothing |
 | `remove(id)` | Deletes it for real (swap-with-last); the ID can be added again; never allocates |
 | `update(id, vector)`, `update(id, vector, metadata)` | Replaces the vector in place (and, with metadata, the whole metadata); `false` for an unknown ID; all-or-nothing |
 | `upsert(id, vector)`, `upsert(id, vector, metadata)` | Adds or replaces; returns `true` if added |
-| `compact()`, `deleted_count()`, `capacity()` | No-op (never any holes), 0, equal to `size()` |
+| `compact()`, `deleted_count()`, `capacity()` | Drops metadata strings no longer used (there are never any holes), 0, equal to `size()` |
 | `contains(id)` | Stored and not removed |
 | `search(query, k)` | Up to k exact closest live vectors, closest first; k above `size()` returns all |
 | `size()`, `dim()`, `metric()` | Live count and settings |
@@ -171,7 +170,7 @@ Not copyable, movable. Frees its memory in the destructor.
 
 | Member | Description |
 |---|---|
-| `HnswParams { M = 16, ef_construction = 200, seed = 42, repair_on_remove = true }` | Graph settings; `M >= 2` and `ef_construction >= 1` are required, `M >= 8` is recommended |
+| `HnswParams { M = 16, ef_construction = 200, seed = 42, repair_on_remove = true, quantization, colocate_links = false }` | Graph settings; `M` of 2 to 2048 and `ef_construction >= 1` are required, `M >= 8` is recommended |
 | `HnswIndex(dim, metric, params = {})` | Creates an empty index; throws on invalid params |
 | `add(id, vector)` | Inserts into the graph; throws on a wrong dimension, NaN or infinity, or a used ID. Its neighbors are found and chosen while searches keep running (under the shared lock); the write lock is held only to link them, and only if nothing changed meanwhile (otherwise all of it is done under the write lock): the same index either way |
 | `add_batch(ids, vectors, [metadata], threads)` | Adds many vectors, all or nothing, linking them on `threads` threads (0: all cores); one thread gives the same index as `add` in order |
@@ -207,11 +206,11 @@ Not copyable, movable. Frees its memory in the destructor.
 | `Filter::eq/ne/lt/le/gt/ge(field, value)`, `between`, `in`, `has_tag`, `has_any_tag`, `has_all_tags`, `exists`, `geo_radius`, `geo_box`, `all()` | Conditions; combine with `&&`, `\|\|`, `!` |
 | `filter.is_all()`, `filter.root()` | Whether a filter matches everything (`Filter::all()`), and its condition tree, for inspection |
 | `CompiledFilter(filter, store)` | Checks a filter against a schema; `matches(slot)`, `exact_count()` |
-| `SearchOptions { filter, predicate, strategy, planner, stats, range_expand_outside }` | Optional settings for one search |
-| `Strategy { Auto, ForceExact, ForceGraph }` | How a filtered search runs |
+| `SearchOptions { probes, among, filter, predicate, strategy, planner, stats, range_expand_outside, deadline, cancel, target_recall, modifiers, diversity }` | Optional settings for one search (those not described here are in the sections below) |
+| `Strategy { Auto, ForceExact, ForceGraph, ForceAcorn }` | How a filtered search runs |
 | `PlannerParams { max_exact_matches = 2000, max_exact_fraction = 0.01, sample_size = 256, max_ef_multiplier = 32, acorn_below = 0.2, acorn_ef_multiplier = 4, fallback_factor = 1, correlation_below = 0.25, seeds = 64 }` | Planner settings (`fallback_factor`: a graph or ACORN search past that many times the estimated matches in distances scans them exactly instead, `PlanReason::ExactFallback`; `correlation_below`, `seeds`: where matches are scarce around the query, start among them, `PlanReason::Correlated`); `Strategy` is `Auto`, `ForceExact`, `ForceGraph` or `ForceAcorn` |
-| `SearchStats` | Strategy, reason, selectivity, estimated matches, `ef`, nodes visited, distances computed |
-| `Eligibility { ids, filter, predicate, exclude, rows, include_pending }` | Which slots a search may return: not removed, not pending (unless `include_pending`, for linking only), not `exclude` (an update's old version), matching the filter and predicate; `rows` restricts it to `SearchOptions::among` |
+| `SearchStats` | Strategy, reason, selectivity, estimated matches (`exact_count`: counted, not sampled), `ef`, nodes visited, distances computed, `stopped_early` |
+| `Eligibility { ids, filter, predicate, exclude, rows, filter_bits, filter_matches, include_pending }` | Which slots a search may return: not removed, not pending (unless `include_pending`, for linking only), not `exclude` (an update's old version), matching the filter and predicate; `rows` restricts it to `SearchOptions::among` |
 
 ## New index methods (`FlatIndex` and `HnswIndex`)
 
@@ -240,7 +239,6 @@ Not copyable, movable. Frees its memory in the destructor.
 | `index_distance(raw, cosine)` | `search_result.h` | A distance as indexes report it: cosine clamped at 0, NaN mapped like `ordered_distance()`. `get_distance()` kernels are unchanged |
 | `testing::set_insert_planning(on)`, `testing::insert_planning()` | `hnsw_index.h` | Tests only: insertions decided under the shared lock (on, the default) or all under the write lock (off); both give the same index, which the tests compare |
 | `in_pool_task()` | `thread_pool.h` | True on a thread running a pool task; `parallel_for()` called there runs inline, so nested batches cannot deadlock |
-| `HnswParams::M` | `hnsw_index.h` | Now limited to 2 to 2048 |
 
 ## Saving and loading
 
@@ -259,9 +257,9 @@ Not copyable, movable. Frees its memory in the destructor.
 | Name | Description |
 |---|---|
 | `SearchOptions::deadline`, `SearchOptions::cancel` | Stop a search at a moment, or when an `std::atomic<bool>` becomes true; it returns the best results found so far |
-| `SearchOptions::among` | `HnswIndex` and `SparseIndex` (`search`, `search_batch`): only these IDs, scored exactly, in time proportional to the list (unknown or removed IDs ignored; a filter and predicate still apply). `search_range`, `FlatIndex` and `DiskIndex` refuse it with `std::invalid_argument` |
+| `SearchOptions::among` | `HnswIndex` (`search`, `search_batch`), `SparseIndex` and `MultiVectorIndex` (`search`): only these IDs, scored exactly, in time proportional to the list (unknown or removed IDs ignored; a filter and predicate still apply). `search_range`, `FlatIndex` and `DiskIndex` refuse it with `std::invalid_argument` |
 | `SearchStats::stopped_early` | Whether a deadline or cancel flag stopped the search |
-| `OperationOptions` (`deadline`, `cancel`, `progress`, `threads`) | Control of `add_batch`, `compact` and `save`; `progress(done, total)` is called in order, at most about 100 times; `threads`: threads `compact` decides links on (0: one per hardware thread), the result the same whatever the number |
+| `OperationOptions` (`deadline`, `cancel`, `progress`, `threads`) | Control of `add_batch`, `compact`, `reorder`, `rebuild`, `upkeep`, `save` and `save_mapped`; `progress(done, total)` is called in order, at most about 100 times; `threads`: threads `compact` decides links on (0: one per hardware thread), the result the same whatever the number |
 | `Cancelled` (a `std::runtime_error`) | Thrown by a cancelled or late operation, after undoing it |
 
 ## Training and codecs
@@ -271,7 +269,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | Name | Description |
 |---|---|
 | `f16_to_float(h)`, `float_to_f16(f)`, `bf16_to_float(h)`, `float_to_bf16(f)` (`half.h`) | Conversions between float32 and the bits of float16 or bfloat16: to float32 exactly; from float32 rounding to nearest even, values beyond the format's range saturating to its largest |
-| `keeps_originals(q, metric, dim)` | Whether an index keeps each vector as given besides the stored one: when storage changes it (cosine normalizes, truncation shortens) and `keep_full_vectors` is on |
+| `keeps_originals(q, metric, dim)` | Whether an index keeps each vector as given besides the stored one: when storage changes it (cosine normalizes, truncation shortens) and `keep_full_vectors` is on and `originals` is not `None` |
 | `saturating_mul(a, b)` | `a * b`, or `SIZE_MAX` if that would overflow (`k * rerank_factor` never wraps) |
 | `kmeans(data, dim, KMeansParams)` | Clusters `data` (n * dim values) into `k` centroids; returns `KMeansResult` (`centroids`, `assignment`, `inertia`, `iterations_run`). Deterministic for a given seed, on every CPU and thread count |
 | `KMeansParams` | `k`, `iterations` (default 25), `seed`, `threads` (0: all cores) |
@@ -280,9 +278,9 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `SQ8Codec` | 8-bit scalar quantization: one byte per dimension; `minimum()`, `step()`, `set_range()` |
 | `BinaryCodec` | Binary quantization: one bit per dimension, with a learned threshold and spread per dimension |
 | `PQCodec(dim, metric, parts = 0)` | Product quantization: one byte per part, 256 centroids per part learned by k-means; `parts()`, `centroids()` |
-| `CodecKind`, `make_codec(kind, dim, metric, pq_subspaces = 0)` | Codec kinds (`None`, `SQ8`, `Binary`, `PQ`, `F16`, `BF16`, `RaBitQ`) and a factory |
-| `get_code_kernels()`, `get_code_kernels(isa)`, `CodeKernels` | The SIMD kernels behind code distances (`sq8_l2`, `sq8_dot`, `sq8_dot_i8`, `bits_sum`): the fastest for this CPU, or one instruction set (for tests and benchmarks) |
-| `QuantizationParams` | `codec` (`None`, `SQ8`, `Binary`, `PQ`, `F16`, `BF16`, `RaBitQ`), `train_after` (default 1,000; 0: only explicit), `rerank` (default on), `rerank_factor` (default 4), `truncate_to` (Matryoshka truncation; 0: off), `keep_full_vectors` (default on; off drops the copy of each vector as given), `pq_subspaces` (PQ parts; 0: one per 8 dimensions); in `HnswParams::quantization`, and the last `FlatIndex` constructor argument |
+| `CodecKind`, `make_codec(kind, dim, metric, pq_subspaces = 0)` | Codec kinds (`None`, `SQ8`, `Binary`, `PQ`, `F16`, `BF16`, `RaBitQ`, `RaBitQ2`, `RaBitQ4`, `PQ4`) and a factory |
+| `get_code_kernels()`, `get_code_kernels(isa)`, `CodeKernels` | The SIMD kernels behind code distances (`sq8_l2`, `sq8_dot`, `sq8_dot_i8`, `bits_sum`, and those for float16, bfloat16, 2- and 4-bit RaBitQ and PQ4): the fastest for this CPU, or one instruction set (for tests and benchmarks) |
+| `QuantizationParams` | `codec` (`None`, `SQ8`, `Binary`, `PQ`, `F16`, `BF16`, `RaBitQ`, `RaBitQ2`, `RaBitQ4`, `PQ4`), `train_after` (default 1,000; 0: only explicit), `rerank` (default on), `rerank_factor` (default 4), `truncate_to` (Matryoshka truncation; 0: off), `keep_full_vectors` (default on; off drops the copy of each vector as given), `pq_subspaces` (PQ parts; 0: one per 8 dimensions, for `PQ4` one per 2), `originals` (what is kept of each vector as given: `Exact`, `F16` or `None`); in `HnswParams::quantization`, and the fourth `FlatIndex` constructor argument (after the schema) |
 | `train_codec()`, `codec_trained()`, `get_code(id)`, `codec()`, `has_vector_values()` | On both indexes: train now (all or nothing; refused once only codes are kept), whether searches use codes, one stored code, the codec itself (for inspection), and whether full-precision vectors are still kept |
 | `VectorCodec::state()`, `restore(state)`, `clone()` | The trained state as numbers (saved in files), restoring it, and a copy |
 | `dim()`, `indexed_dim()` | On both indexes: the dimension of vectors and queries as given, and the dimensions stored and searched (fewer with truncation) |
@@ -308,7 +306,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `DiskIndex::open(path, DiskOpenOptions)` | Opens an index file, verifying everything held in memory |
 | `DiskOpenOptions` | `io_threads` (read each round's nodes concurrently; 0: one after another), `simulated_latency` (delays every read, for tests and benchmarks) |
 | `search(query, k, DiskSearchParams{L, beam_width}, options, &stats)` | Searches from disk; filters, predicates, deadlines; exact distances |
-| `search_batch`, `search_by_id`, `contains`, `get_vector`, `get`, `scan` | As for the in-memory indexes |
+| `search_batch`, `search_by_id`, `contains`, `get_vector`, `get`, `scan` | As for the in-memory indexes, except that vectors read back are the stored ones: normalized for cosine, and rounded with float16 or bfloat16 storage |
 | `read_node(node)`, `blocks_read()`, `medoid()`, `codec()`, `metadata()` | Inspection: one node as stored, blocks read since opening, the entry point, the PQ codec, the metadata |
 | `DiskIndexParams` | `graph` (`VamanaParams`), `pq_subspaces` (0: one part per 2 dimensions) |
 | `DiskIndexParams::vectors`, `DiskVectorFormat`, `DiskIndex::vector_format()` | Node vectors as `Float32`, `Float16` or `BFloat16` (format version 2): smaller files; half the reads for wide vectors |
@@ -343,7 +341,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | Name | Description |
 |---|---|
 | `open_durable(dir, ...)` | On `HnswIndex` (`dir, dim, metric, params, schema, options, stats`) and `FlatIndex` (`dir, dim, metric, schema, quantization, ivf, options, stats`): creates or recovers a durable directory |
-| `checkpoint()`, `durable()` | A snapshot and a new log segment (returns its LSN); whether the index is durable |
+| `checkpoint()`, `durable()`, `unsynced_log_bytes()` | A snapshot and a new log segment (returns its LSN); whether the index is durable; how much of the log a power failure now would lose |
 | `DurableOptions` | `keep_snapshots` (2), `durability` (`Buffered`, `Grouped`, `Synced`), `group_interval` (10 ms) |
 | `RecoveryStats` | `created`, `snapshot_lsn`, `fallbacks`, `segments`, `replayed`, `torn_bytes`, `dropped_unfinished` |
 | `attach_log(WalWriter)`, `detach_log()`, `replay(records)` | Lower level: log a non-durable index's changes yourself; replay returns whether an unfinished final operation was dropped |
@@ -373,7 +371,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 |---|---|
 | `count_facets(store, requests, slots)` (`facets.h`) | Counts every facet request over the given slots (such as a filter's matches); checks every request before counting. The indexes' and collections' `facets()` call it |
 | `field_type_name(type)` | A metadata field type's readable name, as error messages use it |
-| `stored_kind_name(kind)` (`inspect.h`) | `"flat"`, `"hnsw"`, `"sparse"`, `"collection"` or `"disk"`, as `identify` reports a file's kind |
+| `stored_kind_name(kind)` (`inspect.h`) | `"flat"`, `"hnsw"`, `"sparse"`, `"collection"`, `"disk"` or `"multivector"`, as `identify` reports a file's kind |
 | `CompareOp` | `Eq`, `Ne`, `Lt`, `Le`, `Gt`, `Ge`, for comparison filters |
 | `FieldSpec`, `SchemaMode` | A field's name and type in a `Schema`; `Strict` (only declared fields) or `Dynamic` (fields created on first use) |
 | `PlanDecision`, `PlanReason` | What the query planner chose (strategy, estimated matches and selectivity, beam width) and why, from `plan_search()` |
@@ -388,19 +386,21 @@ These are the building blocks of compressed indexes (see the [compression and in
 |---|---|
 | `Collection(options)`, `Collection::open(dir, options, stats)` | In memory, or a durable directory (created or recovered) |
 | `add`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where` | Changes, each all or nothing; `upsert` replaces the whole document |
-| `contains`, `size`, `count_where`, `get(id)` | Reading; `get` returns a `DocumentRecord` (`vector`, `text`, `sparse`, `metadata`) |
+| `contains`, `size`, `count_where`, `get(id)` | Reading; `get` returns a `DocumentRecord` (`id`, `key`, `vector`, `vectors`, `text`, `sparse`, `metadata`, `expires_at`) |
 | `search(query, k, options)` | Any combination of `CollectionQuery::vector`, `text` and `sparse`; returns `CollectionHit`s |
+| `search_groups(query, GroupBy{field, groups, per_group, max_candidates}, options)` → `std::vector<CollectionGroup>` | Group-by: the best values of a field, each with its best documents. The search widens until the groups are found; a group still short is filled by an exact search among its members (up to 4,096; a filtered search beyond), so a payload index on the field keeps it cheap. With an exact single-list search the result equals grouping the full ranking. With `max_candidates`, everything comes from the best `max_candidates` documents |
+| `recommend(Recommend{positive, negative}, k, options)` → `std::vector<CollectionHit>` | Documents like some examples and unlike others, by their vectors |
+| `facets`, `facets_for`, `create_payload_index`, `payload_indexes()`, `schema()`, `options()`, `unsynced_log_bytes()` | As for the indexes; `options()` is a copy of the settings |
 | `checkpoint()`, `durable()`, `save`, `load`, `replay` | Durability and files |
 | `dense_index()`, `text_index()`, `sparse_index()` | Read-only access to the sides (null if absent) |
 | `CollectionOptions` | `dim` (0: no dense side), `metric` (cosine), `hnsw`, `schema`, `text` (true), `bm25`, `sparse` (false), `store_text` (true), `durability`, `maintenance`, `ef` (default search beam; 0: max(candidates, 64)) |
 | `CollectionOptions::preset(dim, preset, expected_size)`, `Preset` | Ready-made settings: `Balanced`, `HighRecall`, `LowMemory` (see the user guide) |
-| `Document` | `vector`, `text`, `sparse`, `metadata`, each optional |
-| `CollectionSearchOptions` | `filter`, `predicate`, `fusion`, `rrf_k`, `vector_weight`, `text_weight`, `sparse_weight`, `candidates` (0: max(4k, 20)), `ef`, `with_metadata`, `with_text`, `deadline`, `cancel`, `stopped_early` |
-| `CollectionHit` | `id`, `score`, `vector_rank`, `text_rank`, `sparse_rank`, `vector_distance`, `text_score`, `sparse_score`, `metadata`, `text` |
+| `Document` | `vector`, `vectors`, `text`, `sparse`, `metadata`, `expires_at`, each optional |
+| `CollectionSearchOptions` | `filter`, `predicate`, `fusion`, `rrf_k`, `vector_weight`, `text_weight`, `sparse_weight`, `candidates` (0: max(4k, 20)), `ef`, `target_recall`, `with_metadata`, `with_text`, `deadline`, `cancel`, `stopped_early` |
+| `CollectionHit` | `id`, `key`, `score`, `base_score`, `vector_rank`, `text_rank`, `sparse_rank`, `vector_distance`, `text_score`, `sparse_score`, `vectors`, `metadata`, `text` |
 | `Collection::scan(options)` → `CollectionPage { documents, next }` | Every document, a page at a time in ascending ID order, optionally filtered; `CollectionScanOptions { filter, limit, after, with_vectors, with_text, with_metadata }` |
-
 | `CollectionOptions::vectors`, `VectorField { name, dim, metric, multi, hnsw }`; `Document::vectors`, `CollectionQuery::vectors`, `CollectionSearchOptions::vector_weights`, `CollectionHit::vectors` | Named vectors |
-| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has the collection's operations, on one tenant's documents, and `clear()` |
+| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has most of the collection's operations (not `remove_batch`, `set_metadata_where`, `facets_for`, or `set_metadata` by key), on one tenant's documents, and `clear()` |
 | `rebuild(options)` | Every graph built again, text and sparse sides compacted, while searches and changes continue |
 | `vector_index(field, tenant)`, `multivector_index(field, tenant)` | Read-only access to named vectors' indexes |
 
@@ -437,7 +437,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 |---|---|
 | `observe(observer, ObserveOptions { name, recall_every })` | On every index and collection |
 | `Observer { on_search(SearchEvent), on_operation(OperationEvent) }` | Your own; `ObserverList` joins several |
-| `Metrics`: `prometheus()`, `otlp_json(resource)`, `value`, `quantile`, `add`, `set`, `observe`, `clear`; `MetricsObserver(metrics)` | Counters and histograms |
+| `Metrics`: `prometheus()`, `otlp_json(resource)`, `value`, `quantile`, `add`, `set`, `observe`, `describe`, `clear`; `MetricsObserver(metrics)` | Counters and histograms |
 | `LogObserver(function, Options { slow_search, slow_change })` | JSON lines about what was slow or failed |
 
 See [Observability](observability.md).

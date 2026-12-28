@@ -73,7 +73,8 @@ class HnswLiteVectorStore(VectorStore):
     # -- changes
     def add_texts(self, texts: Iterable[str], metadatas: Optional[List[dict]] = None, *, ids: Optional[Sequence[Optional[str]]] = None,
                   **kwargs: Any) -> List[str]:
-        """Adds texts, replacing those stored under the same ids. All or nothing."""
+        """Adds texts, replacing those stored under the same ids. An error leaves the
+        ones before it stored."""
         texts = list(texts)
         return self.add_embeddings(texts, self._embedding.embed_documents(texts) if texts else [], metadatas, ids=ids)
 

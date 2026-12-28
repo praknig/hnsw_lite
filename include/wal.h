@@ -17,7 +17,7 @@
  *
  * Reading after a crash distinguishes a torn tail (the last write cut short:
  * normal, and discarded) from corruption (an error):
- *  - an incomplete header, or a record extending past the end: torn tail;
+ *  - an incomplete record header, or a record extending past the end: torn tail;
  *  - an invalid record that ends exactly at the end of the file: torn tail (a
  *    partial write left garbage in place);
  *  - but in both cases, a complete valid record somewhere after it: corruption

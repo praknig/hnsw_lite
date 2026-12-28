@@ -189,7 +189,7 @@ Added for stage A: C11 predicates searching their own index while a writer is qu
 
 `add_batch` is all-or-nothing: if any vector or ID in the batch is invalid, nothing is inserted.
 
-**As built:** these scenarios became the `add_batch` group, numbered B1 to B19 (test `c20` already existed). Scenarios about searches running during inserts (C25, C28, C29) are deferred with that option, since searches wait for a batch. B20, the build speedup, is measured with `bench_baseline --threads=N` rather than a test.
+**As built:** these scenarios became the `add_batch` group, numbered B1 to B20 (test `c20` already existed). Scenarios about searches running during inserts (C25, C28, C29) were deferred at first; `add_batch` now leaves searches running, and tests `b09` and `b20` cover it. The build speedup is measured with `bench_baseline --threads=N` rather than a test.
 
 | ID | Scenario | Type |
 |---|---|---|
@@ -205,7 +205,7 @@ Added for stage A: C11 predicates searching their own index while a writer is qu
 | C29 | The fixed shelf table is full: clean error, no corruption | E |
 | C30 | Single-threaded builds stay fully reproducible | P |
 
-**CI:** the ThreadSanitizer job runs the `concurrency`, `deletion` and `update` groups, so data races are caught on every pull request.
+**CI:** the ThreadSanitizer job runs the threaded groups (`concurrency`, `deletion`, `add_batch` and others), so data races are caught on every pull request.
 
 ---
 

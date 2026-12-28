@@ -3,7 +3,7 @@
 How hnsw-lite is tested: the test suite and its runner, code coverage, the CI pipeline, and the bugs testing has found.
 
 
-The Python package has its own pytest suite in `python/tests` (561 tests, 360 of which compare with another library and need it installed: conversions of every NumPy dtype and layout, ID checks, metadata types, every filter, both indexes against brute force, saving, loading, durability, parallel searches from Python threads, collections, pandas loading and results, scans and facets, group-by, recommendations and reranking, Arrow and Parquet round trips, the importers (with hnswlib files damaged at every byte), and the hnswlib-compatible module, whose differential tests run the same code against hnswlib itself when it is installed; the modules with the APIs of Faiss, Annoy, Voyager, USearch, ChromaDB and Qdrant are compared in the same way, on about 340 unusual cases and on random operations and filters, and tested for failed batches, a full disk, damaged files, threads, several clients and processes at once, and a process killed while writing). CI builds the package and runs it on Linux and Windows (the `python` job) and macOS (steps of the macOS build job), with Python 3.9 and 3.13: `pip install ".[test]"` and `python -m pytest`. The job for Linux and Python 3.13 also installs LangChain, LlamaIndex and all seven libraries, and sets `HNSW_LITE_NO_SKIPS=1`, with which a skipped test fails. The `Wheels` workflow builds all 25 wheels (Linux x86-64 and ARM64, macOS Intel and Apple Silicon, Windows; CPython 3.9 to 3.13) with cibuildwheel and runs the same suite against each one installed in a clean environment, on pull requests touching the library or the package.
+The Python package has its own pytest suite in `python/tests` (733 tests, about half of which need another library installed: conversions of every NumPy dtype and layout, ID checks, metadata types, every filter, both indexes against brute force, saving, loading, durability, parallel searches from Python threads, collections, pandas loading and results, scans and facets, group-by, recommendations and reranking, Arrow and Parquet round trips, the importers (with hnswlib files cut at every byte, and every byte of their header damaged), and the hnswlib-compatible module, whose differential tests run the same code against hnswlib itself when it is installed; the modules with the APIs of Faiss, Annoy, Voyager, USearch, ChromaDB and Qdrant are compared in the same way, on about 340 unusual cases and on random operations and filters, and tested for failed batches, a full disk, damaged files, threads, several clients and processes at once, and a process killed while writing). CI builds the package and runs it on Linux and Windows (the `python` job) and macOS (steps of the macOS build job), with Python 3.9 and 3.13: `pip install ".[test]"` and `python -m pytest`. The job for Linux and Python 3.13 also installs LangChain, LlamaIndex and all seven libraries, and sets `HNSW_LITE_NO_SKIPS=1`, with which a skipped test fails. The `Wheels` workflow builds all 20 wheels (Linux x86-64 and ARM64, macOS on Apple Silicon, Windows; CPython 3.9 to 3.13) with cibuildwheel and runs the same suite against each one installed in a clean environment, on pull requests touching the library or the package.
 
 ## Fuzzing
 
@@ -40,7 +40,7 @@ The Python package has its own pytest suite in `python/tests` (561 tests, 360 of
 | `codec` | 23 | Phase Q0: k-means finding separated clusters; bit-identical results across runs and thread counts; a fixed answer every platform must reproduce; k equal to the number of points, k of 1, identical points, duplicates with many centroids; invalid input; out of memory. SQ8: round-trip error at most half a level; constant dimensions stored exactly and values outside the range clamped; distances matching the decoded vectors for every metric; ranking close to full precision; fixed-answer codes (expected values computed independently with NumPy float32); misuse rejected; restoring a trained range; the codec factory. The SIMD code kernels: every instruction set the CPU supports against plain C++, at every length from 0 to 130 and unaligned addresses, and the binary bit order one bit at a time (a reversed order was shown to be caught); the integer SQ8 kernel exact against plain C++ on every instruction set and length, at the saturation extremes (`q0_17`); SQ8 inner-product and cosine distances within their proven error bound (`q0_09`); RaBitQ: the estimator's error falling with dimension, deterministic codes, state round trips and refusals, the zero residual, recall against the binary codec at equal bits, every index path with codes kept byte for byte through compaction and rebuild, saving and loading (`q0_18` to `q0_21`) |
 | `sq8` | 12 | Phase Q1: untrained means full precision (identical results); automatic training at the threshold (single adds and batches) and explicit training (with its errors); recall for every metric with and without re-ranking, HNSW and Flat; codes following every path (removals, reuse, updates, upserts, batches, a cancelled batch, compaction); saving and loading byte for byte, trained or not; every truncation and flipped bit of SQ8 files, and seven invalid values behind valid checksums (each confirmed to be rejected by its own rule); batch, filtered and exact searches with codes, range searches at full precision; out of memory in training and adding; searching while another thread trains; older files without a codec; invalid settings |
 | `matryoshka` | 11 | Phase Q2: identical results (IDs and distances) to an ordinary index of the first N values, for every metric, HNSW and Flat (confirmed to fail if the wrong dimensions are kept); vectors read back in full by `get_vector`, `get`, `scan` and `search_by_id`; inputs checked in full (wrong sizes, NaN in the part cut off); settings (the full dimension means off, a larger truncation is rejected, a single dimension works); with SQ8; saving and loading byte for byte; every slot path keeping full vectors; every truncation and flipped bit of a file, and a truncation larger than the dimension; batch and range searches; truncation without a codec; out of memory |
-| `lean` | 15 | Cosine originals kept exactly, as float16 or not at all: identical searches, every change, files, logs, out of memory (`or01` to `or06`). Resident memory of unused storage (Linux: 100 vectors in an HNSW and a flat index take about 1 MB, or about 7 MB where transparent huge pages are set to `always`, as on GitHub's runners, since each block's first write then brings in a 2 MB page; filled blocks took 25 MB, and the test fails above 12 MB); `keep_full_vectors = false`: truncating indexes give identical results to keeping full vectors and return the stored first N values (every metric, HNSW and Flat); cosine indexes return normalized vectors; every slot path, with `search_by_id` and `compact` rebuilding inputs from stored vectors; saving and loading byte for byte, with smaller files; damaged files and an invalid flag; a flipped flag detected; with SQ8; the default keeps everything |
+| `lean` | 15 | Cosine originals kept exactly, as float16 or not at all: identical searches, every change, files, logs, out of memory (`or01` to `or06`). Resident memory of unused storage (Linux: 100 vectors in an HNSW and a flat index take 1 to 2 MB; filled blocks took 25 MB, and the test fails above 4 MB. It turns transparent huge pages off while measuring; where a kernel cannot, the limit is 12 MB); `keep_full_vectors = false`: truncating indexes give identical results to keeping full vectors and return the stored first N values (every metric, HNSW and Flat); cosine indexes return normalized vectors; every slot path, with `search_by_id` and `compact` rebuilding inputs from stored vectors; saving and loading byte for byte, with smaller files; damaged files and an invalid flag; a flipped flag detected; with SQ8; the default keeps everything |
 | `review` | 4 | A review of phases Q0 to Q2 and `keep_full_vectors`: a range search inside a coded search's predicate (checked on every call); a huge `rerank_factor`; a **model-based test**: 24 random configurations (metric, dimension, truncation, SQ8 trained automatically or explicitly, re-ranking, keeping full vectors), 300 random operations each (adds with duplicate and very large vectors, removals, updates, upserts, batches including refused ones, `remove_batch`, `compact`, training, `search_by_id`, saving and reloading), every one followed by a full check against a simple model (sizes, every vector read back, exact HNSW against Flat up to the order of ties, codes, byte-identical saving); and compaction never changing stored vectors |
 | `codes_only` | 8 | SQ8 keeping only codes: floats kept until training and dropped after it, with recall for every metric (HNSW and Flat) and vectors read back within half a step; every slot path (removals, reuse, updates, upserts, batches, a cancelled batch, `compact`) and every kind of search from codes; saving and loading byte for byte, with a much smaller file; training again refused; every truncation and flipped bit of a file, and three inconsistent files behind valid checksums (each confirmed rejected by its own rule); searching while another thread trains and drops the floats; out of memory (training all or nothing, floats kept on failure); with truncation and cosine |
 | `binary` | 12 | Phase Q3: code sizes and bit order; a fixed answer every CPU must reproduce (expected values computed independently with NumPy float32); distances matching decoded vectors for every metric; decode then encode exact (constant dimensions included); misuse rejected; recall with and without re-ranking, by `rerank_factor` and `ef`, and with codes only; every slot path, keeping full vectors or not; saving and loading byte for byte; every truncation and flipped bit of a file, and a negative spread; with truncation; training final with codes only; out of memory. A golden file with binary codes (`golden_hnsw_binary_v3.bin`) must be reproduced on every platform |
@@ -81,7 +81,7 @@ The Python package has its own pytest suite in `python/tests` (561 tests, 360 of
 | `vector_files` | 4 | `.fvecs`, `.bvecs`, `.ivecs` and `.fbin`: exact bytes, parts of large files, damaged and wrong files |
 | `server` | 13 | HTTP requests split at every byte; requests that must be refused; every route; keys and tenants; restarts; other sites' pages refused; slow, silent and very many clients; answers of megabytes; collections created and deleted under load; the OpenAPI description |
 
-Tests share large indexes where possible: a 3,000-vector HNSW and Flat pair per metric is built the first time a test needs it, then reused, so the whole suite runs in about 4 to 7 minutes in Release as one process (measured: 252 s in a one-core sandbox, 249 to 445 s on a 20-thread laptop), and in about a minute through CTest on 20 threads.
+In the older groups, "every metric" means L2, inner product and cosine; L1 and Hamming came later and have the `metrics` group. Tests share large indexes where possible: a 3,000-vector HNSW and Flat pair per metric is built the first time a test needs it, then reused, so the whole suite runs in about 4 to 7 minutes in Release as one process (measured: 252 s in a one-core sandbox, 249 to 445 s on a 20-thread laptop), and in about a minute through CTest on 20 threads.
 
 **Running tests at will:**
 
@@ -103,13 +103,13 @@ On Windows the program is `.\build\test_comprehensive.exe`. In CLion, put the sa
 **Output.** Each test prints PASS, FAIL or SKIP with its time. A failing check prints its line number and expression, and the test continues (`CHECK`) unless the check was essential (`REQUIRE`). The run ends with a summary listing every failed test, and the exit code is non-zero if anything failed:
 
 ```
-hnsw-lite comprehensive tests | kernel: avx512 | 971 of 971 tests selected
+hnsw-lite comprehensive tests | kernel: avx512 | 1135 of 1135 tests selected
 
 [layer1]
   PASS  round_up_boundaries                                0.0 ms
   PASS  constants                                          0.0 ms
   ...
-971 passed, 0 failed, 0 skipped, 0 not run, 300090 checks, 196.81 s
+1135 passed, 0 failed, 0 skipped, 0 not run, ... checks, ... s
 All selected tests passed.
 ```
 
@@ -124,21 +124,17 @@ TEST(flat, my_new_case) {
 }
 ```
 
-**How the out-of-memory tests work.** The test program replaces the global `operator new` and `operator delete` with versions that behave normally until told to fail the Nth allocation. Each test runs an operation with N = 0, then 1, then 2, and so on, until it completes without hitting the failure, so *every* allocation point is tried. After each failure it checks that nothing changed (or, for HNSW inserts, that the index is still consistent and searchable). AddressSanitizer and ThreadSanitizer install their own allocators, so under them these 30 tests report SKIP; define `HNSW_TEST_NO_ALLOC_HOOK` to turn the hook off manually.
+**How the out-of-memory tests work.** The test program replaces the global `operator new` and `operator delete` with versions that behave normally until told to fail the Nth allocation. Each test runs an operation with N = 0, then 1, then 2, and so on, until it completes without hitting the failure, so *every* allocation point is tried. After each failure it checks that nothing changed (or, for HNSW inserts, that the index is still consistent and searchable). AddressSanitizer and ThreadSanitizer install their own allocators, so under them these tests (52 of them) report SKIP; define `HNSW_TEST_NO_ALLOC_HOOK` to turn the hook off manually.
 
 ### Code coverage
 
-Coverage is measured with gcov and gcovr. On the library code:
+Coverage of the library code is measured with gcov and gcovr. CI requires at least 99% of lines and 97% of branches; the Coverage job's report has the current figures.
 
-| Measure | Covered |
-|---|---|
-| Lines | **100%** (1,750 of 1,750) |
-| Branches | **98%** (1,636 of 1,670) |
-
-Excluded from measurement, each marked in the source with a `GCOVR_EXCL` comment that states the reason:
+Excluded from measurement, each marked in the source with a `GCOVR_EXCL` comment, nearly always with the reason. The main kinds:
 
 - **CPU-dependent branches** in `dispatch.cpp` (what happens on CPUs without AVX2 or AVX-512). They can only run on such CPUs; the emulated Nehalem and Haswell runs cover them.
 - **Untestable code:** the arena's `assert`, the 4-billion-vector limit, the visited-list pool's safety-net `catch` (unreachable since room is reserved in advance), a gcov artifact on a closing brace, and three purely defensive branches (unique entry lists, a never-empty result, self-links that cannot exist).
+- **Failures a test cannot cause:** a disk, file, stream or socket failing at a given moment, inputs of many gigabytes, big-endian machines, and the compiler's one-time initialization guards.
 
 The NEON kernel file is excluded on x86 because it compiles to nothing there. Likewise, the CI coverage job excludes any SIMD kernel its runner's CPU cannot execute (GitHub's Linux runners usually lack AVX-512); those kernels are still tested on any machine that supports them. When the concurrency tests run, plain gcov counters race between threads and can move a branch count by one, which is why the branch figure can read 99% locally; the CI coverage job uses `-fprofile-update=atomic` for exact counts.
 
@@ -148,7 +144,7 @@ The NEON kernel file is excluded on x86 because it compiles to nothing there. Li
 cmake -B build-cov -DCMAKE_BUILD_TYPE=Debug "-DCMAKE_CXX_FLAGS=--coverage -O0 -fno-inline -fprofile-update=atomic" -DCMAKE_EXE_LINKER_FLAGS=--coverage
 cmake --build build-cov --target test_comprehensive
 ./build-cov/test_comprehensive
-gcovr -r . build-cov --merge-lines --filter "$PWD/include/" --filter "$PWD/src/" --exclude "$PWD/src/distance_neon.cpp" --exclude-unreachable-branches --exclude-throw-branches --html-details coverage.html
+gcovr -r . build-cov --merge-lines --filter "$PWD/include/" --filter "$PWD/src/" --exclude "$PWD/src/distance_neon.cpp" --exclude-unreachable-branches --exclude-throw-branches --gcov-ignore-parse-errors=negative_hits.warn_once_per_file --gcov-suspicious-hits-threshold 1099511627776 --html-details coverage.html
 ```
 
 **What the coverage audit found.** The first measurement showed 99% of lines and 94% of branches. Each gap was either tested, or excluded with a reason. Closing them added 10 tests and found one real bug (number 11 below): with graph repair turned off and nearly everything removed, a search could start in a region of the graph that reaches no live vector and return nothing at all.
@@ -157,77 +153,22 @@ gcovr -r . build-cov --merge-lines --filter "$PWD/include/" --filter "$PWD/src/"
 
 ### CTest
 
-CTest runs the comprehensive suite as one entry per group, the heaviest groups split into shards (`--shard K/N` runs every N-th test of a group; `disk` in 4, `pq`, `binary`, `codes_only`, `sq8`, `add_batch`, `deletion`, `control` and `upkeep` in 2), 80 entries in total. Each CTest entry runs one group, or one shard of a heavy group, so its log starts with a line such as `12 of 1,135 tests selected`: that entry's share, not tests left out. Together the 80 entries run all 1,135 tests; `test_comprehensive` on its own runs them all in one process. Shards start first, so a parallel run (`ctest -j 4`) is not held up by one long group. In CI every job runs four entries at a time (`CTEST_PARALLEL_LEVEL`), and the emulated-CPU jobs run the same entries, read from `ctest -N -V`, each under QEMU. Each group runs in its own process, so a crash in one group cannot stop the others:
+CTest runs the comprehensive suite as one entry per group, the heaviest groups split into shards (`--shard K/N` runs every N-th test of a group; `disk` in 4, `pq`, `binary`, `codes_only`, `sq8`, `add_batch`, `deletion`, `control`, `upkeep`, `durable`, `concurrency`, `hnsw`, `collection` and `maintenance` in 2), 80 entries in total. Four more run the other test programs: `c_abi`, `adversarial`, `races` and `cli`. Each CTest entry runs one group, or one shard of a heavy group, so its log starts with a line such as `12 of 1,135 tests selected`: that entry's share, not tests left out. Together the 80 entries run all 1,135 tests; `test_comprehensive` on its own runs them all in one process. Shards start first, so a parallel run (`ctest -j 4`) is not held up by one long group. In CI every job runs four entries at a time (`CTEST_PARALLEL_LEVEL`), and the emulated-CPU jobs run the same entries, read from `ctest -N -V`, each under QEMU. Each group runs in its own process, so a crash in one group cannot stop the others. `ctest -N` lists them:
+
+```
+  Test  #1: comprehensive.layer1
+  Test  #2: comprehensive.layer2
+  ...
+  Test #80: comprehensive.server
+  Test #81: c_abi
+  Test #82: adversarial
+  Test #83: races
+  Test #84: cli
+
+Total Tests: 84
+```
 
 The environment variable `HNSW_LITE_TEST_EXCLUDE` adds exclusions (space- or comma-separated, like `--exclude`) to every run, including runs through CTest, which cannot pass arguments: CI's sanitizer job uses it to skip the seven heavy measurement tests, which run natively on every platform.
-
-```
- 1/80 Test # 1: comprehensive.layer1 .............   Passed
- 2/80 Test # 2: comprehensive.layer2 .............   Passed
- 3/80 Test # 3: comprehensive.helpers ............   Passed
- 4/80 Test # 4: comprehensive.flat ...............   Passed
- 5/80 Test # 5: comprehensive.hnsw ...............   Passed
- 6/80 Test # 6: comprehensive.robustness .........   Passed
- 7/80 Test # 7: comprehensive.deletion.1of2 ......   Passed
- 8/80 Test # 8: comprehensive.deletion.2of2 ......   Passed
- 9/80 Test # 9: comprehensive.concurrency ........   Passed
-10/80 Test #10: comprehensive.metadata ...........   Passed
-11/80 Test #11: comprehensive.filter .............   Passed
-12/80 Test #12: comprehensive.planner ............   Passed
-13/80 Test #13: comprehensive.payload ............   Passed
-14/80 Test #14: comprehensive.batch ..............   Passed
-15/80 Test #15: comprehensive.range ..............   Passed
-16/80 Test #16: comprehensive.search_e2e .........   Passed
-17/80 Test #17: comprehensive.update .............   Passed
-18/80 Test #18: comprehensive.hardening ..........   Passed
-19/80 Test #19: comprehensive.persistence ........   Passed
-20/80 Test #20: comprehensive.add_batch.1of2 .....   Passed
-21/80 Test #21: comprehensive.add_batch.2of2 .....   Passed
-22/80 Test #22: comprehensive.bulk ...............   Passed
-23/80 Test #23: comprehensive.records ............   Passed
-24/80 Test #24: comprehensive.control.1of2 .......   Passed
-25/80 Test #25: comprehensive.control.2of2 .......   Passed
-26/80 Test #26: comprehensive.codec ..............   Passed
-27/80 Test #27: comprehensive.sq8.1of2 ...........   Passed
-28/80 Test #28: comprehensive.sq8.2of2 ...........   Passed
-29/80 Test #29: comprehensive.matryoshka .........   Passed
-30/80 Test #30: comprehensive.lean ...............   Passed
-31/80 Test #31: comprehensive.review .............   Passed
-32/80 Test #32: comprehensive.codes_only.1of2 ....   Passed
-33/80 Test #33: comprehensive.codes_only.2of2 ....   Passed
-34/80 Test #34: comprehensive.binary.1of2 ........   Passed
-35/80 Test #35: comprehensive.binary.2of2 ........   Passed
-36/80 Test #36: comprehensive.pq.1of2 ............   Passed
-37/80 Test #37: comprehensive.pq.2of2 ............   Passed
-38/80 Test #38: comprehensive.ivf ................   Passed
-39/80 Test #39: comprehensive.edges ..............   Passed
-40/80 Test #40: comprehensive.vamana .............   Passed
-41/80 Test #41: comprehensive.disk.1of4 ..........   Passed
-42/80 Test #42: comprehensive.disk.2of4 ..........   Passed
-43/80 Test #43: comprehensive.disk.3of4 ..........   Passed
-44/80 Test #44: comprehensive.disk.4of4 ..........   Passed
-45/80 Test #45: comprehensive.health .............   Passed
-46/80 Test #46: comprehensive.upkeep.1of2 ........   Passed
-47/80 Test #47: comprehensive.upkeep.2of2 ........   Passed
-48/80 Test #48: comprehensive.rebuild ............   Passed
-49/80 Test #49: comprehensive.wal ................   Passed
-50/80 Test #50: comprehensive.durable ............   Passed
-51/80 Test #51: comprehensive.sparse .............   Passed
-52/80 Test #52: comprehensive.collection .........   Passed
-53/80 Test #53: comprehensive.maintenance ........   Passed
-54/80 Test #54: comprehensive.presets ............   Passed
-55/80 Test #55: comprehensive.acorn ..............   Passed
-56/80 Test #56: comprehensive.reorder ............   Passed
-57/80 Test #57: comprehensive.scoring ............   Passed
-58/80 Test #58: comprehensive.features ...........   Passed
-59/80 Test #59: comprehensive.half ...............   Passed
-60/80 Test #60: comprehensive.facets .............   Passed
-61/80 Test #61: comprehensive.stress .............   Passed
-62/80 Test #62: comprehensive.e2e ................   Passed
-63/80 Test #63: adversarial ......................   Passed
-64/80 Test #64: races ............................   Passed
-65/80 Test #65: cli ..............................   Passed
-```
 
 Run one group through CTest with, for example, `ctest --test-dir build -R comprehensive.hnsw`.
 
@@ -239,10 +180,10 @@ A Debug build runs the comprehensive suite many times slower than Release, and s
 
   | CPU | Kernel versions tested | Version chosen |
   |---|---|---|
-  | Modern x86-64 with AVX-512 | scalar, AVX2, AVX-512 | AVX-512 |
+  | Modern x86-64 with AVX-512 | scalar, AVX2, AVX-512, and AVX-512 VNNI and FP16 where the CPU has them | the newest the CPU has |
   | Emulated Intel Haswell (2013) | scalar, AVX2 | AVX2 |
   | Emulated Intel Nehalem (2008) | scalar | scalar |
-  | 64-bit ARM (CI: Apple Silicon and Linux ARM64 machines) | scalar, NEON | NEON |
+  | 64-bit ARM (CI: Apple Silicon and Linux ARM64 machines) | scalar, NEON, and NEON dot product and FP16 where the CPU has them | the newest the CPU has |
 
 - **Compilers:** all tests pass with GCC 13, GCC 16 (MinGW, on Windows), Clang 15 and Clang 18. MSVC, MinGW on Windows and Apple Clang are covered by the [CI pipeline](#continuous-integration), which also runs the suite on real ARM hardware.
 - **Sanitizers:** all tests pass with AddressSanitizer and UndefinedBehaviorSanitizer (the out-of-memory tests are skipped there), and the threaded groups pass under ThreadSanitizer with no data races reported.
@@ -312,7 +253,7 @@ A Debug build runs the comprehensive suite many times slower than Release, and s
 
 **Found while building training and codecs:**
 
-35. **Floating-point contraction would have made ARM builds differ.** GCC fuses `a * b + c` into one instruction by default on ARM, changing rounding: built for ARM64 without `-ffp-contract=off`, SQ8 distances differed in their last bits from x86. Found by fingerprinting exact results on x86, emulated ARM64 with the flag, and without it. `kmeans.cpp` and `codec.cpp` are built with the flag, and fixed-answer tests run on every CI platform.
+35. **Floating-point contraction would have made ARM builds differ.** GCC fuses `a * b + c` into one instruction by default on ARM, changing rounding: built for ARM64 without `-ffp-contract=off`, SQ8 distances differed in their last bits from x86. Found by fingerprinting exact results on x86, emulated ARM64 with the flag, and without it. `kmeans.cpp`, `codec.cpp` and, since then, `sparse.cpp` are built with the flag, and fixed-answer tests run on every CI platform.
 
 **Found while building `keep_full_vectors`:**
 
@@ -359,7 +300,7 @@ A Debug build runs the comprehensive suite many times slower than Release, and s
 55. **Skipping full partitions cost recall** (0.952 instead of 1.000): vectors pushed out of their nearest partition lose their natural neighbors. Measured across partition counts; the automatic count now allows two thirds of slack, which restored 1.000.
 56. **`near` is a macro on Windows.** `<windows.h>` defines `near` and `far` (from 16-bit Windows), so a variable named `near` broke the MinGW build while GCC and Clang on Linux compiled it; found by the MinGW check before delivery and renamed.
 57. **On Windows, an open index file could not be deleted or replaced.** Found by the first Windows run of the disk tests: 19 failed, exactly those that removed or rebuilt an index file while an index still had it open (every test that closed it first passed). POSIX allows both; Windows only for files opened with `FILE_SHARE_DELETE`, which `BlockFile` lacked, so rebuilding an index in place while a server had it open would also have failed on Windows only. `BlockFile` now opens with it. The second Windows run showed that this fixed deleting but not replacing (`dk06` and `dk35` rebuild an index in place while it is open): `std::filesystem::rename` uses `MoveFileEx`, which refuses to replace an open file even then. Building now replaces files with a rename with POSIX semantics (atomic; Windows 10 or later on NTFS), falling back to `MoveFileEx`, then to moving the open file aside. `dk35` replaces and deletes a file while two indexes have it open; it no longer asserts that a deleted file's name disappears at once, which older Windows delays until its last reader closes.
-58. **The slowest CI jobs ran out of time.** The ASan job was cancelled at its 30-minute limit while running the `vamana` group: the suite had grown to 746 tests, and the newest groups (graph building, partitioned builds) are the most expensive in unoptimized sanitizer builds. The ASan, coverage and ThreadSanitizer jobs now run their groups four at a time through CTest (`-j 4`), the emulated-CPU jobs one emulated process per group, four at a time, and their limits are 60 minutes. Every test still runs in every job. Temporary file names now carry a per-process token, so parallel groups and parallel runs never share a file. The first parallel runs found two more problems: the emulated jobs took every line of `--list` as a group, including its closing summary line ("746 of 746 tests"), now filtered to `group.test` lines; and `t02` failed on Windows (MinGW), whose sub-millisecond sleeps round down to nothing, so the search it meant to slow down finished before the cancel arrived. `t02` now synchronizes instead of sleeping: its predicate waits, at the 100th call, until the other thread has set the cancel flag.
+58. **The slowest CI jobs ran out of time.** The ASan job was cancelled at its 30-minute limit while running the `vamana` group: the suite had grown to 746 tests, and the newest groups (graph building, partitioned builds) are the most expensive in unoptimized sanitizer builds. The ASan, coverage and ThreadSanitizer jobs now run their groups four at a time through CTest (`-j 4`), the emulated-CPU jobs one emulated process per group, four at a time, and their limits became 60 minutes. (Both have changed since: see number 87 and the [table of jobs](#continuous-integration).) Temporary file names now carry a per-process token, so parallel groups and parallel runs never share a file. The first parallel runs found two more problems: the emulated jobs took every line of `--list` as a group, including its closing summary line ("746 of 746 tests"), now filtered to `group.test` lines; and `t02` failed on Windows (MinGW), whose sub-millisecond sleeps round down to nothing, so the search it meant to slow down finished before the cancel arrived. `t02` now synchronizes instead of sleeping: its predicate waits, at the 100th call, until the other thread has set the cancel flag.
 59. **Branch coverage fell below its gate (96.5% against 97%)**, first hidden by a report error: `gcovr` rejects hit counts above 2^32 as a sign of an old `gcov` bug, but the distance kernels genuinely run billions of times; its threshold is now 2^40. Measuring the new code's uncovered branches found the next three problems; tests now cover the rest (invalid settings, cosine merges, headers invalid behind valid checksums, rarely used search paths), and branches that cannot be reached in a test (write failures, 4 GB limits, a counter wrapping after 4 billion searches) are marked with their reasons. Vamana went from 94% to 98% of branches, the disk index from 91% to 96%.
 60. **Partitioned builds of mostly identical vectors left 386 of 1,200 vectors unreachable** (`dk37`): the merge's pruning broke equal distances by node number, the problem Vamana's own pruning had in Q6a, here through a second path. It now orders them by a hash of the pair, which left 75 unreachable.
 61. **Merged graphs had no connectivity repair**, unlike graphs built in memory: graphs built per partition need not join into one reachable whole. The merge now builds an adjacency table and repairs it before writing, as Vamana does.
@@ -466,7 +407,7 @@ A Debug build runs the comprehensive suite many times slower than Release, and s
 114. **A reloaded collection reported its strict schema as dynamic.** The schema was still enforced (the metadata store keeps it), but `options().schema` was not restored on load, so code consulting it, the new strict-schema check included, saw an empty dynamic schema (`fe05`).
 115. **Hybrid modifiers could not reach beyond each side's default depth.** The fused pool grew with `ScoreModifiers::pool`, but each side still retrieved max(4k, 20), so a boosted document outside it could never be promoted; each side now retrieves at least the pool (`fe06`).
 116. **A huge but finite planner multiplier overflowed the beam width (found by fuzzing the HNSW loader).** `max_ef_multiplier` and `acorn_ef_multiplier` are checked to be finite and at least 1, so 1e300 passes; `ef` times it then exceeds `size_t`, and converting such a double is undefined behavior (the clamp to the index size came after the conversion). Three places did it: the planner's graph beam, ACORN's beam, and ACORN's fallback. `clamped_count()` (`common.h`) now clamps before converting. The planner code predates the fuzzing job, which found it at random (once in about 35,000 inputs); `pl19` reproduces it deterministically, failing under UBSan on the old code (`query_planner.cpp:369`) and passing on the fix.
-117. **A simulated latency shorter than asked, on Windows.** `BlockFile`'s simulated storage latency slept with `std::this_thread::sleep_for`, and `co15` checks that a read takes at least that long by `steady_clock`. MinGW sleeps with the coarse Windows timer while `steady_clock` reads the precise performance counter, so the sleep could end slightly early by that clock, and `co15` failed now and then in the Windows job only. The wait now finishes against `steady_clock` itself, so it lasts at least the latency on every platform. No other test asserts a minimum elapsed time, and this is the library's only sleep.
+117. **A simulated latency shorter than asked, on Windows.** `BlockFile`'s simulated storage latency slept with `std::this_thread::sleep_for`, and `co15` checks that a read takes at least that long by `steady_clock`. MinGW sleeps with the coarse Windows timer while `steady_clock` reads the precise performance counter, so the sleep could end slightly early by that clock, and `co15` failed now and then in the Windows job only. The wait now finishes against `steady_clock` itself, so it lasts at least the latency on every platform. No other test asserts a minimum elapsed time, and this was then the library's only sleep.
 
 **Found while building half precision and the compact ID map (by measuring, before delivering):**
 
@@ -484,7 +425,7 @@ A Debug build runs the comprehensive suite many times slower than Release, and s
 126. **RaBitQ: codes unvalidated on load, and extreme values encoded to NaN.** Found by reviewing the new codec for adversarial input: the loader now refuses impossible lengths and alignments (`q0_23`), and encode and prepare work in double on unit vectors (`q0_22`).
 127. **The fallback's budget conversion was undefined for huge factors** (`fallback_factor` 1e300, a valid finite setting): now saturated (`a4`).
 
-**The command-line tool** has its own CTest entry, `cli` (`tests/test_cli.cpp`): it builds files and durable directories of every kind, runs the `hnsw-lite` program built with it on each, and checks every command's output and exit status (0, 1 for damaged or foreign input, 2 for usage errors), both export formats, that durable directories are byte for byte unchanged afterwards, and that no temporary copy remains.
+**The command-line tool** has its own CTest entry, `cli` (`tests/test_cli.cpp`): it builds files and durable directories of every kind, runs the `hnsw-lite` program built with it on each, and checks every command's output and exit status (0, 1 for damaged or foreign input, 2 for usage errors), both export formats, conversions between every kind and back, compaction, starting and stopping the server, that the commands that only read leave durable directories byte for byte unchanged, and that no temporary copy remains.
 
 The model-based test also showed two expected behaviors, now documented: results with equal distances may come in a different order in HNSW and Flat (and after `compact()`), and inner-product indexes whose vectors differ in length by orders of magnitude leave some vectors hard to reach.
 
@@ -498,7 +439,7 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 131. **A decided update's repair could be applied wrongly** (found by `r12_snapshots_taken_during_writes`, failing on every run, during development of the above). A removed node's slot, taken by the new version, made a neighbor's list name a live node where the plan had seen a removed one; the list was unchanged, its meaning was not. Reused decisions now also require that no list read names the new slot. The differential test `planned_writes_equal_direct_writes` (every change, 12 configurations) catches it, fails with the check removed, and nothing before compared the two paths: replay uses the same public methods.
 
 132. **A batch of decided insertions wrote past a visited list.** Deciding links reads a visited list sized by the nodes stored; a plan's node is one beyond them, a batch's up to 256 beyond, and the search marks the node it leaves out. Sized for the single plan, the batched compact corrupted the heap on its first run that reached it (found by the experiment that checked the batched path ran at all: the first version took the old path for L2 and inner product, which keep no separate originals, and its result matched the old one exactly). The list now covers the node's own slot.
-133. **The coverage job ran out of time** (60 minutes) with every finished test passing: unoptimized, instrumented and with atomic counters for the threaded tests, the suite runs about 50 times slower than in Release, and the tests added with planned insertions and parallel compaction (about a tenth of the suite's time) took it past the limit. Its limit is now 120 minutes; CTest sets no limit per test (the project calls `enable_testing()` without `include(CTest)`), so no single slow group can fail on its own.
+133. **The coverage job ran out of time** (60 minutes) with every finished test passing: unoptimized, instrumented and with atomic counters for the threaded tests, the suite runs about 50 times slower than in Release, and the tests added with planned insertions and parallel compaction (about a tenth of the suite's time) took it past the limit. Its limit was raised to 120 minutes, and it has since been split into six shards of up to 45 minutes each; CTest sets no limit per test (the project calls `enable_testing()` without `include(CTest)`), so no single slow group can fail on its own.
 134. **A checkpoint raced a status read** (found by ThreadSanitizer in CI, in `mt05_the_background_thread`; present since collections gained background maintenance). `Collection::checkpoint()` replaces the log's writer while holding only the shared lock, which keeps changes out but not readers, and `maintenance_status()` and `maintain()` read the writer under the shared lock too. They now take the checkpoint mutex first, as `checkpoint()` does; `mt08_status_read_while_checkpointing` reproduces the race on the former code every run.
 135. **A test removed a file it still had open** (`co25`, on Windows only: removing an open file fails there). The test now closes the file first.
 136. **The former batch path went untested** (found by the coverage job: lines 98.7%, branches 96.5%). Once `add_batch` linked its batches alongside searches, the former all-exclusive path (still the reference the tests switch to, linking on several threads with per-node locks, and undoing a failed batch with `roll_back_batch`) was no longer run by any test. `b11` now runs on both paths, with the former's repeated-ID and cancellation cases, and `b20` builds with the former path on four threads, its exact searches compared with the new path's; two conditions that could never be false were removed from the new path, and tests cover `among` stopped by a deadline, groups by integer and boolean fields, and a sparse `among` with a filter and predicate.
@@ -535,7 +476,7 @@ Two test assumptions were also wrong and corrected: a zero vector is valid with 
 | Category | Tests | What they attack |
 |---|---|---|
 | A. Absurd sizes | `a1`–`a7` | `k`, `ef` and limits near 2^64 (results bounded by what is stored, nothing reserved); dimensions of 0, above `kMaxDim` and near 2^64 (refused before allocating); a 1 MB keyword, 3,000 fields, 10,000 tags; absurd planner settings (`fallback_factor` 1e300, the largest double) and values near float's limit through RaBitQ and SQ8, never a NaN distance (`a4`); group-by with `groups` and `per_group` near 2^64, one candidate, a 100,000-character field name (`a5`); recommendations from 5,000 repeated examples with k of 2^64 - 1 (`a6`); geo filters with radii of 1e300 and the largest double, coordinates at the limits, the whole planet and a one-point box (`a7`) |
-| B. Leaks and growth | `b1`–`b5` | Building and destroying every kind of index and collection; 300 rounds of rejected operations; 200 durable open/close cycles (open files counted); keyword churn with unique values (the dictionary must forget them); save and load cycles. Resident memory is measured on Linux and must stay flat; under AddressSanitizer, LeakSanitizer checks instead |
+| B. Leaks and growth | `b1`–`b5` | Building and destroying HNSW, flat and sparse indexes and collections; 300 rounds of rejected operations; 200 durable open/close cycles (open files counted); keyword churn with unique values (the dictionary must forget them); save and load cycles. Memory in use (what malloc has handed out; resident memory where the C library cannot say) must not keep growing; under AddressSanitizer, LeakSanitizer checks instead |
 | C. Hostile numbers | `c1`–`c3` | NaN and infinity in every input; values near the float maximum on every metric (no NaN, infinities sorted last); zero vectors under cosine, denormals, 2,000 identical vectors |
 | D. Structural abuse | `d1`–`d3` | Filters nested 100,000 deep (refused at 256, no stack overflow), 100,000-value lists and 50,000-tag conditions; every operation on empty and emptied indexes; writes from inside a search predicate (refused) |
 | E. Corrupt files | `e1` | About 3,900 truncated or byte-flipped files across five formats (HNSW, flat, sparse, collection, and a codes-only RaBitQ index, which is also searched whenever a damaged file loads): each refused cleanly |
@@ -596,20 +537,20 @@ Every change is built and tested automatically by GitHub Actions ([`.github/work
 
 It does not run on pushes to a branch without a pull request; that would run everything twice once a pull request exists. To get feedback early, open a **draft pull request** as soon as the branch is created. A newer run for the same branch cancels an older one that is still running.
 
-**Documentation-only changes skip the builds.** A first job, *Detect changes*, lists the files a pull request (or push) changes, using [classify_changes.sh](../.github/scripts/classify_changes.sh). Documentation is `docs/`, any `.md` file and `LICENSE`; everything else is code, including the workflows themselves. The builds and tests below run only when code changed; the *Documentation links* job runs only when documentation changed, checking every relative link and anchor in every Markdown file with [check_links.py](../.github/scripts/check_links.py) (run it locally from the repository root the same way). Skipped jobs count as passed. Manual runs, the first push of a branch, and any case where the base commit is unknown run everything.
+**Documentation-only changes skip the builds.** A first job, *Detect changes*, lists the files a pull request (or push) changes, using [classify_changes.sh](../.github/scripts/classify_changes.sh). Documentation is `docs/`, any `.md` file and `LICENSE`; everything else is code, including the workflows themselves. The builds and tests below run only when code changed; the *Documentation links and signatures* job always runs. It checks every relative link and anchor in every Markdown file with [check_links.py](../.github/scripts/check_links.py) (run it locally from the repository root the same way), and that the signatures in the developer reference match the headers ([gen_signatures.py](../.github/scripts/gen_signatures.py), which needs `clang++`). Skipped jobs count as passed. Manual runs, the first push of a branch, and any case where the base commit is unknown run everything.
 
 **The one check to require** in branch protection (Settings, Branches, the rule for `master`, "Require status checks to pass") is **CI passed**: it passes when every job that ran succeeded, and fails if any job failed or was cancelled, including the change detection itself.
 
-**What it runs when code changed (22 jobs in parallel):**
+**What it runs when code changed (nearly 40 jobs, most of them in parallel):**
 
 | Job | Build | What it adds |
 |---|---|---|
-| Linux / GCC | Release | Full test suite, plus both benchmarks as a smoke test |
+| Linux / GCC | Release | Full test suite, plus `bench_distance` and `bench_search` as a smoke test |
 | Linux / Clang | Release | Full test suite with a second compiler |
 | macOS ARM / Apple Clang | Release | Full test suite on **real ARM hardware** (Apple Silicon, the `macos-15` runner: GitHub retired macOS 14 images on 2026-11-02), using the NEON kernels; then the Python package, as in the Python row, on the same machine. "CI passed" tolerates this job if GitHub had no macOS machine for it (it is then abandoned without running, and a warning says so) |
 | Windows / MSVC | Release | Full test suite with Microsoft's compiler, including the MSVC-specific CPU detection |
 | Windows / MinGW GCC | Release | Full test suite with the MinGW toolchain, including the out-of-memory tests on Windows |
-| Linux / ASan + UBSan | Debug | Memory errors, leaks and undefined behavior (out-of-memory tests report SKIP) |
+| Linux / ASan + UBSan | Debug | Memory errors, leaks and undefined behavior (out-of-memory tests report SKIP; the seven heavy measurement tests are left out) |
 | Linux ARM64 / GCC (NEON) | Release | Full suite on ARM with GCC and libstdc++ (macOS covers ARM only with Apple's compiler and libc++) |
 | Linux / Clang + libc++ | Release | Full suite against libc++, macOS's standard library; catches library differences quickly, like the saved-file portability bug |
 | Linux / GCC 11 and Linux / Clang 14 | Release | The oldest compilers supported (Ubuntu 22.04; see [Getting started](getting-started.md#requirements)) |

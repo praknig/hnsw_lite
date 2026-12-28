@@ -47,7 +47,8 @@ struct SearchEvent {
     std::size_t results = 0;           ///< of all of them together
     bool failed = false;               ///< it threw an exception
     /// What the search did. A collection's: the work of all its sides, the rest as the
-    /// first graph searched has it. Empty for batches and for the calls made of several searches.
+    /// first graph searched has it. Empty for batches, range searches, failed
+    /// searches and the calls made of several searches.
     std::optional<SearchStats> stats;
     std::optional<double> recall;      ///< if this one was sampled (ObserveOptions::recall_every)
 };
@@ -78,8 +79,9 @@ public:
 struct ObserveOptions {
     std::string name;               ///< tells this index from others in events and metrics
     /// Measure the recall of every Nth search (0: none): it is repeated as an exact scan, and
-    /// the shares compared. That one search then takes as long as both. HnswIndex, FlatIndex
-    /// (with lists), MultiVectorIndex; not for searches re-scored by modifiers or diversity.
+    /// the shares compared. That one search then takes as long as both. HnswIndex, FlatIndex and
+    /// MultiVectorIndex only (not collections, sparse or disk indexes); not for searches
+    /// re-scored by modifiers or diversity.
     std::size_t recall_every = 0;
 };
 
@@ -140,11 +142,11 @@ private:
 };
 
 /// Counts every event into Metrics (each labelled index and kind):
-///  - hnsw_lite_search_seconds, hnsw_lite_search_distances, hnsw_lite_search_ef,
-///    hnsw_lite_search_recall (histograms); hnsw_lite_searches_total (also by strategy and
+///  - hnsw_lite_search_seconds (by call), hnsw_lite_search_distances, hnsw_lite_search_ef,
+///    hnsw_lite_search_recall (histograms); hnsw_lite_searches_total (also by call, strategy and
 ///    outcome: ok, stopped, failed), hnsw_lite_search_results_total;
 ///  - hnsw_lite_operation_seconds (by operation), hnsw_lite_operations_total (by operation
-///    and outcome), hnsw_lite_operation_items_total, hnsw_lite_log_synced_bytes_total.
+///    and outcome), hnsw_lite_operation_items_total (by operation), hnsw_lite_log_synced_bytes_total.
 class MetricsObserver : public Observer {
 public:
     /// Throws std::invalid_argument for a null pointer.

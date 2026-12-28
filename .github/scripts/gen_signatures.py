@@ -10,17 +10,17 @@ import json, pathlib, re, subprocess, sys, tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[2]
 HEADERS = ["scoring.h", "collection.h", "hnsw_index.h", "flat_index.h", "disk_index.h", "vamana.h", "sparse.h", "metadata.h", "filter.h",
            "search_result.h", "health.h", "codec.h", "half.h", "facets.h", "text_analysis.h", "inspect.h", "sparse_vector.h", "durable.h", "wal.h", "distance.h",
-           "original_store.h", "multivector.h", "observe.h", "vector_files.h", "server.h"]
+           "original_store.h", "multivector.h", "observe.h", "vector_files.h", "server.h", "serialize.h"]
 # Public API by header, in reference order. Records whose public members are listed in full.
 GROUPS = [
     ("Collections (collection.h)", ["Preset", "Maintenance", "MaintenancePolicy", "MaintenanceReport", "MaintenanceStatus", "TtlOptions", "VectorField", "CollectionOptions",
-                                    "GroupBy", "CollectionGroup", "Recommend", "FacetRequest", "FacetValue", "FacetBucket", "FacetResult", "StoredInfo", "Document", "DocumentRecord", "CollectionScanOptions", "CollectionPage", "CollectionQuery", "CollectionSearchOptions", "CollectionHit", "Collection",
+                                    "GroupBy", "CollectionGroup", "Recommend", "FacetRequest", "FacetValue", "FacetBucket", "FacetResult", "StoredKind", "StoredInfo", "Document", "DocumentRecord", "CollectionScanOptions", "CollectionPage", "CollectionQuery", "CollectionSearchOptions", "CollectionHit", "Collection",
                                     "TenantInfo", "CollectionTenant"]),
     ("Metadata and filters (metadata.h, filter.h)", ["FieldType", "Value", "Metadata", "FieldSpec", "SchemaMode", "Schema", "CompareOp", "Filter",
                                                      "Strategy", "PlanReason", "PlannerParams", "DecayShape", "RecencyDecay", "FieldMultiplier", "MatchBoost",
-                                                     "ScoreModifiers", "SearchStats", "SearchOptions", "EfCurve", "TuneOptions", "LoadOptions", "OperationOptions",
+                                                     "ScoreModifiers", "SearchStats", "SearchOptions", "EfCurve", "TuneOptions", "LoadOptions", "OperationOptions", "Cancelled",
                                                      "Record", "ScanOptions", "Page", "PlanDecision"]),
-    ("Results and distances (search_result.h, distance.h)", ["Metric", "SearchResult", "CompactStats"]),
+    ("Results and distances (search_result.h, distance.h)", ["Metric", "Isa", "SearchResult", "CompactStats"]),
     ("HnswIndex (hnsw_index.h, codec.h)", ["CodecKind", "OriginalsKind", "QuantizationParams", "HnswParams", "HnswIndex"]),
     ("Multivectors (multivector.h)", ["MaxSimOptions", "MultiVectorIndex"]),
     ("FlatIndex (flat_index.h)", ["IvfParams", "FlatIndex"]),
@@ -30,7 +30,7 @@ GROUPS = [
                                                            "HybridOptions", "HybridResult"]),
     ("Health, upkeep and rebuilds (health.h)", ["HealthOptions", "LevelHealth", "HealthReport", "UpkeepOptions", "UpkeepStats", "RebuildOptions",
                                                 "RebuildStats"]),
-    ("Durability (durable.h, wal.h)", ["Durability", "DurableOptions", "RecoveryStats", "WalRecord", "WalScan", "WalWriter", "FileLock"]),
+    ("Durability (durable.h, wal.h)", ["Durability", "DurableOptions", "RecoveryStats", "WalRecord", "WalScan", "WalWriter", "FileLock", "FormatError"]),
     ("Observability (observe.h)", ["SearchEvent", "OperationEvent", "Observer", "ObserveOptions", "Metrics", "MetricsObserver", "LogObserver", "ObserverList"]),
     ("Files of vectors (vector_files.h)", ["VectorRows"]),
     ("The server (server.h)", ["ServerOptions", "Server"]),
@@ -38,7 +38,7 @@ GROUPS = [
 FUNCTIONS = ["hybrid_search", "fuse", "sparse_dot", "l2_radius", "write_vectors_file", "read_segment", "sync_path", "sync_directory", "plan_search",
              "validate", "parse_date", "format_date", "now_ms", "relevance_from_distance", "rescored", "mmr_order",
              "float_to_f16", "f16_to_float", "float_to_bf16", "bf16_to_float", "identify", "stored_kind_name", "stem_english", "tokenize_unicode", "is_english_stop_word",
-             "maxsim", "maxsim_distance", "metric_name", "read_fvecs", "read_ivecs", "read_bvecs", "read_fbin", "read_vector_file", "is_vector_file", "write_fvecs", "write_ivecs"]
+             "maxsim", "maxsim_distance", "metric_name", "active_isa", "isa_name", "packed_bits_dim", "pack_bits", "unpack_bits", "bits_from_bytes", "read_fvecs", "read_ivecs", "read_bvecs", "read_fbin", "read_vector_file", "is_vector_file", "write_fvecs", "write_ivecs"]
 
 def dump():
     with tempfile.NamedTemporaryFile("w", suffix=".cpp", delete=False) as f:
@@ -120,12 +120,17 @@ def main():
         src2 = Source()
         public = node.get("tagUsed") != "class"
         out = []
+        field_at = None  # where the last field's declaration starts
         def emit(m, prefix=""):
+            nonlocal field_at
             k = m.get("kind")
             if m.get("isImplicit") or k in ("AccessSpecDecl",): return
             if k == "FieldDecl" and public:
                 t = src2.text(m.get("range", {}))
+                at = m.get("range", {}).get("begin", {}).get("offset")
+                if t and at is not None and at == field_at: out.pop()  # `double a, b;`: b's text holds a's
                 if t: out.append(one_line(t) + ";")
+                field_at = at
             elif k in ("CXXMethodDecl", "CXXConstructorDecl", "FunctionTemplateDecl") and public:
                 t = src2.text(m.get("range", {}))
                 if not t or "= delete" in t or m.get("name", "").startswith("operator="): return
@@ -161,7 +166,8 @@ def main():
             elif name in records:
                 body = members(records[name])
                 kind = records[name][0].get("tagUsed", "struct")
-                lines += [f"**`{name}`**", "", "```cpp", f"{kind} {name} {{"] + [f"    {b}" for b in body] + ["};", "```", ""]
+                bases = ", ".join(f"{b.get('access', '')} {b['type']['qualType']}".strip() for b in records[name][0].get("bases", []))
+                lines += [f"**`{name}`**", "", "```cpp", f"{kind} {name}{' : ' + bases if bases else ''} {{"] + [f"    {b}" for b in body] + ["};", "```", ""]
             else:
                 sys.exit(f"gen_signatures: {name} not found in the headers")
     lines += ["### Free functions", "", "```cpp"]

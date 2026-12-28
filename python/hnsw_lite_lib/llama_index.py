@@ -119,7 +119,8 @@ class HnswLiteVectorStore(BasePydanticVectorStore):
 
     # -- changes
     def add(self, nodes: Sequence[BaseNode], **kwargs: Any) -> List[str]:
-        """Adds nodes with embeddings, replacing those with the same ids. All or nothing."""
+        """Adds nodes with embeddings, replacing those with the same ids. An error leaves the
+        ones before it stored."""
         nodes = list(nodes)
         if not nodes:
             return []
