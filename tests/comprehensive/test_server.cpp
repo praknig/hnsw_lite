@@ -746,8 +746,9 @@ TEST(server, sv15_recommend_accepts_what_it_describes) {
             continue;
         }
         ++tried;
-        CHECK(has(once(s, "POST", "/collections/a/recommend", R"({"positive":[1],")" + name + "\":" + v->second + "}"), "200 "));
-        CHECK(has(once(s, "POST", "/collections/a/search", R"({"vector":[1,0],")" + name + "\":" + v->second + "}"), "200 "));
+        const std::string option = "\"" + name + "\":" + v->second + "}";  // outside CHECK: MSVC cannot mix raw strings and \" in a macro
+        CHECK(has(once(s, "POST", "/collections/a/recommend", R"({"positive":[1],)" + option), "200 "));
+        CHECK(has(once(s, "POST", "/collections/a/search", R"({"vector":[1,0],)" + option), "200 "));
     }
     CHECK(tried == values.size());
     const std::string text = Server::openapi();
