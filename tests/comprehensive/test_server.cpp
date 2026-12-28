@@ -457,8 +457,7 @@ TEST(server, sv07b_no_file_left_for_one_more_client) {
     // they timed out. Now the one idle for longest makes room.
 #if defined(__linux__)
     Server s(quiet());
-    s.start();
-    CHECK(has(once(s, "GET", "/health"), "200 "));
+    s.start();  // (no request yet: a connection closing late would free a file more)
     rlimit old{};
     REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
     rlimit low = old;
