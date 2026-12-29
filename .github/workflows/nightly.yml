@@ -4,7 +4,7 @@
 # Runs every night on master, and manually from the Actions tab ("Run
 # workflow"). Every job writes a summary to the run's page and uploads its full
 # test log. If any job fails, an issue labelled "nightly-failure" is opened, or
-# commented on if one is already open.
+# commented on if one is already open; the next run of master that passes closes it.
 #
 # The time is in UTC. To change it, edit the cron line: "M H * * *" runs at
 # H:M UTC (for example "30 20 * * *" is 20:30 UTC, which is 02:00 in India).
@@ -164,7 +164,9 @@ jobs:
   report:
     name: Nightly report
     needs: [emulated, address-sanitizer, thread-sanitizer, sanitizers, vcpkg]  # every other job
-    if: always()
+    # Whatever their results, unless somebody cancelled the whole run: that says nothing about
+    # the code. (Only a job's condition sees it: in a step, cancelled() is about its own job.)
+    if: ${{ !cancelled() }}
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -185,6 +187,7 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Open or update the nightly-failure issue
+        # A job past its time limit counts as cancelled: reported too.
         if: contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -201,6 +204,18 @@ jobs:
           else
             gh issue create --title "Nightly run failed" --label nightly-failure --body "$body"
           fi
+
+      - name: Close the nightly-failure issue
+        # master only: a branch that passes says nothing about master.
+        if: ${{ github.ref == 'refs/heads/master' && !contains(needs.*.result, 'failure') && !contains(needs.*.result, 'cancelled') && !contains(needs.*.result, 'skipped') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          for issue in $(gh issue list --label nightly-failure --state open --json number --jq '.[].number'); do
+            gh issue close "$issue" --comment "The nightly run passes again: $RUN_URL"
+          done
 
   # Concurrency bugs are probabilistic and runner images change under the code: the
   # adversarial suite and the race-condition tests, under their sanitizers, longer
