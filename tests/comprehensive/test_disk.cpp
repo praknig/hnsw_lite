@@ -1222,3 +1222,41 @@ TEST(disk, dk46_what_open_would_refuse_is_not_built) {
     CHECK(!std::filesystem::exists(path));
     std::filesystem::remove(vectors);
 }
+
+TEST(disk, dk47_ids_in_any_order) {
+    // Found by binary search in the order of the IDs, whatever order they were given in.
+    const std::string path = temp_path("dk47");
+    const std::size_t n = 500;
+    const auto data = random_vectors(n, 6, 4701);
+    std::mt19937_64 rng(4702);
+    std::vector<std::uint64_t> ids{std::numeric_limits<std::uint64_t>::max(), 0, std::uint64_t(1) << 63, 7};
+    while (ids.size() < n) ids.push_back(rng());
+    DiskIndex::build(path, ids, flatten(data), 6, Metric::L2);
+    {
+        const auto d = DiskIndex::open(path);
+        std::size_t right = 0, absent = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto v = d->get_vector(ids[i]);
+            right += d->contains(ids[i]) && v && *v == data[i];
+        }
+        for (const std::uint64_t id : {std::uint64_t(1), std::uint64_t(8), (std::uint64_t(1) << 63) + 1, std::numeric_limits<std::uint64_t>::max() - 1}) absent += !d->contains(id) && !d->get_vector(id);
+        CHECK(right == n && absent == 4);
+        auto sorted = ids;
+        std::sort(sorted.begin(), sorted.end());
+        std::vector<std::uint64_t> seen;
+        ScanOptions o;
+        o.limit = 7;
+        for (;;) {
+            const Page page = d->scan(o);
+            for (const auto& r : page.records) seen.push_back(r.id);
+            if (!page.next) break;
+            o.after = page.next;
+        }
+        CHECK(seen == sorted);
+        o.after = std::uint64_t(3);  // an ID that is not there: from the next one
+        CHECK(d->scan(o).records.front().id == 7);
+        o.after = std::numeric_limits<std::uint64_t>::max();
+        CHECK(d->scan(o).records.empty());
+    }
+    std::filesystem::remove(path);
+}

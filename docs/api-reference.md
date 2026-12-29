@@ -438,7 +438,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 |---|---|
 | `HnswIndex`, `FlatIndex`: `save_mapped(path)`, `open_mmap(path, LoadOptions)`, `is_mapped()` | Files used in place, read-only |
 | `LoadOptions { verify_checksum }` | For `load()` and `open_mmap()` |
-| `SearchOptions::target_recall`; `HnswIndex::tune_ef(k, queries, TuneOptions)` → `EfCurve { k, vectors, queries, exact_truth, points, ef_for(target) }` | Asking for a recall instead of an `ef` |
+| `SearchOptions::target_recall`; `HnswIndex::tune_ef(k, queries, TuneOptions)` → `EfCurve { k, vectors, queries, exact_truth, points, ratios, ceiling, ef_for(target), ratio_for(target) }` | Asking for a recall instead of an `ef` |
 | `HnswIndex::colocate_links(on)` | Links beside vectors in memory |
 
 ## Observability (`observe.h`)

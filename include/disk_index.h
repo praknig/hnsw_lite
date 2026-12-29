@@ -27,7 +27,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "codec.h"
@@ -223,7 +222,7 @@ public:
 
     /// Records, read from disk on demand. Vectors are returned as stored, that is
     /// normalized for cosine (the disk index keeps no copy as given).
-    bool contains(std::uint64_t id) const { return node_of_.count(id) > 0; }
+    bool contains(std::uint64_t id) const { return node_of(id).has_value(); }
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
     std::optional<Record> get(std::uint64_t id) const;
     /// Pages of records in ascending ID order, as for the in-memory indexes.
@@ -265,8 +264,7 @@ private:
     std::unique_ptr<PQCodec> codec_;
     std::vector<std::uint8_t> codes_;
     std::vector<std::uint64_t> ids_;
-    std::unordered_map<std::uint64_t, NodeId> node_of_;
-    std::vector<std::pair<std::uint64_t, NodeId>> by_id_;  // sorted by ID, for scan()
+    std::vector<NodeId> by_id_;  // every node, in the order of their IDs: found by binary search, and for scan()
     MetadataStore metadata_;
     detail::Observed observed_{"disk"};
     mutable std::atomic<std::uint64_t> blocks_read_{0};

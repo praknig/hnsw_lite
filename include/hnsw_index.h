@@ -633,7 +633,8 @@ private:
                                         NodeId exclude, const Eligibility& eligible,
                                         SearchStats* stats = nullptr, LinkLocks* locks = nullptr,
                                         std::size_t budget = 0, bool* over_budget = nullptr,
-                                        std::size_t sorted = kNoLimit) const;  // results in order: the best `sorted`  // budget: distances (0: none)
+                                        std::size_t sorted = kNoLimit,  // results in order: the best `sorted`  // budget: distances (0: none)
+                                        float stop_ratio = 0, std::size_t stop_rank = 0) const;  // see EfCurve::Ratio (0: none)
 
     /// Eligibility with no filter: "not removed".
     Eligibility live_only() const { return Eligibility{&storage_.ids()}; }
@@ -651,7 +652,7 @@ private:
     std::vector<SearchResult> search_impl(const float* query, std::size_t k, std::size_t ef,
                                           const Eligibility& eligible, Strategy strategy,
                                           const PlannerParams& params, SearchStats& stats,
-                                          VisitedList* reused_visited = nullptr) const;
+                                          VisitedList* reused_visited = nullptr, float stop_ratio = 0) const;
 
     /// Exact top-k over every eligible node.
     std::vector<Candidate> exact_scan(const float* query, std::size_t k, const Eligibility& eligible,
@@ -898,8 +899,14 @@ private:
     mutable std::mutex curves_mutex_;               // held while measuring: others wait for the result
     mutable std::map<std::size_t, EfCurve> curves_;  // by k (see tune_ef)
     EfCurve measure_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const;
-    /// The ef and strategy a search uses, given SearchOptions::target_recall.
-    std::pair<std::size_t, Strategy> effort(const SearchOptions& options, std::size_t k, std::size_t ef) const;
+    struct Effort {
+        std::size_t ef;
+        Strategy strategy;
+        float stop_ratio = 0;  // see EfCurve::Ratio
+    };
+    /// How a search runs, given SearchOptions::target_recall. A filtered one is planned
+    /// around an ef, so it gets no ratio.
+    Effort effort(const SearchOptions& options, std::size_t k, std::size_t ef, bool filtered) const;
     mutable VisitedListPool visited_pool_;
     mutable FilterBitsCache filter_bits_;
     /// The filter's match list, kept from an earlier search or made (null instead, if

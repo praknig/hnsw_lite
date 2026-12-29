@@ -350,7 +350,8 @@ struct SearchStats {
     double selectivity = 1.0;            // estimated fraction of live vectors matching
     std::size_t estimated_matches = 0;
     bool exact_count = false;            // the matches were counted, not estimated
-    std::size_t ef = 0;                  // beam width used by a graph search
+    std::size_t ef = 0;                  // beam width used by a graph search (the widest allowed, with stop_ratio)
+    float stop_ratio = 0;                // SearchOptions::target_recall: where the search stopped (see EfCurve::Ratio); 0: when the beam was full
     std::size_t nodes_visited = 0;
     std::size_t distance_computations = 0;
     bool stopped_early = false;          // a deadline or cancel flag stopped the search: results may be incomplete
@@ -485,25 +486,50 @@ inline void refuse_unused(const SearchOptions& options, const char* call, bool a
 struct EfCurve {
     struct Point {
         std::size_t ef;
-        double recall;  ///< the share of the true nearest k found, on average
+        double recall;         ///< the share of the true nearest k found, on average
+        double distances = 0;  ///< computed per query, on average
+    };
+    /// Another way to stop: once every vector left to visit is more than `ratio` times as
+    /// far (as distances are reported) as the best max(k, 10)-th found. It adapts to each
+    /// query, going on where many vectors are about as near and stopping early where few
+    /// are, and so usually finds the same share with fewer distances than one ef for all.
+    struct Ratio {
+        float ratio;
+        double recall;
+        double distances;
     };
     std::size_t k = 0;
     std::size_t vectors = 0;    ///< live vectors when it was measured
     std::size_t queries = 0;    ///< how many it is an average of
     bool exact_truth = true;    ///< false (large indexes): compared with a very wide search, not an exact scan
     std::vector<Point> points;  ///< ef increasing, recall never decreasing; empty for an empty index
+    std::vector<Ratio> ratios;  ///< likewise, ratio increasing. Measured with queries of your own only (made-up ones tell
+                                ///< an ef well but a ratio badly), and not for inner products (distances can be below 0)
+    std::size_t ceiling = 0;    ///< the beam width a search stopped by a ratio never exceeds
     /// The smallest ef measured to reach `target`; the largest one measured if none did.
     std::size_t ef_for(double target) const {
         for (const Point& p : points)
             if (p.recall >= target) return p.ef;
         return points.empty() ? 1 : points.back().ef;
     }
+    /// The smallest ratio measured to reach `target`, if it takes fewer distances than
+    /// ef_for(target); 0: use that ef.
+    float ratio_for(double target) const {
+        for (const Ratio& r : ratios) {
+            if (r.recall < target) continue;
+            for (const Point& p : points)
+                if (p.recall >= target) return r.distances < p.distances ? r.ratio : 0.0f;
+            return r.ratio;
+        }
+        return 0.0f;
+    }
 };
 
 /// Settings of HnswIndex::tune_ef().
 struct TuneOptions {
-    /// Trial queries made up from the index when none are given: points halfway between a
-    /// stored vector and one of its neighbors in the graph (at least 1).
+    /// Trial queries made up from the index when none are given (at least 1): stored vectors,
+    /// each moved by the difference between two others that are neighbors in the graph. How
+    /// many of the nearest max(k, 10) are found is then what counts.
     std::size_t sample = 100;
     std::uint64_t seed = 1;
     /// Compare with an exact scan when it takes at most this many distances in all; beyond,

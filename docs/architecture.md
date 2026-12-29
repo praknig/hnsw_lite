@@ -228,7 +228,7 @@ hnsw-lite/
 ├── bindings/                   # Rust, Go and Node.js, on the C interface
 ├── tests/
 │   ├── data/                   # Golden files of format versions 1 to 3 (flat, HNSW, IVF, codecs), for compatibility; the vocabulary the English stemmer is checked against
-│   ├── comprehensive/          # All 1,180 tests, one file per group, with a built-in runner (test_main.cpp)
+│   ├── comprehensive/          # All 1,184 tests, one file per group, with a built-in runner (test_main.cpp)
 │   ├── test_adversarial.cpp    # Tries to break it: absurd sizes, leaks, unbounded growth
 │   ├── test_races.cpp          # Threads deliberately colliding on every kind of operation
 │   ├── test_c_abi.c            # The C interface, used from C
@@ -656,7 +656,7 @@ A filtered HNSW search can either scan the matching vectors exactly, or search t
 
 **Kept match lists.** `FilterBitsCache` holds the lists of the last 8 filters, by the compiled filter's bytes (`CompiledFilter::key()`) and by `IndexLock::writes()`, a number every change of the index raises: a list made before any change is never used after it. Searches hold the lock while they read, so the number cannot move under them.
 
-**`target_recall`.** Instead of an `ef`, a search may ask for a share of the true neighbors: the index measures, per `k`, what each `ef` finds on its own vectors (`EfCurve`), and takes the smallest that is enough.
+**`target_recall`.** Instead of an `ef`, a search may ask for a share of the true neighbors: the index measures, per `k`, what each `ef` finds on its own vectors (`EfCurve`), and takes the smallest that is enough. The trial queries are stored vectors, each moved by the difference between two others that are neighbors. Given real queries (`tune_ef`), it also measures stopping once everything left to visit is more than some ratio times as far as the best max(k, 10)-th found, and takes that where it computes fewer distances; not learned from made-up queries, whose distances mislead it, nor used with a filter, which is planned around an `ef`.
 
 **Correlated filters.** Before searching the graph, the planner looks at the nodes around where the search arrives. If fewer than `correlation_below` (a quarter) of the matches to be expected there match, the search starts from `seeds` (64) of the matching vectors instead, spread over the index (`PlanReason::Correlated`).
 

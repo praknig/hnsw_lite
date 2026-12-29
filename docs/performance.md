@@ -284,6 +284,29 @@ Comparing candidates as single 64-bit keys (the same order) saved 0.5% here; it 
 
 On the Intel Core i9-13900H laptop (6 performance and 8 efficiency cores, 20 threads), Windows, GCC 16, single-thread search at `ef` 64 with identical recall and distances per query: 12% faster on 2,000,000 vectors of 96 dimensions and 18% faster on 1,000,000 of 384 (15 to 19% once the machine's own speed, measured by an unchanged exact search, is accounted for). The gain is larger than the instruction count's because the level check skipped on level 0 was also a random memory read.
 
+### Asking for a recall
+
+`target_recall` against real queries (SIFT1M, GloVe-100 with 1.18M vectors, Fashion-MNIST; `M` 16, `ef_construction` 200; 2,000 queries other than those measured with; one thread). First with no queries given, before and after its made-up ones became as hard as real ones (they were points halfway between neighbors, far too easy):
+
+| Asked for 0.95 | Before | Now |
+|---|---|---|
+| SIFT1M, k = 1 / 10 | 0.65 / 0.86 | 0.97 / 0.95 |
+| GloVe, k = 1 / 10 | 0.88 / 0.86 | 0.97 / 0.96 |
+| Fashion-MNIST, k = 1 / 10 | 0.82 / 0.93 | 0.99 / 0.99 |
+
+Searches that were falling short now do more work. On GloVe it is about twice what is needed: give `tune_ef` real queries. Then (300 of them) each search also stops by distance rather than when a beam is full, where that is measured to be cheaper; k = 10:
+
+| | Best `ef` for the target | Stopping by distance |
+|---|---|---|
+| SIFT1M, 0.95 | recall 0.952, 1,157 distances, 142 us | 0.953, 1,054, 116 us |
+| SIFT1M, 0.99 | 0.989, 2,429, 414 us | 0.993, 2,283, 324 us |
+| GloVe, 0.95 | 0.928, 9,721, 1,016 us | 0.939, 7,106, 632 us |
+| Fashion-MNIST, 0.99 | 0.995, 405, 154 us | 0.994, 313, 116 us |
+
+(The times are from a shared cloud machine: compare the distances first.)
+
+**Tried and not kept.** Abandoning a distance halfway once it exceeds the limit: in graph searches few can be (under 10% at half the dimensions), and SIFT1M got slower; exact scans gained 5% at 128 dimensions and 20% at 784, for more code in every kernel. A denser table than `std::unordered_map` for the IDs of collections, sparse and multivector indexes: 35 bytes less per document of a kilobyte or more.
+
 ### Links beside their vectors
 
 `HnswParams::colocate_links` puts each vector's level-0 links right after it. The idea is that a search finds a node's links on the page its vector already brought in. Measured on one machine (k = 10, `ef` 64, one thread), alternating between the two arrangements of the same index: 77.2 against 77.2 us a query at 100,000 vectors of 128 dimensions, and 102 to 137 us either way at 20,000 of 768. The search already prefetches both the links and the vectors, so there is no wait left to save at these sizes. It stays off by default; try it (`HnswIndex::colocate_links(true)` on a loaded index) where an index is far larger than the processor's caches.

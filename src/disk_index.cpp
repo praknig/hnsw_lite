@@ -849,12 +849,14 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
     // IDs.
     if (sec[kIds].size() != 8 * n) throw FormatError("wrong number of IDs");
     d->ids_.resize(static_cast<std::size_t>(n));
+    d->by_id_.resize(d->ids_.size());
     for (std::size_t i = 0; i < n; ++i) {
         d->ids_[i] = load_le<std::uint64_t>(&sec[kIds][8 * i]);
-        if (!d->node_of_.emplace(d->ids_[i], static_cast<NodeId>(i)).second) throw FormatError("repeated ID");
-        d->by_id_.emplace_back(d->ids_[i], static_cast<NodeId>(i));
+        d->by_id_[i] = static_cast<NodeId>(i);
     }
-    std::sort(d->by_id_.begin(), d->by_id_.end());
+    const auto& ids = d->ids_;
+    if (!std::is_sorted(ids.begin(), ids.end())) std::sort(d->by_id_.begin(), d->by_id_.end(), [&ids](NodeId a, NodeId b) { return ids[a] < ids[b]; });
+    if (std::adjacent_find(d->by_id_.begin(), d->by_id_.end(), [&ids](NodeId a, NodeId b) { return ids[a] == ids[b]; }) != d->by_id_.end()) throw FormatError("repeated ID");
     if (options.io_threads > 0) d->io_.set(std::make_unique<detail::IoPool>(options.io_threads));
     // Metadata, in the usual section format.
     try {
@@ -876,9 +878,11 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
 // ---------------------------------------------------------------- nodes
 
 std::optional<NodeId> DiskIndex::node_of(std::uint64_t id) const {
-    const auto it = node_of_.find(id);
-    if (it == node_of_.end()) return std::nullopt;
-    return it->second;
+    // 4 bytes a vector, where a hash map took 44: about 20 steps for a million, and what is
+    // looked up is then read from the disk, which takes far longer.
+    const auto it = std::lower_bound(by_id_.begin(), by_id_.end(), id, [this](NodeId n, std::uint64_t wanted) { return ids_[n] < wanted; });
+    if (it == by_id_.end() || ids_[*it] != id) return std::nullopt;
+    return *it;
 }
 
 std::uint64_t DiskIndex::node_block(NodeId node) const {
@@ -1111,18 +1115,18 @@ Page DiskIndex::scan(const ScanOptions& options) const {
     if (options.limit == 0) throw std::invalid_argument("scan: limit must be at least 1");
     std::optional<CompiledFilter> compiled;
     if (options.filter) compiled.emplace(*options.filter, metadata_);
-    auto it = options.after ? std::upper_bound(by_id_.begin(), by_id_.end(), std::make_pair(*options.after, kEmpty)) : by_id_.begin();
+    auto it = options.after ? std::upper_bound(by_id_.begin(), by_id_.end(), *options.after, [this](std::uint64_t after, NodeId n) { return after < ids_[n]; }) : by_id_.begin();
     Page page;
     for (; it != by_id_.end(); ++it) {
-        if (compiled && !compiled->matches(it->second)) continue;
+        if (compiled && !compiled->matches(*it)) continue;
         if (page.records.size() == options.limit) {  // one more matches: there is a next page
             page.next = page.records.back().id;
             break;
         }
         Record r;
-        r.id = it->first;
-        if (options.with_vectors) r.vector = read_node(it->second).vector;
-        if (options.with_metadata) r.metadata = metadata_.read(it->second);
+        r.id = ids_[*it];
+        if (options.with_vectors) r.vector = read_node(*it).vector;
+        if (options.with_metadata) r.metadata = metadata_.read(*it);
         page.records.push_back(std::move(r));
     }
     return page;

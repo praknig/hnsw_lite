@@ -96,8 +96,11 @@ def test_target_recall():
     curve = index.tune_ef(10, sample=50)
     assert curve["k"] == 10 and curve["queries"] == 50 and curve["exact_truth"] is True
     efs, recalls = zip(*curve["points"])
+    assert curve["ratios"] == []  # measured with real queries only
+    ratios = [r for r, _ in index.tune_ef(10, queries=random_vectors(200, 24, seed=2))["ratios"]]
+    assert ratios == sorted(ratios) and ratios[0] > 1
     assert list(efs) == sorted(efs) and list(recalls) == sorted(recalls)
-    # Random queries are harder than points between stored vectors, so it is told what they are like.
+    # Random queries are unlike stored vectors, so it is told what they are like.
     assert index.tune_ef(10, queries=random_vectors(200, 24, seed=2))["queries"] == 200
     exact = h.FlatIndex(24, h.Metric.L2)
     exact.add(range(2000), x)

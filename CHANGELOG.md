@@ -6,6 +6,8 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Added
 
+- **Searches that stop by distance.** After `HnswIndex::tune_ef()` with queries of your own, searches with `target_recall` stop once everything left is more than a measured ratio times as far as the 10th best (`EfCurve::ratios`, `SearchStats::stop_ratio`), where that is cheaper than an `ef`: the same recall with up to 27% fewer distances and 38% less time on SIFT1M, GloVe and Fashion-MNIST.
+- **`DiskIndex` takes 63 bytes less memory per vector** (measured without PQ codes: 20 instead of 83) and opens twice as fast: IDs are found by binary search in a sorted order of 4 bytes a vector instead of a hash map beside a sorted copy.
 - **L1 and Hamming metrics.** `Metric::L1` (Manhattan distance) works with every index in memory, with SQ8, PQ, binary, float16 and bfloat16 codes, and with inverted files. `Metric::Hamming` is for binary embeddings: vectors of 0s and 1s, stored packed (24 dimensions in 4 bytes, about 21 times smaller than floats) and compared with popcount instructions. `bits_from_bytes()` unpacks embeddings that arrive as bytes.
 - **Kernels for newer CPUs, chosen at run time:** AVX-512 VNNI and ARM DotProd for SQ8 inner product and cosine (the same results), AVX-512 VPOPCNTDQ for Hamming, and AVX-512 FP16 and ARM FHM for graph searches over float16 codes (they choose candidates; the distances reported are computed as before). A compiler without these instructions (GCC 11 has no FP16) builds the library without them.
 - **Cosine indexes can stop keeping two copies of every vector.** `QuantizationParams::originals`: `Exact` (default, as before), `F16` (the copy as given in float16: a quarter less vector memory) or `None` (half: `get_vector()` returns the normalized vector). Searches never read these copies, so results are identical. Applies to truncating (Matryoshka) indexes too, in memory and in files. Files of the default setting are unchanged; older versions refuse the others.
@@ -70,6 +72,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Fixed
 
+- **`target_recall` reaches what is asked for on real queries.** The trial queries an index makes up were far too easy: asked for 0.95, real queries of SIFT1M got 0.86 (0.65 with k = 1) and of GloVe 0.86; now 0.95, 0.97 and 0.96. Searches that fell short do more work than before.
 - With more busy clients than `max_connections`, the server cut off connections just answered, whose next requests were lost. Answers now end the connection (`Connection: close`) while others wait, and only connections idle for a second are closed for them.
 - `save()` and the other functions that write a file refuse a target that is not a regular file (a device or pipe was replaced), write through a symbolic link instead of replacing it, keep the permissions of the file they replace, take names of up to 255 bytes, and refuse a path with a NUL character.
 - Durable directories and the server's data directory may be given relative to a working directory that changes later. A checkpoint of an index whose directory was moved or replaced while open is refused: it could write into another index.

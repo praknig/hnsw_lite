@@ -680,7 +680,7 @@ struct SearchOptions {
 };
 ```
 
-**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`).
+**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. With those, a search without a filter stops by distance instead of at an `ef` where that was measured to compute less: once everything left to visit is more than `ratio_for(target)` times as far as the best max(k, 10)-th found (`SearchStats::stop_ratio`; its `ef` is then `EfCurve::ceiling`, the widest beam allowed). 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`).
 
 **Filters whose matches lie away from the query** are noticed by the planner: when few of the vectors around the query match, compared with the whole index, the search starts among the matches (`PlanReason::Correlated`). `PlannerParams::correlation_below` (0.25; 0 turns it off) and `seeds` (64) set when and from how many.
 
@@ -743,6 +743,7 @@ struct SearchStats {
     std::size_t estimated_matches;
     bool exact_count;               // estimated_matches is an exact count, not from a sample
     std::size_t ef;                 // beam width a graph search used
+    float stop_ratio;               // target_recall: stopped by distance, at this ratio (0: not)
     std::size_t nodes_visited, distance_computations;
     bool stopped_early;             // a deadline or cancel flag stopped it: results may be incomplete
 };
@@ -1893,6 +1894,7 @@ struct SearchStats {
     std::size_t estimated_matches = 0;
     bool exact_count = false;
     std::size_t ef = 0;
+    float stop_ratio = 0;
     std::size_t nodes_visited = 0;
     std::size_t distance_computations = 0;
     bool stopped_early = false;
@@ -1928,7 +1930,10 @@ struct EfCurve {
     std::size_t queries = 0;
     bool exact_truth = true;
     std::vector<Point> points;
+    std::vector<Ratio> ratios;
+    std::size_t ceiling = 0;
     std::size_t ef_for(double target) const;
+    float ratio_for(double target) const;
 };
 ```
 

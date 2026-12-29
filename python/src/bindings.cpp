@@ -1210,9 +1210,12 @@ PYBIND11_MODULE(_core, m) {
             d["queries"] = c.queries;
             d["exact_truth"] = c.exact_truth;
             d["points"] = points;
+            py::list ratios;
+            for (const EfCurve::Ratio& r : c.ratios) ratios.append(py::make_tuple(r.ratio, r.recall));
+            d["ratios"] = ratios;
             return d;
         }, py::arg("k") = 10, py::arg("queries") = py::none(), py::arg("sample") = 100, py::arg("seed") = 1,
-           "Measures what each ef finds, for searches with target_recall: {'k', 'queries', 'exact_truth', 'points': [(ef, recall), ...]}.")
+           "Measures what each ef finds, for searches with target_recall: {'k', 'queries', 'exact_truth', 'points': [(ef, recall), ...], 'ratios': [(ratio, recall), ...]}.")
         .def("rebuild", [](HnswIndex& x) { py::gil_scoped_release free; return x.rebuild().kept; });
     bind_records<HnswIndex>(hnsw);
 
