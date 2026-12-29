@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <unordered_set>
@@ -322,7 +323,10 @@ Collection::Prepared Collection::prepare_keyed(const Document& d, std::optional<
     p.metadata = d.metadata;  // checked under the lock: the field table changes with dynamic schemas
     if (rt.ttl.enabled && !replaying_) {  // the expiry time, fixed now, is logged with the document
         if (d.expires_at) p.metadata.set(kExpiresField, *d.expires_at);
-        else if (rt.ttl.default_ms > 0) p.metadata.set(kExpiresField, now_ms() + rt.ttl.default_ms);
+        else if (rt.ttl.default_ms > 0) {
+            const std::int64_t now = now_ms();
+            p.metadata.set(kExpiresField, now + std::min(rt.ttl.default_ms, std::numeric_limits<std::int64_t>::max() - now));  // (a sum going round would be in the past)
+        }
     }
     if (key) p.metadata.set(kKeyField, std::string(*key));
     return p;
@@ -575,9 +579,23 @@ std::size_t Collection::remove_some(std::span<const std::uint64_t> ids, const st
     if (known.empty()) return 0;
     const ChangeLog::Scope logged(log_, log_.begin(walop::kDocumentRemove, [&] { return walop::encode_ids(known); }));
     const MetadataStore::BulkRemoval bulk(metadata_, known.size());
-    std::size_t n = shared_ ? 0 : forget_tenants(known);
-    for (const std::uint64_t id : known) n += apply_remove(id);
-    return n;
+    const std::vector<std::uint64_t> asked = known;
+    try {
+        std::size_t n = shared_ ? 0 : forget_tenants(known);
+        for (const std::uint64_t id : known) n += apply_remove(id);
+        return n;
+    } catch (...) {
+        // Out of memory at one document: it stays whole, those before it are gone. The log says so
+        // too, or opening the directory again would bring them back.
+        if (std::any_of(asked.begin(), asked.end(), [&](std::uint64_t id) { return !slot_of_.count(id); }))
+            log_.record_part(walop::kDocumentRemove, [&] {
+                std::vector<std::uint64_t> gone;
+                for (const std::uint64_t id : asked)
+                    if (!slot_of_.count(id)) gone.push_back(id);
+                return walop::encode_ids(gone);
+            });
+        throw;
+    }
 }
 
 std::vector<NodeId> Collection::matching(const Filter& filter) const {
@@ -886,13 +904,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
             if (scope.size() == 1) l.results = std::move(results);
             else l.results.insert(l.results.end(), results.begin(), results.end());
         }
-        if (scope.size() > 1) {
-            const std::size_t n = std::min(depth, l.results.size());
-            std::partial_sort(l.results.begin(), l.results.begin() + static_cast<std::ptrdiff_t>(n), l.results.end(), [](const SearchResult& a, const SearchResult& b) {
-                return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
-            });
-            l.results.resize(n);
-        }
+        if (scope.size() > 1) keep_first(l.results, depth, NearestFirst());
         lists.push_back(std::move(l));
     };
     const auto graph = [&](const HnswIndex& index, const std::vector<float>& query, SearchOptions& so) {
@@ -956,9 +968,8 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         }
     }
     const std::size_t n = std::min(k, fused.size());
-    const auto better = [](const Fused& a, const Fused& b) { return a.score > b.score || (a.score == b.score && a.id < b.id); };
     if (o.diversity) {  // opt-in: maximal marginal relevance over every fused candidate
-        std::sort(fused.begin(), fused.end(), better);
+        std::sort(fused.begin(), fused.end(), BestScoreFirst());
         std::vector<double> relevance(fused.size());
         std::vector<std::optional<std::vector<float>>> vectors(fused.size());
         for (std::size_t i = 0; i < fused.size(); ++i) {
@@ -971,8 +982,7 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
         for (const std::size_t i : order) chosen.push_back(fused[i]);
         fused.swap(chosen);
     } else {
-        std::partial_sort(fused.begin(), fused.begin() + static_cast<std::ptrdiff_t>(n), fused.end(), better);
-        fused.resize(n);
+        keep_first(fused, k, BestScoreFirst());
     }
     std::vector<CollectionHit> out(fused.size());
     for (std::size_t i = 0; i < fused.size(); ++i) {
@@ -1191,7 +1201,11 @@ bool Collection::replay(std::span<const WalRecord> records) {
         } catch (const FormatError&) {  // GCOVR_EXCL_START: no collection change throws FormatError
             throw;
         }  // GCOVR_EXCL_STOP
-        catch (const std::exception& e) {
+        catch (const std::bad_alloc&) {  // of this machine now, not of the log: nothing may be dropped for it
+            throw;
+        } catch (const std::system_error&) {  // GCOVR_EXCL_LINE: no thread to be had
+            throw;                            // GCOVR_EXCL_LINE
+        } catch (const std::exception& e) {
             if (r.lsn == final_lsn) return true;  // in progress when the process stopped
             throw FormatError("replaying log record " + std::to_string(r.lsn) + " failed: " + e.what() +
                               " (the log does not match the collection it is replayed onto)");
@@ -1462,8 +1476,7 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
 }
 
 std::unique_ptr<Collection> Collection::load(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open " + path);
+    std::ifstream in = open_for_reading(path);
     return load(in);
 }
 
@@ -1498,11 +1511,7 @@ std::size_t Collection::remove_expired() {
 std::uint64_t Collection::id_of(std::string_view key) {
     std::uint64_t h = 0xcbf29ce484222325ull;  // FNV-1a, then a SplitMix64 finish to spread the bits
     for (const char c : key) h = (h ^ static_cast<unsigned char>(c)) * 0x100000001b3ull;
-    h ^= h >> 30;
-    h *= 0xbf58476d1ce4e5b9ull;
-    h ^= h >> 27;
-    h *= 0x94d049bb133111ebull;
-    return h ^ (h >> 31);
+    return mix_bits(h);
 }
 
 std::uint64_t Collection::keyed_id(std::string_view key, const Runtime& rt) const {
@@ -1618,12 +1627,13 @@ void Collection::start_maintenance(const MaintenancePolicy& policy) {
         options_.maintenance = policy;
     }
     if (policy.mode != Maintenance::Background) return;
-    stopping_ = false;
-    maintainer_ = std::thread([this, interval = policy.interval, budget = policy.budget] {
-        std::unique_lock<std::mutex> l(wake_mutex_);
-        while (!stopping_) {
-            wake_.wait_for(l, interval, [this] { return stopping_; });
-            if (stopping_) break;
+    maintainer_.set(std::make_unique<Maintainer>());
+    Maintainer* const own = maintainer_.get();
+    own->thread = std::thread([this, own, interval = bounded_wait(policy.interval), budget = policy.budget] {
+        std::unique_lock<std::mutex> l(own->m);
+        while (!own->stopping) {
+            own->wake.wait_for(l, interval, [own] { return own->stopping; });
+            if (own->stopping) break;
             l.unlock();
             try {
                 (void)maintain(budget);
@@ -1641,12 +1651,15 @@ void Collection::start_maintenance(const MaintenancePolicy& policy) {
 }
 
 void Collection::stop_maintenance() {
-    {
-        const std::lock_guard<std::mutex> l(wake_mutex_);
-        stopping_ = true;
+    if (Maintainer* const own = maintainer_.get()) {
+        {
+            const std::lock_guard<std::mutex> l(own->m);
+            own->stopping = true;
+        }
+        own->wake.notify_all();
+        if (own->thread.joinable()) own->thread.join();  // GCOVR_EXCL_BR_LINE: not if the system had no thread left
     }
-    wake_.notify_all();
-    if (maintainer_.joinable()) maintainer_.join();
+    maintainer_.set(nullptr);
 }
 
 std::optional<MaintenanceReport> Collection::last_maintenance() const {
@@ -1660,7 +1673,7 @@ MaintenanceStatus Collection::maintenance_status() const {
     // readers do not): the log is read under the checkpoint mutex too, taken first, as
     // checkpoint() takes it.
     std::unique_lock<std::mutex> no_checkpoint;
-    if (durable_) no_checkpoint = std::unique_lock<std::mutex>(durable_->checkpoint_mutex);
+    if (durable_ && durable_->lock.held_here()) no_checkpoint = durable_->no_checkpoint();  // GCOVR_EXCL_BR_LINE: a forked process shows no coverage
     const auto lock = read_lock(mutex_, this);
     if (durable_) {
         st.log_bytes = log_.writer().size() - wal::kHeaderSize;
@@ -1696,7 +1709,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
     std::optional<clock::time_point> deadline;
-    if (budget.count() > 0) deadline = start + budget;
+    if (budget.count() > 0) deadline = start + bounded_wait(budget);
     const auto out_of_time = [&] { return deadline && clock::now() >= *deadline; };
     const MaintenancePolicy p = options_.maintenance;
     MaintenanceReport r;
@@ -1823,7 +1836,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     if (durable_) {
         std::uint64_t bytes = 0, records = 0;
         {
-            const std::lock_guard<std::mutex> no_checkpoint(durable_->checkpoint_mutex);  // see maintenance_status
+            const auto no_checkpoint = durable_->no_checkpoint();  // see maintenance_status
             const auto lock = read_lock(mutex_, this);
             bytes = log_.writer().size() - wal::kHeaderSize;
             records = log_.writer().next_lsn() - checkpoint_lsn_.load();
@@ -1832,7 +1845,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
         std::string why;
         if (bytes >= p.checkpoint_bytes && bytes > 0) why = "the log reached " + std::to_string(bytes) + " bytes";
         else if (records >= p.checkpoint_records && records > 0) why = "the log reached " + std::to_string(records) + " records";
-        else if (records > 0 && age >= p.checkpoint_age) why = "records have waited " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(age).count()) + " s";
+        else if (records > 0 && std::chrono::duration_cast<std::chrono::seconds>(age) >= p.checkpoint_age) why = "records have waited " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(age).count()) + " s";
         if (!why.empty()) {
             r.checkpoint_lsn = checkpoint();
             r.checkpointed = true;

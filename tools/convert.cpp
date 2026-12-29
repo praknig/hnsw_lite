@@ -11,6 +11,7 @@
 #include <set>
 
 #include "cli.h"
+#include "index_format.h"
 #include "json_api.h"
 #include "serialize.h"
 #include "vector_files.h"
@@ -28,12 +29,6 @@ std::uint64_t bytes_at(const std::string& path) {
     for (const auto& e : fs::directory_iterator(path))
         if (e.is_regular_file()) n += e.file_size();
     return n;
-}
-
-std::string extension(const std::string& path) {
-    std::string e = fs::path(path).extension().string();
-    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return e;
 }
 
 /// Writes it as it is; `mapped` for the format open_mmap() uses in place.
@@ -110,16 +105,17 @@ void write_index(const Rows& rows, const Target& t) {
     }
     json::IndexSettings s = json::index_settings(t.options.empty() ? json::Value() : json::Value::parse(t.options), t.to == "flat");
     if (s.schema.fields().empty()) s.schema = rows.schema;
+    const auto write = [&](auto& x) {
+        fill(x, rows, t.threads);
+        if (t.durable) (void)x.checkpoint();
+        else t.mapped ? x.save_mapped(t.output) : x.save(t.output);
+    };
     if (t.to == "flat") {
         const auto x = t.durable ? FlatIndex::open_durable(t.output, rows.dim, metric, s.schema, s.quantization, s.ivf, s.durability) : std::make_unique<FlatIndex>(rows.dim, metric, s.schema, s.quantization, s.ivf);
-        fill(*x, rows, t.threads);
-        if (t.durable) (void)x->checkpoint();
-        else t.mapped ? x->save_mapped(t.output) : x->save(t.output);
+        write(*x);
     } else {
         const auto x = t.durable ? HnswIndex::open_durable(t.output, rows.dim, metric, s.hnsw, s.schema, s.durability) : std::make_unique<HnswIndex>(rows.dim, metric, s.hnsw, s.schema);
-        fill(*x, rows, t.threads);
-        if (t.durable) (void)x->checkpoint();
-        else t.mapped ? x->save_mapped(t.output) : x->save(t.output);
+        write(*x);
     }
 }
 
@@ -310,10 +306,7 @@ int cmd_convert(const std::vector<std::string>& args) {
     std::size_t limit = 0;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
-        const auto next = [&]() -> const std::string& {
-            if (i + 1 >= args.size()) throw Usage(a + " needs a value");
-            return args[++i];
-        };
+        const auto next = [&]() -> const std::string& { return value_after(args, i); };
         if (a == "--to") t.to = next();
         else if (a == "--metric") t.metric = next();
         else if (a == "--options") t.options = next();
@@ -340,7 +333,7 @@ int cmd_convert(const std::vector<std::string>& args) {
         throw Usage(e.what());
     }
 
-    const std::string from = extension(input), into = extension(t.output);
+    const std::string from = format::extension(input), into = format::extension(t.output);
     const bool to_vectors = into == ".fvecs" || into == ".fbin", to_text = into == ".jsonl" || into == ".csv";
     if (into == ".bvecs" || into == ".ivecs") throw Usage("OUTPUT can be .fvecs or .fbin, not " + into);
     if ((to_vectors || to_text) && (!t.to.empty() || t.metric || !t.options.empty() || t.mapped || t.durable)) throw Usage("--to, --metric, --options, --mapped and --durable are for making an index, not " + into);

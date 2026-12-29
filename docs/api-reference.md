@@ -9,6 +9,16 @@ Invalid input throws `std::invalid_argument`, `std::out_of_range` or `std::lengt
 
 This is a compact list. The [developer reference](developer-reference.md) explains each method and parameter in detail, with its errors and limits.
 
+## `algorithms.h`
+
+| Name | Description |
+|---|---|
+| `SplitMix64` | Random number generator with 64 bits of state, the same on every platform; `uniform()` gives a number in [0, 1) |
+| `mix_bits(z)`, `pair_hash(base, other)` | Its mixing function, and the hash of two nodes that orders equal distances when links are chosen |
+| `sample_first(nodes, take, seed)` | Makes the first `take` entries a random sample |
+| `sort_unique(v)` | Sorts, and drops repeats |
+| `keep_first(results, k, before)` | Keeps the first `k` in an order, sorted; `NearestFirst` and `BestScoreFirst` are the orders searches use |
+
 ## `common.h`
 
 | Name | Description |
@@ -385,7 +395,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | Name | Description |
 |---|---|
 | `Collection(options)`, `Collection::open(dir, options, stats)` | In memory, or a durable directory (created or recovered) |
-| `add`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where` | Changes, each all or nothing; `upsert` replaces the whole document |
+| `add`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where` | Changes, each all or nothing; `upsert` replaces the whole document. If memory runs out during a `remove_batch` or `remove_where`, the documents removed until then stay removed, the others are untouched, and the error is thrown |
 | `contains`, `size`, `count_where`, `get(id)` | Reading; `get` returns a `DocumentRecord` (`id`, `key`, `vector`, `vectors`, `text`, `sparse`, `metadata`, `expires_at`) |
 | `search(query, k, options)` | Any combination of `CollectionQuery::vector`, `text` and `sparse`; returns `CollectionHit`s |
 | `search_groups(query, GroupBy{field, groups, per_group, max_candidates}, options)` → `std::vector<CollectionGroup>` | Group-by: the best values of a field, each with its best documents. The search widens until the groups are found; a group still short is filled by an exact search among its members (up to 4,096; a filtered search beyond), so a payload index on the field keeps it cheap. With an exact single-list search the result equals grouping the full ranking. With `max_candidates`, everything comes from the best `max_candidates` documents |
@@ -428,7 +438,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 |---|---|
 | `HnswIndex`, `FlatIndex`: `save_mapped(path)`, `open_mmap(path, LoadOptions)`, `is_mapped()` | Files used in place, read-only |
 | `LoadOptions { verify_checksum }` | For `load()` and `open_mmap()` |
-| `SearchOptions::target_recall`; `HnswIndex::tune_ef(k, queries, TuneOptions)` → `EfCurve { k, vectors, queries, exact_truth, points, ef_for(target) }` | Asking for a recall instead of an `ef` |
+| `SearchOptions::target_recall`; `HnswIndex::tune_ef(k, queries, TuneOptions)` → `EfCurve { k, vectors, queries, exact_truth, points, ratios, ceiling, ef_for(target), ratio_for(target) }` | Asking for a recall instead of an `ef` |
 | `HnswIndex::colocate_links(on)` | Links beside vectors in memory |
 
 ## Observability (`observe.h`)

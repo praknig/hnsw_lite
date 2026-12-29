@@ -46,9 +46,9 @@ curl localhost:8080/collections/articles/search \
 
 ## As it runs
 
-Every collection is a [durable](user-guide.md) one, in a directory of its own under the data directory: what was answered with 200 or 201 survives the end of the process, and, 10 ms later (at once with `"durability": "synced"`), of the machine. SIGTERM and Ctrl-C finish the requests being answered, then close the files. One server uses a data directory at a time: a second one is refused. A data directory belongs to one server at a time. `--memory` keeps nothing.
+Every collection is a [durable](user-guide.md) one, in a directory of its own under the data directory: what was answered with 200 or 201 survives the end of the process, and, 10 ms later (at once with `"durability": "synced"`), of the machine. SIGTERM and Ctrl-C finish the requests being answered, then close the files. One server uses a data directory at a time: a second one is refused. `--memory` keeps nothing.
 
-Clients that are slow, idle or stuck cost a socket, not a thread: one thread reads and writes for all of them, and a pool (`--threads`, one per hardware thread unless given) answers complete requests. A request has 30 seconds to arrive, an idle connection 75 until it is closed; of more than 1024 connections, the longest idle makes room.
+Clients that are slow, idle or stuck cost a socket, not a thread: one thread reads and writes for all of them, and a pool (`--threads`, one per hardware thread unless given) answers complete requests. A request has 30 seconds to arrive, an idle connection 75 until it is closed; of more than 1024 connections, or more than the process may have open files, the longest idle makes room, once it has been idle for a second. If all are busy, answers carry `Connection: close` and new clients wait for the places that frees: they take turns, and none loses a request. Reading a request takes up to about 20 times its size in memory, for one made to (many empty values), and far less for vectors.
 
 `--log` prints a line of JSON per request. In a container it must listen on `0.0.0.0`; the repository's image does so, with `--open-access`: without a key, anyone who reaches it may read and delete everything. Give it one (`docker run -e HNSW_LITE_API_KEY=...`) wherever others can reach it.
 

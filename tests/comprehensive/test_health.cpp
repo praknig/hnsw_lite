@@ -430,3 +430,23 @@ TEST(health, he18_links_to_removed_are_those_of_the_lowest_level) {
     CHECK(above > 0);  // or this would show nothing
     CHECK(x.health().links_to_removed == lowest);
 }
+
+TEST(health, he19_sample_sizes_whose_sum_goes_round) {
+    // 500 + (2^64 - 1) is 499: that many vectors were read from fewer, past the end of a list.
+    const auto data = clustered(300, 8, 4, 19);
+    QuantizationParams q;
+    q.codec = CodecKind::SQ8;
+    q.train_after = 100;
+    HnswParams p;
+    p.quantization = q;
+    HnswIndex h(8, Metric::L2, p);
+    FlatIndex f(8, Metric::L2, Schema::dynamic(), q);
+    for (std::uint64_t i = 0; i < 300; ++i) h.add(i, data[i]), f.add(i, data[i]);
+    constexpr std::size_t most = std::numeric_limits<std::size_t>::max();
+    for (const auto& [e, t] : std::vector<std::pair<std::size_t, std::size_t>>{{500, most}, {most, 1}, {most, most}, {0, most}, {most, 0}}) {
+        HealthOptions o;
+        o.codec_sample = e;
+        o.retrain_sample = t;
+        CHECK(h.health(o).live == 300 && f.health(o).live == 300);
+    }
+}

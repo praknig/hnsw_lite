@@ -309,7 +309,7 @@ I, D = index.search_batch(queries, k=10, ef=64)                # shape (len(quer
 | `FlatIndex(dim, metric=Metric.COSINE, schema=None, strict=False, quantization=QuantizationParams(), ivf=IvfParams())` | `ivf` has `lists`, `probes`, `train_after`. |
 | `add(ids, vectors, metadata=None, threads=0)` | One vector (an int ID and a 1-D vector) or many (IDs and a 2-D array). Everything is checked first: on any error nothing is added. Built on `threads` threads (0: all cores). `add(vectors)` alone picks free IDs and returns them. |
 | `search(query, k=10, ef=64, filter=None, strategy=Strategy.AUTO, modifiers=None, diversity=None, target_recall=None, timeout=None)` | `(ids, distances)`: `uint64` and `float32` arrays, closest first. `target_recall` chooses `ef`; `timeout` is in seconds. `FlatIndex` has no `ef`, `strategy` or `target_recall`, but `probes` (inverted lists searched). |
-| `tune_ef(k=10, queries=None, sample=100)` (HnswIndex) | Measures what each `ef` finds, for `target_recall`: `{"points": [(ef, recall), ...], ...}`. The first search that asks does this with made-up queries; call it with some of your own if they are unlike the stored vectors. |
+| `tune_ef(k=10, queries=None, sample=100)` (HnswIndex) | Measures what each `ef` finds, for `target_recall`: `{"points": [(ef, recall), ...], "ratios": [(ratio, recall), ...], ...}`. The first search that asks does this with made-up queries; call it with a few hundred of your own if you can: the recall is then closer to what you ask for, and searches also stop by distance (`ratios`), which takes less time. |
 | `colocate_links(on=True)` (HnswIndex) | Opt-in: each vector's links right after it in memory; the same results. Not with a codec. Also `HnswParams.colocate_links`. |
 | `search_batch(queries, k=10, ef=64, filter=None, threads=0, target_recall=None)` | `(ids, distances)` of shape `(n, k)`. Where fewer than `k` results exist, rows are **padded** with `hl.MISSING_ID` (2⁶⁴−1) and `inf`. `FlatIndex` has no `ef` or `target_recall`. |
 | `search_by_id(id, k=10, ef=64, filter=None)` (HnswIndex) | Like `search`, with the stored vector; the record itself is left out; `None` if not stored. |
@@ -503,6 +503,8 @@ with hl.Server("data", port=8080, api_key=key) as server:    # collections made 
 ## Threads, errors and limits
 
 **Threads.** Every search, batch add, save, checkpoint and maintenance round releases the GIL, so Python threads run them in parallel. Conversions from Python objects (metadata dicts, lists) happen before the GIL is released. Batch methods with a `threads` argument also parallelize inside C++.
+
+**Processes.** A process made by `fork()` (`multiprocessing` on Linux, PyTorch's data loaders, web servers that preload) can search and change its copy of an index held in memory; the copies are independent. Fork while no other thread is changing or searching the index. A durable index opened before the fork can only be read there: changes and checkpoints raise `RuntimeError`.
 
 **Errors.**
 

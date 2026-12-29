@@ -72,6 +72,7 @@ enum class MappedCheck { Sizes, Values, Everything };
 class MappedFile {
 public:
     explicit MappedFile(const std::string& path) {
+        (void)checked_path(path);
 #ifdef _WIN32
         HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path + " for reading");
@@ -311,6 +312,56 @@ void check_packed(const VectorStore& rows, Metric metric, std::size_t dim) {
         if (!valid_packed_bits(rows.row_unchecked(static_cast<NodeId>(n)), dim)) throw FormatError("a stored vector does not hold packed bits");
 }
 
+/// Every value of the tables: those that are there (null: not) hold only what an index can.
+void check_values(const VectorStore* vectors, Metric metric, std::size_t dim, const OriginalStore* originals, const VectorCodec* codec,
+                  const std::uint8_t* codes, std::size_t slots) {
+    if (vectors) check_rows(*vectors, metric != Metric::Hamming), check_packed(*vectors, metric, dim);
+    if (originals) check_originals(*originals);
+    if (codec) check_codes(*codec, codes, slots);
+}
+
+/// The tables both kinds of index have, written and read in the same order. Vectors and
+/// originals only if given; codes only of a trained codec.
+void put_tables(PartWriter& parts, std::size_t slots, const VectorStore* vectors, const OriginalStore* originals, const VectorCodec* codec,
+                const std::uint8_t* codes, const IdMap& ids) {
+    if (vectors) parts.part("VECT", [&](Writer& w) { put_rows(w, *vectors); });
+    if (originals) parts.part("ORIG", [&](Writer& w) { put_rows(w, originals->rows()); });
+    if (codec && codec->trained()) parts.part("CODE", [&](Writer& w) { w.bytes(codes, slots * codec->code_size()); });
+    parts.part("EXTI", [&](Writer& w) { w.bytes(ids.externals().data(), ids.externals().size_bytes()); });
+    parts.part("DELE", [&](Writer& w) { w.bytes(ids.deleted_flags().data(), ids.deleted_flags().size_bytes()); });
+    parts.part("BUCK", [&](Writer& w) { w.bytes(ids.buckets().data(), ids.buckets().size_bytes()); });
+}
+struct Tables {
+    const std::byte* vectors = nullptr;
+    const std::byte* originals = nullptr;
+    std::span<const std::uint8_t> codes;
+    std::span<const std::uint64_t> externals;
+    std::span<const std::uint8_t> deleted;
+    std::span<const NodeId> buckets;
+};
+/// `vectors` and `originals`: the empty stores they will belong to, for the size of a row.
+Tables read_tables(PartReader& parts, std::uint64_t n, bool values, const VectorStore& vectors, const OriginalStore* originals, const VectorCodec* codec) {
+    Tables t;
+    if (values) t.vectors = parts.part<std::byte>("VECT", times(n, vectors.row_bytes())).data();
+    if (originals) t.originals = parts.part<std::byte>("ORIG", times(n, originals->rows().row_bytes())).data();
+    if (codec) t.codes = parts.part<std::uint8_t>("CODE", times(n, codec->code_size()));
+    t.externals = parts.part<std::uint64_t>("EXTI", n);
+    t.deleted = parts.part<std::uint8_t>("DELE", n);
+    t.buckets = parts.part<NodeId>("BUCK");
+    return t;
+}
+
+/// Writes HEAD: the sections that `sections` writes to a stream, as an ordinary file has them.
+template <class Sections>
+void put_head(PartWriter& parts, Sections&& sections) {
+    parts.part("HEAD", [&](Writer& w) {
+        std::ostringstream head;
+        const persist::StreamErrorsThrow head_errors(head);
+        sections(head);
+        w.bytes(head.str().data(), head.str().size());
+    });
+}
+
 /// HEAD as a stream, without copying it.
 struct ViewBuffer : std::streambuf {
     explicit ViewBuffer(std::span<const char> s) {
@@ -323,6 +374,14 @@ struct ViewBuffer : std::streambuf {
         return pos_type(gptr() - eback());
     }
     pos_type seekpos(pos_type p, std::ios::openmode which) override { return seekoff(off_type(p), std::ios::beg, which); }
+};
+struct HeadReader {
+    ViewBuffer view;
+    std::istream in;
+    Reader r;
+    explicit HeadReader(PartReader& parts) : view(parts.part<char>("HEAD")), in(&view), r(in) {
+        r.assume_version(persist::kVersion);  // HEAD holds sections as an ordinary file does
+    }
 };
 
 }  // namespace
@@ -348,9 +407,7 @@ void HnswIndex::save_mapped_unlocked(std::ostream& out, const OperationOptions& 
     const IdMap& ids = storage_.ids();
     const std::vector<GraphStorage::UpperEntry> upper = graph.upper_table_for_file();
     PartWriter parts(out, IndexKind::Hnsw);
-    parts.part("HEAD", [&](Writer& w) {
-        std::ostringstream head;
-        const persist::StreamErrorsThrow head_errors(head);
+    put_head(parts, [&](std::ostream& head) {
         persist::write_section(head, kConf, [&](Writer& c) { write_conf(c); });
         persist::write_section(head, kSize, [&](Writer& c) {
             c.put<std::uint64_t>(storage_.size());
@@ -362,14 +419,8 @@ void HnswIndex::save_mapped_unlocked(std::ostream& out, const OperationOptions& 
         });
         persist::write_section(head, kCodec, [&](Writer& c) { write_codec(c, params_.quantization, codec_.get(), nullptr, 0); });
         persist::write_section(head, kMeta, [&](Writer& c) { metadata_.save(c); });
-        w.bytes(head.str().data(), head.str().size());
     });
-    if (!codes_only()) parts.part("VECT", [&](Writer& w) { put_rows(w, storage_.vectors()); });
-    if (storage_.originals()) parts.part("ORIG", [&](Writer& w) { put_rows(w, storage_.originals()->rows()); });
-    if (codec_ && codec_->trained()) parts.part("CODE", [&](Writer& w) { w.bytes(codes_.data(), storage_.size() * codec_->code_size()); });
-    parts.part("EXTI", [&](Writer& w) { w.bytes(ids.externals().data(), ids.externals().size_bytes()); });
-    parts.part("DELE", [&](Writer& w) { w.bytes(ids.deleted_flags().data(), ids.deleted_flags().size_bytes()); });
-    parts.part("BUCK", [&](Writer& w) { w.bytes(ids.buckets().data(), ids.buckets().size_bytes()); });
+    put_tables(parts, storage_.size(), codes_only() ? nullptr : &storage_.vectors(), storage_.originals(), codec_.get(), codes_.data(), ids);
     parts.part("LEVL", [&](Writer& w) { w.bytes(graph.levels().data(), graph.levels().size_bytes()); });
     parts.part("LNK0", [&](Writer& w) {
         for (std::size_t n = 0; n < graph.size();) {
@@ -396,10 +447,8 @@ std::unique_ptr<HnswIndex> HnswIndex::attach_mapped(std::shared_ptr<const detail
     PartReader parts(*file, IndexKind::Hnsw);
     if (check == Check::Everything) parts.verify();
     const bool verify = check != Check::Sizes;
-    ViewBuffer view(parts.part<char>("HEAD"));
-    std::istream in(&view);
-    Reader r(in);
-    r.assume_version(persist::kVersion);  // HEAD holds sections as an ordinary file does
+    HeadReader head(parts);
+    Reader& r = head.r;
     r.begin_section(kConf, "CONF");
     auto conf = read_conf(r);
     r.end_section();
@@ -414,28 +463,19 @@ std::unique_ptr<HnswIndex> HnswIndex::attach_mapped(std::shared_ptr<const detail
     x.rng_.state = r.get<std::uint64_t>();
     const auto upper_nodes = r.get<std::uint64_t>();
     r.end_section();
-    r.begin_section(kCodec, "CODC");
-    LoadedCodec c = read_codec(r, x.indexed_dim(), x.metric_, 0);
-    r.end_section();
-    c.params.truncate_to = x.params_.quantization.truncate_to;
-    c.params.keep_full_vectors = x.params_.quantization.keep_full_vectors;
-    c.params.originals = x.params_.quantization.originals;
+    LoadedCodec c = read_codec_section(r, x.indexed_dim(), x.metric_, 0, x.params_.quantization);
     x.params_.quantization = c.params;
     x.codec_ = std::move(c.codec);
     const bool trained = x.codec_ && x.codec_->trained();
-    if (!values && (!trained || x.params_.quantization.keep_full_vectors))
-        throw FormatError("an index without vector values needs a trained codec and keep_full_vectors off");
+    check_codes_only(values, x.codec_.get(), x.params_.quantization);
 
     // Every table, exactly as long as the settings imply.
     const std::size_t M0 = 2 * x.params_.M;
     const auto slots = static_cast<std::size_t>(times(n, 1));
     const VectorStore& vs = x.storage_.vectors();
-    const std::byte* vectors = values ? parts.part<std::byte>("VECT", times(n, vs.row_bytes())).data() : nullptr;
-    const std::byte* originals = x.storage_.originals() ? parts.part<std::byte>("ORIG", times(n, x.storage_.originals()->rows().row_bytes())).data() : nullptr;
-    if (trained) x.codes_.refer(parts.part<std::uint8_t>("CODE", times(n, x.codec_->code_size())));
-    const auto externals = parts.part<std::uint64_t>("EXTI", n);
-    const auto deleted = parts.part<std::uint8_t>("DELE", n);
-    const auto buckets = parts.part<NodeId>("BUCK");
+    const Tables t = read_tables(parts, n, values, vs, x.storage_.originals(), trained ? x.codec_.get() : nullptr);
+    if (trained) x.codes_.refer(t.codes);
+    const auto deleted = t.deleted;
     const auto levels = parts.part<std::uint8_t>("LEVL", n);
     const auto layer0 = parts.part<NodeId>("LNK0", times(n, M0));
     const auto table = parts.part<GraphStorage::UpperEntry>("UPTB");
@@ -443,13 +483,13 @@ std::unique_ptr<HnswIndex> HnswIndex::attach_mapped(std::shared_ptr<const detail
     const auto free_slots = parts.part<NodeId>("FREE");
     parts.expect_all_used();
     auto power_of_two = [](std::size_t s) { return s == 0 || std::has_single_bit(s); };
-    if (!power_of_two(buckets.size()) || !power_of_two(table.size()) || live > n || (live > 0 && live >= buckets.size()) || upper_nodes > n ||
+    if (!power_of_two(t.buckets.size()) || !power_of_two(table.size()) || live > n || (live > 0 && live >= t.buckets.size()) || upper_nodes > n ||
         (upper_nodes > 0 && upper_nodes >= table.size()))
         throw FormatError("a lookup table has an impossible size");
     if (live == 0 ? entry != kEmpty || top != -1 : entry >= n || deleted[entry] || levels[entry] != top) throw FormatError("invalid entry point or top level");
     if (free_slots.size() != n - live) throw FormatError("the free list does not match the removed vectors");
-    x.storage_.refer(slots, vectors, originals);
-    x.storage_.ids().refer(externals, deleted, buckets, static_cast<std::size_t>(live));
+    x.storage_.refer(slots, t.vectors, t.originals);
+    x.storage_.ids().refer(t.externals, deleted, t.buckets, static_cast<std::size_t>(live));
     x.storage_.graph().refer(levels, layer0.data(), table, static_cast<std::size_t>(upper_nodes), upper);
     x.free_slots_.assign(free_slots.begin(), free_slots.end());
     x.entry_ = entry;
@@ -466,9 +506,7 @@ std::unique_ptr<HnswIndex> HnswIndex::attach_mapped(std::shared_ptr<const detail
             if (s >= n || !deleted[s] || seen[s]) throw FormatError("invalid free list");
             seen[s] = true;
         }
-        if (values) check_rows(vs, x.metric_ != Metric::Hamming), check_packed(vs, x.metric_, x.dim());
-        if (originals) check_originals(*x.storage_.originals());
-        if (trained) check_codes(*x.codec_, x.codes_.data(), slots);
+        check_values(values ? &vs : nullptr, x.metric_, x.dim(), x.storage_.originals(), trained ? x.codec_.get() : nullptr, t.codes.data(), slots);
     }
     r.begin_section(kMeta, "META");
     x.metadata_ = MetadataStore::load(r, slots, [&](NodeId s) { return !deleted[s]; });
@@ -513,22 +551,14 @@ void FlatIndex::save_mapped_unlocked(std::ostream& out, const OperationOptions& 
     detail::OperationControl control(options, vectors_.size());
     const persist::StreamErrorsThrow errors(out);
     PartWriter parts(out, IndexKind::Flat);
-    parts.part("HEAD", [&](Writer& w) {
-        std::ostringstream head;
-        const persist::StreamErrorsThrow head_errors(head);
+    put_head(parts, [&](std::ostream& head) {
         persist::write_section(head, kConf, [&](Writer& c) { write_conf(c); });
         persist::write_section(head, kSize, [&](Writer& c) { c.put<std::uint64_t>(vectors_.size()); });
         persist::write_section(head, kCodec, [&](Writer& c) { write_codec(c, quant_, codec_.get(), nullptr, 0); });
         persist::write_section(head, kIvf, [&](Writer& c) { write_ivf(c); });
         persist::write_section(head, kMeta, [&](Writer& c) { metadata_.save(c); });
-        w.bytes(head.str().data(), head.str().size());
     });
-    if (!codes_only()) parts.part("VECT", [&](Writer& w) { put_rows(w, vectors_); });
-    if (originals_) parts.part("ORIG", [&](Writer& w) { put_rows(w, originals_->rows()); });
-    if (codec_ && codec_->trained()) parts.part("CODE", [&](Writer& w) { w.bytes(codes_.data(), vectors_.size() * codec_->code_size()); });
-    parts.part("EXTI", [&](Writer& w) { w.bytes(ids_.externals().data(), ids_.externals().size_bytes()); });
-    parts.part("DELE", [&](Writer& w) { w.bytes(ids_.deleted_flags().data(), ids_.deleted_flags().size_bytes()); });
-    parts.part("BUCK", [&](Writer& w) { w.bytes(ids_.buckets().data(), ids_.buckets().size_bytes()); });
+    put_tables(parts, vectors_.size(), codes_only() ? nullptr : &vectors_, originals_ ? &*originals_ : nullptr, codec_.get(), codes_.data(), ids_);
     control.advance(vectors_.size());  // may throw Cancelled: the temporary file goes
     parts.finish();
     control.finish();
@@ -538,10 +568,8 @@ std::unique_ptr<FlatIndex> FlatIndex::attach_mapped(std::shared_ptr<const detail
     PartReader parts(*file, IndexKind::Flat);
     if (check == Check::Everything) parts.verify();
     const bool verify = check != Check::Sizes;
-    ViewBuffer view(parts.part<char>("HEAD"));
-    std::istream in(&view);
-    Reader r(in);
-    r.assume_version(persist::kVersion);  // HEAD holds sections as an ordinary file does
+    HeadReader head(parts);
+    Reader& r = head.r;
     r.begin_section(kConf, "CONF");
     auto conf = read_conf(r);
     r.end_section();
@@ -552,35 +580,23 @@ std::unique_ptr<FlatIndex> FlatIndex::attach_mapped(std::shared_ptr<const detail
     r.begin_section(kSize, "SIZE");
     const auto n = r.get<std::uint64_t>();
     r.end_section();
-    r.begin_section(kCodec, "CODC");
-    LoadedCodec c = read_codec(r, x.indexed_dim(), x.metric_, 0);
-    r.end_section();
-    c.params.truncate_to = x.quant_.truncate_to;
-    c.params.keep_full_vectors = x.quant_.keep_full_vectors;
-    c.params.originals = x.quant_.originals;
+    LoadedCodec c = read_codec_section(r, x.indexed_dim(), x.metric_, 0, x.quant_);
     x.quant_ = c.params;
     x.codec_ = std::move(c.codec);
     const bool trained = x.codec_ && x.codec_->trained();
-    if (!values && (!trained || x.quant_.keep_full_vectors))
-        throw FormatError("an index without vector values needs a trained codec and keep_full_vectors off");
+    check_codes_only(values, x.codec_.get(), x.quant_);
     const auto slots = static_cast<std::size_t>(times(n, 1));
-    const std::byte* vectors = values ? parts.part<std::byte>("VECT", times(n, x.vectors_.row_bytes())).data() : nullptr;
-    const std::byte* originals = x.originals_ ? parts.part<std::byte>("ORIG", times(n, x.originals_->rows().row_bytes())).data() : nullptr;
-    if (trained) x.codes_.refer(parts.part<std::uint8_t>("CODE", times(n, x.codec_->code_size())));
-    const auto externals = parts.part<std::uint64_t>("EXTI", n);
-    const auto deleted = parts.part<std::uint8_t>("DELE", n);
-    const auto buckets = parts.part<NodeId>("BUCK");
+    const Tables t = read_tables(parts, n, values, x.vectors_, x.originals_ ? &*x.originals_ : nullptr, trained ? x.codec_.get() : nullptr);
+    if (trained) x.codes_.refer(t.codes);
     parts.expect_all_used();
-    if ((!buckets.empty() && !std::has_single_bit(buckets.size())) || (n > 0 && n >= buckets.size())) throw FormatError("a lookup table has an impossible size");
-    x.vectors_.refer(vectors, slots);
-    if (x.originals_) x.originals_->refer(originals, slots);
-    x.ids_.refer(externals, deleted, buckets, slots);
+    if ((!t.buckets.empty() && !std::has_single_bit(t.buckets.size())) || (n > 0 && n >= t.buckets.size())) throw FormatError("a lookup table has an impossible size");
+    x.vectors_.refer(t.vectors, slots);
+    if (x.originals_) x.originals_->refer(t.originals, slots);
+    x.ids_.refer(t.externals, t.deleted, t.buckets, slots);
     x.live_ = slots;
     if (verify) {
         if (!x.ids_.valid()) throw FormatError("the table of IDs is not consistent");
-        if (values) check_rows(x.vectors_, x.metric_ != Metric::Hamming), check_packed(x.vectors_, x.metric_, x.dim());
-        if (x.originals_) check_originals(*x.originals_);
-        if (trained) check_codes(*x.codec_, x.codes_.data(), slots);
+        check_values(values ? &x.vectors_ : nullptr, x.metric_, x.dim(), x.originals_ ? &*x.originals_ : nullptr, trained ? x.codec_.get() : nullptr, t.codes.data(), slots);
     }
     r.begin_section(kIvf, "IVFL");
     x.read_ivf(r);

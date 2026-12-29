@@ -27,6 +27,8 @@
 #include <mutex>
 #include <string>
 
+#include "common.h"
+#include "thread_pool.h"
 #include "wal.h"
 
 namespace vecdb {
@@ -71,6 +73,13 @@ struct DurableState {
     std::mutex checkpoint_mutex;  // one checkpoint (or background flush) at a time
     DurableState(std::string d, std::uint64_t id, FileLock l, DurableOptions o)
         : dir(std::move(d)), identity(id), lock(std::move(l)), options(o) {}
+    /// Holds off checkpoints and flushes. Refused in a copy (fork()) of the process that opened
+    /// the directory: the directory is not its own, and nobody there might ever unlock this.
+    std::unique_lock<std::mutex> no_checkpoint() {
+        if (!lock.held_here())
+            throw std::runtime_error("this process is a copy (fork) of the one that opened the durable index: only that one can change it; open it here instead, once it is closed there");
+        return std::unique_lock<std::mutex>(checkpoint_mutex);
+    }
     DurableState(const DurableState&) = delete;
     DurableState& operator=(const DurableState&) = delete;
 
@@ -79,10 +88,12 @@ struct DurableState {
     void start(std::function<void()> f) {
         flush = std::move(f);
         if (options.durability != Durability::Grouped) return;
-        flusher = std::thread([this] {
-            std::unique_lock<std::mutex> l(m);
-            while (!stopping) {
-                cv.wait_for(l, options.group_interval, [this] { return stopping; });
+        flusher.set(std::make_unique<Flusher>());
+        Flusher* const own = flusher.get();
+        own->thread = std::thread([this, own] {
+            std::unique_lock<std::mutex> l(own->m);
+            while (!own->stopping) {
+                own->wake.wait_for(l, bounded_wait(options.group_interval), [own] { return own->stopping; });
                 const std::lock_guard<std::mutex> one(checkpoint_mutex);
                 flush();
             }
@@ -90,13 +101,15 @@ struct DurableState {
     }
     /// Stops the flusher and flushes one last time (closing the index).
     ~DurableState() {
-        {
-            const std::lock_guard<std::mutex> l(m);
-            stopping = true;
+        if (Flusher* const own = flusher.get()) {
+            {
+                const std::lock_guard<std::mutex> l(own->m);
+                own->stopping = true;
+            }
+            own->wake.notify_all();
+            if (own->thread.joinable()) own->thread.join();  // GCOVR_EXCL_BR_LINE: not if the system had no thread left
         }
-        cv.notify_all();
-        if (flusher.joinable()) flusher.join();
-        if (flush) {
+        if (flush && lock.held_here()) {
             const std::lock_guard<std::mutex> one(checkpoint_mutex);
             flush();
         }
@@ -104,10 +117,13 @@ struct DurableState {
 
 private:
     std::function<void()> flush;
-    std::thread flusher;
-    std::mutex m;
-    std::condition_variable cv;
-    bool stopping = false;
+    struct Flusher {
+        std::thread thread;
+        std::mutex m;
+        std::condition_variable wake;
+        bool stopping = false;
+    };
+    OfThisProcess<Flusher> flusher;
 };
 }  // namespace detail
 

@@ -6,6 +6,8 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Added
 
+- **Searches that stop by distance.** After `HnswIndex::tune_ef()` with queries of your own, searches with `target_recall` stop once everything left is more than a measured ratio times as far as the 10th best (`EfCurve::ratios`, `SearchStats::stop_ratio`), where that is cheaper than an `ef`: the same recall with up to 27% fewer distances and 38% less time on SIFT1M, GloVe and Fashion-MNIST.
+- **`DiskIndex` takes 63 bytes less memory per vector** (measured without PQ codes: 20 instead of 83) and opens twice as fast: IDs are found by binary search in a sorted order of 4 bytes a vector instead of a hash map beside a sorted copy.
 - **L1 and Hamming metrics.** `Metric::L1` (Manhattan distance) works with every index in memory, with SQ8, PQ, binary, float16 and bfloat16 codes, and with inverted files. `Metric::Hamming` is for binary embeddings: vectors of 0s and 1s, stored packed (24 dimensions in 4 bytes, about 21 times smaller than floats) and compared with popcount instructions. `bits_from_bytes()` unpacks embeddings that arrive as bytes.
 - **Kernels for newer CPUs, chosen at run time:** AVX-512 VNNI and ARM DotProd for SQ8 inner product and cosine (the same results), AVX-512 VPOPCNTDQ for Hamming, and AVX-512 FP16 and ARM FHM for graph searches over float16 codes (they choose candidates; the distances reported are computed as before). A compiler without these instructions (GCC 11 has no FP16) builds the library without them.
 - **Cosine indexes can stop keeping two copies of every vector.** `QuantizationParams::originals`: `Exact` (default, as before), `F16` (the copy as given in float16: a quarter less vector memory) or `None` (half: `get_vector()` returns the normalized vector). Searches never read these copies, so results are identical. Applies to truncating (Matryoshka) indexes too, in memory and in files. Files of the default setting are unchanged; older versions refuse the others.
@@ -70,6 +72,13 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Fixed
 
+- **`target_recall` reaches what is asked for on real queries.** The trial queries an index makes up were far too easy: asked for 0.95, real queries of SIFT1M got 0.86 (0.65 with k = 1) and of GloVe 0.86; now 0.95, 0.97 and 0.96. Searches that fell short do more work than before.
+- With more busy clients than `max_connections`, the server cut off connections just answered, whose next requests were lost. Answers now end the connection (`Connection: close`) while others wait, and only connections idle for a second are closed for them.
+- `save()` and the other functions that write a file refuse a target that is not a regular file (a device or pipe was replaced), write through a symbolic link instead of replacing it, keep the permissions of the file they replace, take names of up to 255 bytes, and refuse a path with a NUL character.
+- Durable directories and the server's data directory may be given relative to a working directory that changes later. A checkpoint of an index whose directory was moved or replaced while open is refused: it could write into another index.
+- After `fork()` (Python's `multiprocessing` and data loaders, preloading web servers), batches in the new process waited for ever for worker threads it does not have, and so did closing an index: it now starts its own. A durable index opened before the fork can be read there; changes, which were written over the parent's log, are refused. Closing it in the parent releases the directory although the other process still runs.
+- `HealthOptions` sample sizes that add up to more than 2^64 made `health()` read out of bounds. Lifetimes, intervals, budgets and timeouts of centuries overflowed: `ttl.default_ms` of 2^63 - 1 ("for ever") expired documents at once.
+- Collections searched with a filter ask it about each document once per search (up to 40% faster when few match).
 - **Filters matching about 1% to 3% of a large `HnswIndex` missed results** when the field had no payload index (and, at 2% to 3%, with one): SIFT1M at 1%, recall@10 0.75 at `ef` 16 and 0.95 at 256. The planner now counts a filter's matches when its sample finds few, and scans up to 3% of the vectors (50,000 at most) exactly: recall 1.00, in less time. Custom predicates are still sampled.
 - **Searches repeating a filter listed its matches again each time.** An `HnswIndex` now keeps the lists of the last 8 filters until it changes: with 10% of a million vectors matching, a search takes 0.7 ms instead of 3.0 (`ef` 16), or instead of 5.6 with a payload index. Same results.
 
@@ -103,6 +112,18 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 - **Python: dates given to an index's `upsert`, `update` and `set_metadata`** as `datetime64[ns]` were stored as nanoseconds. Every index method now takes dates, missing values and dict filters as `add()` and `search()` do.
 - **Python: Arrow and Parquet exports kept no metadata field named `key`, `expires_at` or `sparse`** if the collection had no column of that name.
 - `bench_baseline --files` ignored the metric and every argument after it.
+- **A durable index or collection could lose changes after an error, not only a crash:**
+  - A disk error while reading the log at opening looked like its torn end, and what followed was cut off. It now throws, and nothing is changed.
+  - Running out of memory while reopening dropped the last change for good.
+  - A directory whose `DURABLE` file was gone was emptied and started anew. It is now refused with `FormatError`; only a creation cut short is started again.
+  - With `Durability::Synced`, a change that failed because the disk could not sync could come back at the next opening.
+  - A `Collection::remove_where` that ran out of memory half-way had removed documents that came back at the next opening.
+- **Building a `DiskIndex` noticed no error when reading back its temporary files.**
+- **Server: a request body could take 78 times its size in memory** (57 MB of `""` took 4.4 GB). Now about 20 times at worst, and parsing is no slower.
+- **Server: a collection that could not be created left its directory behind,** so the name was taken, and served after a restart. With no file left to open, idle connections also kept new clients out; now the longest idle makes room.
+- **Python: a method called on `None` through its class** (`Index.stats(None)`) crashed Python, and so did a tenant's name that is no string (`collection.tenant(5)`, `search(..., tenant=5)`). Both are now a `TypeError`. So did a metadata name with a NUL character and a NumPy value.
+- **Python: a document whose text was given as bytes that are not UTF-8** made `get()` and searches returning its text fail; a tenant's name, `tenants()`. They are refused (`UnicodeDecodeError`), and what a file holds already is shown with U+FFFD in place of the bad bytes. Text of another type is a `TypeError` that says so.
+- **Command line: the temporary copy of a durable directory** (made unless `--in-place` is given) is now always a new directory that only its owner can read, deleted also if copying fails.
 
 ### Security
 
@@ -116,6 +137,8 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Internal
 
+- The Python module is 15% smaller (4.2 to 3.6 MB on Linux) and no slower: code that nothing calls is left out, and it exports none of the library's functions.
+- Code that stood in several places is now in shared functions (`algorithms.h`, and helpers of the files concerned). Files, logs and results are byte for byte the same.
 - The nightly emulated Haswell suite runs in four shards, so a slow machine no longer exceeds its time limit.
 - The stress benchmark checks recall at `ef` 256, and the race tests name each test before it runs, so a crash identifies it.
 

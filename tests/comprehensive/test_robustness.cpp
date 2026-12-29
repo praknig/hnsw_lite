@@ -281,3 +281,68 @@ TEST(robustness, oom_visited_pool) {
     });
     CHECK(points > 0 && pool.idle_count() == 1);
 }
+
+TEST(robustness, oom_every_allocation_of_a_batch_and_a_rebuild) {
+#if HNSW_ALLOC_HOOK
+    // Each allocation fails in turn: the index must hold what it held, nothing more or less (to
+    // the byte, but for a batch in a graph, whose undone vectors leave free slots). Cosine
+    // indexes keep the vectors as given as well; the batch fills removed slots, then new ones.
+    const auto data = clustered(60, 8, 4, 77);
+    std::vector<std::uint64_t> ids;
+    std::vector<float> flat;
+    std::vector<Metadata> meta;
+    for (std::uint64_t i = 40; i < 52; ++i) {
+        ids.push_back(i);
+        flat.insert(flat.end(), data[i].begin(), data[i].end());
+        meta.push_back(meta_for(i));
+    }
+    const auto start = [&](auto& x) {
+        for (std::uint64_t i = 0; i < 40; ++i) x.add(i, data[i], meta_for(i));
+        for (std::uint64_t i = 0; i < 5; ++i) x.remove(i * 7);
+    };
+    const auto contents = [&](const auto& x) {
+        std::string all = std::to_string(x.size());
+        for (std::uint64_t i = 0; i < 60; ++i) {
+            if (!x.contains(i)) continue;
+            const auto v = x.get_vector(i);
+            all += "/" + std::to_string(i) + (v && *v == data[i] && x.get_metadata(i) == meta_for(i) ? "" : " wrong");
+        }
+        return all;
+    };
+    const auto sweep = [&](auto make, auto op, auto state) {
+        long failures = 0;
+        for (long n = 0;; ++n) {
+            auto x = make();
+            start(*x);
+            const std::string before = state(*x);
+            alloc_hook::fail_after(n);
+            bool threw = false;
+            try {
+                op(*x);
+            } catch (const std::bad_alloc&) {
+                threw = true;
+            }
+            alloc_hook::disarm();
+            if (!threw) {
+                CHECK(!alloc_hook::fired);
+                break;
+            }
+            ++failures;
+            if (state(*x) != before) {
+                CHECK(false && "changed by an operation that failed");
+                break;
+            }
+            op(*x);  // and it works once there is memory
+            CHECK(x->search(data[41], 1).front().id == 41 || x->size() == 35);
+        }
+        return failures;
+    };
+    const auto batch = [&](auto& x) { x.add_batch(ids, flat, meta, 1); };
+    const auto bytes = [](const auto& x) { return save_bytes(x); };
+    const auto hnsw = [] { return std::make_unique<HnswIndex>(8, Metric::Cosine); };
+    const auto flat_index = [] { return std::make_unique<FlatIndex>(8, Metric::Cosine); };
+    const long a = sweep(hnsw, batch, contents), b = sweep(flat_index, batch, bytes), c = sweep(hnsw, [](HnswIndex& x) { (void)x.rebuild(); }, bytes);
+    std::printf("    %ld, %ld and %ld failed allocations\n", a, b, c);
+    CHECK(a > 30 && b > 20 && c > 30);
+#endif
+}

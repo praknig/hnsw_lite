@@ -191,46 +191,29 @@ std::size_t SparseIndex::remove_where(const Filter& filter) {
     return timed.items = ids.size();
 }
 
-bool SparseIndex::update(std::uint64_t id, const SparseVector& vector) {
+bool SparseIndex::update(std::uint64_t id, const SparseVector& vector) { return update_row(id, vector, nullptr); }
+bool SparseIndex::update(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) { return update_row(id, vector, &metadata); }
+bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector) { return upsert_row(id, vector, nullptr); }
+bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) { return upsert_row(id, vector, &metadata); }
+
+bool SparseIndex::update_row(std::uint64_t id, const SparseVector& vector, const Metadata* metadata) {
     detail::Timed timed(observed_, "update");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("update");
     if (!slot_of_.count(id)) return timed.none();
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpdate, id, v, nullptr); }));
-    insert_unlocked(id, std::move(v), nullptr, true);
+    const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpdate, id, v, metadata); }));
+    insert_unlocked(id, std::move(v), metadata, !metadata);
     maybe_compact();
     return true;
 }
 
-bool SparseIndex::update(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) {
-    detail::Timed timed(observed_, "update");
-    SparseVector v = normalized(vector);
-    const auto guard = lock_.write("update");
-    if (!slot_of_.count(id)) return timed.none();
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpdate, id, v, &metadata); }));
-    insert_unlocked(id, std::move(v), &metadata, false);
-    maybe_compact();
-    return true;
-}
-
-bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector) {
+bool SparseIndex::upsert_row(std::uint64_t id, const SparseVector& vector, const Metadata* metadata) {
     detail::Timed timed(observed_, "upsert");
     SparseVector v = normalized(vector);
     const auto guard = lock_.write("upsert");
     const bool added = !slot_of_.count(id);
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpsert, id, v, nullptr); }));
-    insert_unlocked(id, std::move(v), nullptr, true);
-    maybe_compact();
-    return added;
-}
-
-bool SparseIndex::upsert(std::uint64_t id, const SparseVector& vector, const Metadata& metadata) {
-    detail::Timed timed(observed_, "upsert");
-    SparseVector v = normalized(vector);
-    const auto guard = lock_.write("upsert");
-    const bool added = !slot_of_.count(id);
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpsert, id, v, &metadata); }));
-    insert_unlocked(id, std::move(v), &metadata, false);
+    const ChangeLog::Scope logged(log_, log_.begin(walop::kSparseWrite, [&] { return walop::encode_sparse_write(walop::kSparseUpsert, id, v, metadata); }));
+    insert_unlocked(id, std::move(v), metadata, !metadata);
     maybe_compact();
     return added;
 }
@@ -372,9 +355,7 @@ std::optional<std::vector<SearchResult>> SparseIndex::skip_search(const SparseVe
             slack += std::fabs(double(q.values[i])) * std::max(std::fabs(double(it->second.all.most)), std::fabs(double(it->second.all.least)));
         }
     slack = slack * 2.4e-7 * double(q.size() + 2) + 1e-44 * double(q.size() + 2);  // the latter: products too small for float
-    const auto better = [](const SearchResult& a, const SearchResult& b) {
-        return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
-    };
+    const NearestFirst better;
     std::vector<SearchResult> best;  // a heap, the worst on top
     best.reserve(std::min(k, live_count_) + 1);
     std::vector<Cursor*> order;
@@ -505,8 +486,7 @@ std::vector<SearchResult> SparseIndex::search_now(const SparseVector& query, std
         std::vector<NodeId> slots;
         for (const std::uint64_t id : *options.among)
             if (const auto it = slot_of_.find(id); it != slot_of_.end() && live_[it->second]) slots.push_back(it->second);
-        std::sort(slots.begin(), slots.end());
-        slots.erase(std::unique(slots.begin(), slots.end()), slots.end());
+        sort_unique(slots);
         std::vector<SearchResult> found;
         std::size_t visited = 0;
         for (const NodeId s : slots) {
@@ -526,12 +506,7 @@ std::vector<SearchResult> SparseIndex::search_now(const SparseVector& query, std
             if (options.predicate && !options.predicate(id_of_[s])) continue;
             found.push_back({id_of_[s], -score});
         }
-        const auto better = [](const SearchResult& a, const SearchResult& b) {
-            return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
-        };
-        const std::size_t n = std::min(k, found.size());
-        std::partial_sort(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(n), found.end(), better);
-        found.resize(n);
+        keep_first(found, k, NearestFirst());
         if (options.stats) {
             options.stats->nodes_visited = slots.size();
             options.stats->distance_computations = visited;
@@ -620,12 +595,7 @@ std::vector<SearchResult> SparseIndex::search_now(const SparseVector& query, std
     for (const NodeId s : touched) {
         if (accept(s)) found.push_back({id_of_[s], -score[s]});
     }
-    const auto better = [](const SearchResult& a, const SearchResult& b) {
-        return a.distance < b.distance || (a.distance == b.distance && a.id < b.id);
-    };
-    const std::size_t n = std::min(k, found.size());
-    std::partial_sort(found.begin(), found.begin() + static_cast<std::ptrdiff_t>(n), found.end(), better);
-    found.resize(n);
+    keep_first(found, k, NearestFirst());
     if (options.stats) {
         options.stats->nodes_visited = touched.size();
         options.stats->distance_computations = visited;
@@ -775,8 +745,7 @@ std::unique_ptr<SparseIndex> SparseIndex::load(std::istream& in) {
 }
 
 std::unique_ptr<SparseIndex> SparseIndex::load(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open " + path);
+    std::ifstream in = open_for_reading(path);
     return load(in);
 }
 
@@ -893,10 +862,7 @@ std::vector<HybridResult> fuse(std::span<const SearchResult> dense, std::span<co
     std::vector<HybridResult> out;
     out.reserve(by_id.size());
     for (auto& [id, r] : by_id) out.push_back(r);
-    const std::size_t n = std::min(k, out.size());
-    std::partial_sort(out.begin(), out.begin() + static_cast<std::ptrdiff_t>(n), out.end(),
-                      [](const HybridResult& a, const HybridResult& b) { return a.score > b.score || (a.score == b.score && a.id < b.id); });
-    out.resize(n);
+    keep_first(out, k, BestScoreFirst());
     return out;
 }
 

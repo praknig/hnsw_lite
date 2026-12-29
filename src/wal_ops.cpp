@@ -48,6 +48,19 @@ public:
             }
         }
     }
+    void put_optional_metadata(const Metadata* m) {
+        put<std::uint8_t>(m ? 1 : 0);
+        if (m) put_metadata(*m);
+    }
+    void put_ids(std::span<const std::uint64_t> ids) {
+        put<std::uint64_t>(ids.size());
+        for (std::uint64_t id : ids) put<std::uint64_t>(id);
+    }
+    void put_sparse(const SparseVector& v) {
+        put<std::uint64_t>(v.size());
+        for (const std::uint32_t t : v.indices) put<std::uint32_t>(t);
+        for (const float w : v.values) put<float>(w);
+    }
     std::vector<unsigned char> bytes;
 };
 
@@ -109,6 +122,16 @@ public:
         for (auto& id : ids) id = get<std::uint64_t>();
         return ids;
     }
+    SparseVector get_sparse() {
+        const std::uint64_t n = get<std::uint64_t>();
+        if (n > b_.size() / 8) throw FormatError("log record: more sparse terms than bytes");
+        SparseVector v;
+        v.indices.resize(static_cast<std::size_t>(n));
+        v.values.resize(static_cast<std::size_t>(n));
+        for (auto& t : v.indices) t = get<std::uint32_t>();
+        for (auto& w : v.values) w = get<float>();
+        return v;
+    }
     bool more() const { return at_ != b_.size(); }
     void done() const {
         if (at_ != b_.size()) throw FormatError("log record: bytes left over");
@@ -135,8 +158,7 @@ std::vector<unsigned char> encode_add(std::uint64_t id, std::span<const float> v
 std::vector<unsigned char> encode_add_batch(std::span<const std::uint64_t> ids, std::span<const float> vectors,
                                             std::span<const Metadata> metadata) {
     Out o;
-    o.put<std::uint64_t>(ids.size());
-    for (std::uint64_t id : ids) o.put<std::uint64_t>(id);
+    o.put_ids(ids);
     o.put_floats(vectors);
     o.put<std::uint8_t>(metadata.empty() ? 0 : 1);
     for (const Metadata& m : metadata) o.put_metadata(m);
@@ -145,8 +167,7 @@ std::vector<unsigned char> encode_add_batch(std::span<const std::uint64_t> ids, 
 
 std::vector<unsigned char> encode_ids(std::span<const std::uint64_t> ids) {
     Out o;
-    o.put<std::uint64_t>(ids.size());
-    for (std::uint64_t id : ids) o.put<std::uint64_t>(id);
+    o.put_ids(ids);
     return std::move(o.bytes);
 }
 
@@ -154,15 +175,13 @@ std::vector<unsigned char> encode_update(std::uint64_t id, std::span<const float
     Out o;
     o.put<std::uint64_t>(id);
     o.put_floats(vector);
-    o.put<std::uint8_t>(metadata ? 1 : 0);
-    if (metadata) o.put_metadata(*metadata);
+    o.put_optional_metadata(metadata);
     return std::move(o.bytes);
 }
 
 std::vector<unsigned char> encode_set_metadata(std::span<const std::uint64_t> ids, const Metadata& changes) {
     Out o;
-    o.put<std::uint64_t>(ids.size());
-    for (std::uint64_t id : ids) o.put<std::uint64_t>(id);
+    o.put_ids(ids);
     o.put_metadata(changes);
     return std::move(o.bytes);
 }
@@ -216,9 +235,7 @@ std::vector<unsigned char> encode_document(std::uint64_t id, std::uint8_t parts,
     o.put<std::uint8_t>(parts);
     o.put_floats(vector);
     o.put_string(text);
-    o.put<std::uint64_t>(sparse.size());
-    for (const std::uint32_t t : sparse.indices) o.put<std::uint32_t>(t);
-    for (const float w : sparse.values) o.put<float>(w);
+    o.put_sparse(sparse);
     o.put_metadata(metadata);
     if (parts & 8) {  // only then: other documents are logged as before
         o.put<std::uint32_t>(static_cast<std::uint32_t>(named.size()));
@@ -234,11 +251,8 @@ std::vector<unsigned char> encode_sparse_write(std::uint8_t mode, std::uint64_t 
     Out o;
     o.put<std::uint8_t>(mode);
     o.put<std::uint64_t>(id);
-    o.put<std::uint64_t>(vector.size());
-    for (const std::uint32_t t : vector.indices) o.put<std::uint32_t>(t);
-    for (const float w : vector.values) o.put<float>(w);
-    o.put<std::uint8_t>(metadata ? 1 : 0);
-    if (metadata) o.put_metadata(*metadata);
+    o.put_sparse(vector);
+    o.put_optional_metadata(metadata);
     return std::move(o.bytes);
 }
 
@@ -320,12 +334,7 @@ Op decode(std::uint8_t type, std::span<const unsigned char> payload) {
             op.mode = in.get<std::uint8_t>();
             if (op.mode > kSparseUpsert) throw FormatError("log record: unknown sparse write mode");
             op.ids.push_back(in.get<std::uint64_t>());
-            const std::uint64_t n = in.get<std::uint64_t>();
-            if (n > payload.size() / 8) throw FormatError("log record: more sparse terms than bytes");
-            op.sparse.indices.resize(static_cast<std::size_t>(n));
-            op.sparse.values.resize(static_cast<std::size_t>(n));
-            for (auto& t : op.sparse.indices) t = in.get<std::uint32_t>();
-            for (auto& w : op.sparse.values) w = in.get<float>();
+            op.sparse = in.get_sparse();
             const std::uint8_t has_metadata = in.get<std::uint8_t>();
             if (has_metadata > 1) throw FormatError("log record: invalid metadata flag");
             if (has_metadata) op.metadata.push_back(in.get_metadata());
@@ -343,12 +352,7 @@ Op decode(std::uint8_t type, std::span<const unsigned char> payload) {
             if (op.parts > 15) throw FormatError("log record: unknown document parts");
             op.vectors = in.get_floats();
             op.text = in.get_string();
-            const std::uint64_t n = in.get<std::uint64_t>();
-            if (n > (payload.size()) / 8) throw FormatError("log record: more sparse terms than bytes");
-            op.sparse.indices.resize(static_cast<std::size_t>(n));
-            op.sparse.values.resize(static_cast<std::size_t>(n));
-            for (auto& t : op.sparse.indices) t = in.get<std::uint32_t>();
-            for (auto& w : op.sparse.values) w = in.get<float>();
+            op.sparse = in.get_sparse();
             op.metadata.push_back(in.get_metadata());
             if (op.parts & 8) {
                 const std::uint32_t count = in.get<std::uint32_t>();

@@ -326,20 +326,13 @@ std::unique_ptr<FlatIndex> FlatIndex::load(std::istream& in, const LoadOptions& 
         index->live_ = static_cast<std::size_t>(n);
 
         if (r.version() >= 3) {
-            r.begin_section(kCodec, "CODC");
-            LoadedCodec c = read_codec(r, stored, metric, index->vectors_.size());
-            c.params.truncate_to = index->quant_.truncate_to;  // set by CONF, like the next one
-            c.params.keep_full_vectors = index->quant_.keep_full_vectors;
-            c.params.originals = index->quant_.originals;
-            r.end_section();
+            LoadedCodec c = read_codec_section(r, stored, metric, index->vectors_.size(), index->quant_);
             index->quant_ = c.params;
             index->codec_ = std::move(c.codec);
             index->codes_ = std::move(c.codes);
             index->make_blocks();
         }
-        // Codes only: there must be codes, and only when full vectors are not kept.
-        if (!values && (!index->codec_ || !index->codec_->trained() || index->quant_.keep_full_vectors))
-            throw FormatError("an index without vector values needs a trained codec and keep_full_vectors off");
+        check_codes_only(values, index->codec_.get(), index->quant_);
         if (r.version() >= 3) {
             r.begin_section(kIvf, "IVFL");
             index->read_ivf(r);
@@ -536,19 +529,12 @@ std::unique_ptr<HnswIndex> HnswIndex::load(std::istream& in, const LoadOptions& 
 
         // Entry point, top level, free slots, random generator.
         if (r.version() >= 3) {
-            r.begin_section(kCodec, "CODC");
-            LoadedCodec c = read_codec(r, stored, metric, static_cast<std::size_t>(n));
-            c.params.truncate_to = index->params_.quantization.truncate_to;  // set by CONF, like the next one
-            c.params.keep_full_vectors = index->params_.quantization.keep_full_vectors;
-            c.params.originals = index->params_.quantization.originals;
-            r.end_section();
+            LoadedCodec c = read_codec_section(r, stored, metric, static_cast<std::size_t>(n), index->params_.quantization);
             index->params_.quantization = c.params;
             index->codec_ = std::move(c.codec);
             index->codes_ = std::move(c.codes);
         }
-        // Codes only: there must be codes, and only when full vectors are not kept.
-        if (!values && (!index->codec_ || !index->codec_->trained() || index->params_.quantization.keep_full_vectors))
-            throw FormatError("an index without vector values needs a trained codec and keep_full_vectors off");
+        check_codes_only(values, index->codec_.get(), index->params_.quantization);
 
         r.begin_section(kStat, "STAT");
         const auto entry = r.get<std::uint32_t>();

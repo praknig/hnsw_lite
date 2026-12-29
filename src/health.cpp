@@ -5,6 +5,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <optional>
 #include <unordered_set>
 
 #include "disk_index.h"
@@ -18,18 +19,12 @@ namespace vecdb {
 
 namespace {
 
-/// `nodes`, with its first `take` entries a random sample (a partial shuffle).
-void sample_first(std::vector<NodeId>& nodes, std::size_t take, std::uint64_t seed) {
-    SplitMix64 rng(seed);
-    take = std::min(take, nodes.size());
-    for (std::size_t i = 0; i < take; ++i) std::swap(nodes[i], nodes[i + std::size_t(rng() % (nodes.size() - i))]);
-}
-
 /// The evaluation and retraining sample sizes for `live` vectors: as asked, or,
 /// when both do not fit, the live vectors split between them in proportion, so a
 /// requested retraining comparison is never silently skipped.
 std::pair<std::size_t, std::size_t> sample_sizes(const HealthOptions& o, std::size_t live) {
-    const std::size_t e = o.codec_sample, t = o.retrain_sample;
+    constexpr std::size_t kMost = std::numeric_limits<std::size_t>::max() / 2;  // (the sum must not go round)
+    const std::size_t e = std::min(o.codec_sample, kMost), t = std::min(o.retrain_sample, kMost);
     if (e == 0 || e + t <= live) return {std::min(e, live), std::min(t, live)};
     const std::size_t eval = std::max<std::size_t>(1, std::size_t(double(live) * double(e) / double(e + t)));
     return {std::min(eval, live), live - std::min(eval, live)};
@@ -75,6 +70,62 @@ void measure_codec(HealthReport& r, const VectorCodec& codec, const std::vector<
     r.codec_error_retrained = relative_error(*fresh, eval, dim);
 }
 
+/// A stored vector to search for, and its exact nearest neighbors.
+struct Probe {
+    std::uint64_t id;
+    std::vector<std::uint64_t> truth;  // the top k, by ID
+};
+
+/// Probes: a random sample of `nodes`, rows of `vectors`, with exact answers among them.
+std::vector<Probe> exact_probes(const std::vector<NodeId>& nodes, const HealthOptions& options, const VectorStore& vectors, const IdMap& ids,
+                                DistanceFn distance, bool cosine) {
+    std::vector<NodeId> sample = nodes;
+    sample_first(sample, options.recall_sample, options.seed);
+    sample.resize(std::min(options.recall_sample, sample.size()));
+    const std::size_t k = std::min(options.k, nodes.size());
+    const std::size_t stride = vectors.stride();
+    std::vector<std::pair<float, NodeId>> all(nodes.size());
+    std::vector<Probe> probes;
+    for (const NodeId s : sample) {
+        const float* q = vectors.row_unchecked(s);
+        auto* out = all.data();
+        for (const NodeId n : nodes) *out++ = {index_distance(distance(q, vectors.row_unchecked(n), stride), cosine), n};
+        std::partial_sort(all.begin(), all.begin() + std::ptrdiff_t(k), all.end());
+        Probe p{ids.external(s), {}};
+        for (std::size_t j = 0; j < k; ++j) p.truth.push_back(ids.external(all[j].second));
+        probes.push_back(std::move(p));
+    }
+    return probes;
+}
+
+/// The share of the probes' exact answers that `search(probe)` finds; nothing without probes.
+template <class Search>
+std::optional<double> recall_of_probes(const std::vector<Probe>& probes, Search&& search) {
+    std::size_t hits = 0, wanted = 0;
+    for (const Probe& p : probes) {
+        const auto found = search(p);
+        if (!found) continue;  // GCOVR_EXCL_BR_LINE: removed meanwhile (a race between the two steps; timing only)
+        const std::unordered_set<std::uint64_t> truth(p.truth.begin(), p.truth.end());
+        for (const auto& x : *found) hits += truth.count(x.id);
+        wanted += p.truth.size();
+    }
+    if (wanted == 0) return std::nullopt;  // GCOVR_EXCL_BR_LINE: no probes, or every one removed meanwhile (a race)
+    return double(hits) / double(wanted);
+}
+
+/// Two samples of vectors that share none: to measure a codec on, and to retrain it on.
+struct CodecSamples {
+    std::vector<std::span<const float>> eval, train;
+};
+/// Draws them from `nodes`, whose first entries become the nodes of `eval`, then `train`.
+CodecSamples codec_samples(std::vector<NodeId>& nodes, const HealthOptions& options, const VectorStore& vectors) {
+    const auto [e_size, t_size] = sample_sizes(options, nodes.size());
+    sample_first(nodes, e_size + t_size, options.seed + 1);
+    CodecSamples s;
+    for (std::size_t i = 0; i < e_size + t_size; ++i) (i < e_size ? s.eval : s.train).push_back(vectors.get(nodes[i]));
+    return s;
+}
+
 double squared(std::span<const float> a, const float* b) {
     double d = 0;
     for (std::size_t j = 0; j < a.size(); ++j) d += (double(a[j]) - b[j]) * (double(a[j]) - b[j]);
@@ -85,10 +136,6 @@ double squared(std::span<const float> a, const float* b) {
 
 HealthReport HnswIndex::health(const HealthOptions& options) const {
     HealthReport r;
-    struct Probe {
-        std::uint64_t id;
-        std::vector<std::uint64_t> truth;  // exact top k, by ID
-    };
     std::vector<Probe> probes;
     {
         const auto guard = lock_.settled_read();  // not a batch midway
@@ -151,64 +198,33 @@ HealthReport HnswIndex::health(const HealthOptions& options) const {
         }
         r.unreachable = live_ - live_reached;
 
+        const auto live_nodes = [&] {
+            std::vector<NodeId> nodes;
+            nodes.reserve(live_);
+            for (NodeId node = 0; node < n; ++node)
+                if (!ids.is_deleted(node)) nodes.push_back(node);
+            return nodes;
+        };
+
         // Exact answers for a sample of stored vectors (searched for below,
         // without the lock: search takes it itself). Needs the stored vectors.
         if (options.recall_sample > 0 && options.k > 0 && storage_.vectors().has_values()) {
-            std::vector<NodeId> live_nodes;
-            live_nodes.reserve(live_);
-            for (NodeId node = 0; node < n; ++node)
-                if (!ids.is_deleted(node)) live_nodes.push_back(node);
-            SplitMix64 rng(options.seed);
-            const std::size_t take = std::min(options.recall_sample, live_nodes.size());
-            for (std::size_t i = 0; i < take; ++i)  // a partial shuffle: distinct samples
-                std::swap(live_nodes[i], live_nodes[i + std::size_t(rng() % (live_nodes.size() - i))]);
-            const bool cosine = metric_ == Metric::Cosine;
-            std::vector<std::pair<float, NodeId>> all(live_nodes.size());
-            for (std::size_t i = 0; i < take; ++i) {
-                const float* q = storage_.vectors().get_padded(live_nodes[i]).data();
-                for (std::size_t j = 0; j < live_nodes.size(); ++j)
-                    all[j] = {index_distance(distance_(q, storage_.vectors().get_padded(live_nodes[j]).data(), stride_), cosine),
-                              live_nodes[j]};
-                const std::size_t k = std::min(options.k, all.size());
-                std::partial_sort(all.begin(), all.begin() + std::ptrdiff_t(k), all.end());
-                Probe p{ids.external(live_nodes[i]), {}};
-                for (std::size_t j = 0; j < k; ++j) p.truth.push_back(ids.external(all[j].second));
-                probes.push_back(std::move(p));
-            }
+            probes = exact_probes(live_nodes(), options, storage_.vectors(), ids, distance_, metric_ == Metric::Cosine);
         }
         if (codec_ && codec_->trained() && storage_.vectors().has_values() && options.codec_sample > 0) {
-            std::vector<NodeId> nodes;
-            for (NodeId node = 0; node < n; ++node)
-                if (!ids.is_deleted(node)) nodes.push_back(node);
-            const auto [e_size, t_size] = sample_sizes(options, nodes.size());
-            sample_first(nodes, e_size + t_size, options.seed + 1);
-            std::vector<std::span<const float>> eval, train;
-            for (std::size_t i = 0; i < e_size + t_size; ++i) (i < e_size ? eval : train).push_back(storage_.vectors().get(nodes[i]));
+            std::vector<NodeId> nodes = live_nodes();
+            const auto [eval, train] = codec_samples(nodes, options, storage_.vectors());
             measure_codec(r, *codec_, eval, train, storage_.vectors().dim(), metric_, params_.quantization.pq_subspaces);
         }
     }
     // Searches for the sampled vectors: a snapshot, so changes made meanwhile can
     // move the estimate slightly.
-    if (!probes.empty()) {
-        std::size_t hits = 0, wanted = 0;
-        for (const Probe& p : probes) {
-            const auto found = search_by_id(p.id, p.truth.size(), std::max(options.ef, p.truth.size()), {}, true);
-            if (!found) continue;  // GCOVR_EXCL_BR_LINE: removed meanwhile (a race between the two steps; timing only)
-            const std::unordered_set<std::uint64_t> truth(p.truth.begin(), p.truth.end());
-            for (const auto& x : *found) hits += truth.count(x.id);
-            wanted += p.truth.size();
-        }
-        if (wanted > 0) r.recall = double(hits) / double(wanted);  // GCOVR_EXCL_BR_LINE: zero only if every probe was removed meanwhile (a race)
-    }
+    r.recall = recall_of_probes(probes, [&](const Probe& p) { return search_by_id(p.id, p.truth.size(), std::max(options.ef, p.truth.size()), {}, true); });
     return r;
 }
 
 HealthReport FlatIndex::health(const HealthOptions& options) const {
     HealthReport r;
-    struct Probe {
-        std::uint64_t id;
-        std::vector<std::uint64_t> truth;
-    };
     std::vector<Probe> probes;
     {
         const auto guard = lock_.settled_read();  // not a batch midway
@@ -231,27 +247,11 @@ HealthReport FlatIndex::health(const HealthOptions& options) const {
         for (NodeId i = 0; i < live_; ++i) rows[i] = i;
         // Exact answers for a sample (searched for below, without the lock).
         if (options.recall_sample > 0 && options.k > 0) {
-            sample_first(rows, options.recall_sample, options.seed);
-            const bool cosine = metric_ == Metric::Cosine;
-            std::vector<std::pair<float, NodeId>> all(live_);
-            const std::size_t take = std::min(options.recall_sample, std::size_t(live_));
-            for (std::size_t i = 0; i < take; ++i) {
-                const float* q = vectors_.get_padded(rows[i]).data();
-                for (NodeId j = 0; j < live_; ++j) all[j] = {index_distance(distance_(q, vectors_.get_padded(j).data(), stride), cosine), j};
-                const std::size_t k = std::min(options.k, all.size());
-                std::partial_sort(all.begin(), all.begin() + std::ptrdiff_t(k), all.end());
-                Probe p{ids_.external(rows[i]), {}};
-                for (std::size_t j = 0; j < k; ++j) p.truth.push_back(ids_.external(all[j].second));
-                probes.push_back(std::move(p));
-            }
+            probes = exact_probes(rows, options, vectors_, ids_, distance_, metric_ == Metric::Cosine);
         }
         // Compression and IVF figures on a second sample (and retraining on a third).
         if (options.codec_sample > 0 && ((codec_ && codec_->trained()) || r.lists_trained)) {
-            for (NodeId i = 0; i < live_; ++i) rows[i] = i;
-            const auto [e_size, t_size] = sample_sizes(options, rows.size());
-            sample_first(rows, e_size + t_size, options.seed + 1);
-            std::vector<std::span<const float>> eval, train;
-            for (std::size_t i = 0; i < e_size + t_size; ++i) (i < e_size ? eval : train).push_back(vectors_.get(rows[i]));
+            const auto [eval, train] = codec_samples(rows, options, vectors_);
             if (codec_ && codec_->trained()) measure_codec(r, *codec_, eval, train, dim, metric_, quant_.pq_subspaces);
             if (r.lists_trained && !eval.empty()) {
                 double total = 0;
@@ -273,17 +273,7 @@ HealthReport FlatIndex::health(const HealthOptions& options) const {
             }
         }
     }
-    if (!probes.empty()) {
-        std::size_t hits = 0, wanted = 0;
-        for (const Probe& p : probes) {
-            const auto found = search_by_id(p.id, p.truth.size(), {}, true);
-            if (!found) continue;  // GCOVR_EXCL_BR_LINE: removed meanwhile (a race between the two steps; timing only)
-            const std::unordered_set<std::uint64_t> truth(p.truth.begin(), p.truth.end());
-            for (const auto& x : *found) hits += truth.count(x.id);
-            wanted += p.truth.size();
-        }
-        if (wanted > 0) r.recall = double(hits) / double(wanted);  // GCOVR_EXCL_BR_LINE: zero only if every probe was removed meanwhile (a race)
-    }
+    r.recall = recall_of_probes(probes, [&](const Probe& p) { return search_by_id(p.id, p.truth.size(), {}, true); });
     return r;
 }
 
@@ -369,15 +359,12 @@ HealthReport DiskIndex::health(const HealthOptions& options) const {
     }
     // Searches for the probes.
     if (probes > 0) {
-        std::size_t hits = 0, wanted = 0;
+        std::vector<Probe> asked(probes);
         for (std::size_t q = 0; q < probes; ++q) {
-            std::unordered_set<std::uint64_t> truth;
-            for (const auto& [d, node] : best[q]) truth.insert(ids_[node]);
-            const auto found = search_by_id(ids_[probe_nodes[q]], k, DiskSearchParams{std::max(options.ef, k), 4}, {}, true);
-            for (const auto& x : *found) hits += truth.count(x.id);
-            wanted += truth.size();
+            asked[q].id = ids_[probe_nodes[q]];
+            for (const auto& [d, node] : best[q]) asked[q].truth.push_back(ids_[node]);
         }
-        r.recall = double(hits) / double(wanted);
+        r.recall = recall_of_probes(asked, [&](const Probe& p) { return search_by_id(p.id, k, DiskSearchParams{std::max(options.ef, k), 4}, {}, true); });
     }
     return r;
 }

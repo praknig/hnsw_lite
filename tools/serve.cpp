@@ -30,10 +30,7 @@ int cmd_serve(const std::vector<std::string>& args) {
     bool memory = false;
     for (std::size_t i = 0; i < args.size(); ++i) {
         const std::string& a = args[i];
-        const auto next = [&]() -> const std::string& {
-            if (i + 1 >= args.size()) throw Usage(a + " needs a value");
-            return args[++i];
-        };
+        const auto next = [&]() -> const std::string& { return value_after(args, i); };
         if (a == "--host") o.host = next();
         else if (a == "--port") {
             const std::size_t p = count_arg(a, next());

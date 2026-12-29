@@ -372,6 +372,8 @@ private:
     std::vector<float> as_input(NodeId slot) const;
 
     /// update() and upsert(): `metadata` null keeps the old metadata.
+    bool update_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata);
+    bool upsert_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata);
     bool replace(std::uint64_t id, std::span<const float> vector, const Metadata* metadata);  // caller holds the write lock
     void add_unlocked(std::uint64_t id, std::span<const float> vector, const Metadata& metadata);  // caller holds the write lock
     bool remove_unlocked(std::uint64_t id);  // caller holds the write lock; never allocates

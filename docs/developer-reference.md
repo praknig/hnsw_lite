@@ -213,7 +213,7 @@ Rules, checked **before anything changes** (a violation throws `std::invalid_arg
 | `bool set_metadata(std::uint64_t id, const Metadata& metadata)` | Changes **only the given fields** of one document's metadata; `Metadata().unset("field")` clears a field. Vectors and text are untouched. | `false` if `id` was not stored |
 | `std::size_t set_metadata_where(const Filter& filter, const Metadata& changes)` | Applies `changes` to every document matching `filter`, all or nothing. | how many changed |
 
-**Guarantees.** Every change is all or nothing: the document is checked first, then the change is logged (if durable), then applied side by side; if a later side runs out of memory, the sides already changed are restored. Searches see a change completely or not at all.
+**Guarantees.** Every change is all or nothing: the document is checked first, then the change is logged (if durable), then applied side by side; if a later side runs out of memory, the sides already changed are restored. (`remove_batch` and `remove_where` guarantee this per document: if memory runs out, the documents removed until then stay removed, and the log records exactly those.) Searches see a change completely or not at all.
 
 **Limitations:**
 - Changes run **one at a time** (searches run in parallel with each other, and wait for the running change).
@@ -680,7 +680,7 @@ struct SearchOptions {
 };
 ```
 
-**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`).
+**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. With those, a search without a filter stops by distance instead of at an `ef` where that was measured to compute less: once everything left to visit is more than `ratio_for(target)` times as far as the best max(k, 10)-th found (`SearchStats::stop_ratio`; its `ef` is then `EfCurve::ceiling`, the widest beam allowed). 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`).
 
 **Filters whose matches lie away from the query** are noticed by the planner: when few of the vectors around the query match, compared with the whole index, the search starts among the matches (`PlanReason::Correlated`). `PlannerParams::correlation_below` (0.25; 0 turns it off) and `seeds` (64) set when and from how many.
 
@@ -743,6 +743,7 @@ struct SearchStats {
     std::size_t estimated_matches;
     bool exact_count;               // estimated_matches is an exact count, not from a sample
     std::size_t ef;                 // beam width a graph search used
+    float stop_ratio;               // target_recall: stopped by distance, at this ratio (0: not)
     std::size_t nodes_visited, distance_computations;
     bool stopped_early;             // a deadline or cancel flag stopped it: results may be incomplete
 };
@@ -1142,7 +1143,7 @@ Filled by `open_durable` and `Collection::open` when you pass a pointer:
 
 | File | Contents |
 |---|---|
-| `DURABLE` | The index kind and a random identity, written once. Every log segment carries the identity, so segments can never be mixed between indexes. |
+| `DURABLE` | The index kind and a random identity, written once. Every log segment carries the identity, so segments can never be mixed between indexes. Without it, a directory that holds data is refused (`FormatError`), never emptied. |
 | `snapshot-<number>.idx` | A complete saved index, with every change before that sequence number. |
 | `wal-<number>.log` | A log segment starting at that sequence number. |
 | `LOCK` | Locked by the operating system while the index is open. |
@@ -1893,6 +1894,7 @@ struct SearchStats {
     std::size_t estimated_matches = 0;
     bool exact_count = false;
     std::size_t ef = 0;
+    float stop_ratio = 0;
     std::size_t nodes_visited = 0;
     std::size_t distance_computations = 0;
     bool stopped_early = false;
@@ -1928,7 +1930,10 @@ struct EfCurve {
     std::size_t queries = 0;
     bool exact_truth = true;
     std::vector<Point> points;
+    std::vector<Ratio> ratios;
+    std::size_t ceiling = 0;
     std::size_t ef_for(double target) const;
+    float ratio_for(double target) const;
 };
 ```
 
@@ -2711,6 +2716,7 @@ class WalWriter {
     WalWriter(WalWriter&& other) noexcept;
     std::uint64_t append(std::uint8_t type, std::span<const unsigned char> payload);
     void sync();
+    void append_last(std::uint8_t type, std::span<const unsigned char> payload);
     void restart(std::uint64_t identity);
     std::uint64_t next_lsn() const;
     std::uint64_t size() const;
@@ -2725,6 +2731,8 @@ class WalWriter {
 class FileLock {
     explicit FileLock(const std::string& path);
     FileLock(FileLock&& o) noexcept;
+    bool is_at(const std::string& path) const;
+    bool held_here() const;
 };
 ```
 

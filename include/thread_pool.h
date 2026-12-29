@@ -18,6 +18,8 @@
 #include <thread>
 #include <vector>
 
+#include "common.h"
+
 namespace vecdb {
 
 /// The thread count a pool actually uses: 0 means one per hardware thread, and
@@ -166,6 +168,32 @@ private:
 };
 
 /**
+ * @brief Owns something that has threads (or null).
+ *
+ * A process made by fork() has a copy of it, but none of its threads: using it would wait for
+ * them for ever, and so would destroying it. There it counts as null, and is never freed.
+ */
+template <class T>
+class OfThisProcess {
+public:
+    OfThisProcess() = default;
+    ~OfThisProcess() { set(nullptr); }
+    OfThisProcess(const OfThisProcess&) = delete;
+    OfThisProcess& operator=(const OfThisProcess&) = delete;
+
+    void set(std::unique_ptr<T> x) {
+        if (process_ != process_id()) (void)held_.release();
+        held_ = std::move(x);
+        process_ = process_id();
+    }
+    T* get() const { return process_ == process_id() ? held_.get() : nullptr; }
+
+private:
+    std::unique_ptr<T> held_;
+    long process_ = process_id();
+};
+
+/**
  * @brief Owns one ThreadPool shared by an index's batch searches, created on
  *        first use and recreated only if a different thread count is asked for.
  *        Callers keep the pool alive through the returned shared_ptr.
@@ -175,13 +203,17 @@ public:
     std::shared_ptr<ThreadPool> get(std::size_t threads) {
         threads = effective_threads(threads);
         std::lock_guard<std::mutex> lock(mutex_);
-        if (!pool_ || pool_->size() != threads) pool_ = std::make_shared<ThreadPool>(threads);
-        return pool_;
+        const std::shared_ptr<ThreadPool>* pool = pool_.get();
+        if (!pool || (*pool)->size() != threads) {
+            pool_.set(std::make_unique<std::shared_ptr<ThreadPool>>(std::make_shared<ThreadPool>(threads)));
+            pool = pool_.get();
+        }
+        return *pool;
     }
 
 private:
     std::mutex mutex_;
-    std::shared_ptr<ThreadPool> pool_;
+    OfThisProcess<std::shared_ptr<ThreadPool>> pool_;
 };
 
 

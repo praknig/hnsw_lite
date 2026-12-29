@@ -20,6 +20,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -58,7 +59,7 @@ std::intptr_t open_file(const std::string& path, bool create) {
     if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open log segment " + path);
     return reinterpret_cast<std::intptr_t>(h);
 #else
-    const int fd = ::open(path.c_str(), O_RDWR | (create ? O_CREAT | O_EXCL : 0), 0644);
+    const int fd = ::open(path.c_str(), O_RDWR | (create ? O_CREAT | O_EXCL : 0) | O_CLOEXEC, 0644);
     if (fd < 0) throw std::runtime_error("cannot open log segment " + path);
     return fd;
 #endif
@@ -166,11 +167,17 @@ bool later_record_exists(const std::string& path, std::uint64_t pos, std::uint64
 WalScan scan(const std::string& path, bool keep) {
     std::ifstream in(path, std::ios::binary);
     if (!in) throw std::runtime_error("cannot read log segment " + path);
+    // A read that fails is an error of the disk, never the end of the log: taken for a torn
+    // tail, the records after it would be cut off.
+    auto must_read = [&path](std::ifstream& from, void* to, std::size_t n) {
+        if (fires(wal_faults::fail_read_after) || !from.read(static_cast<char*>(to), static_cast<std::streamsize>(n)))
+            throw std::runtime_error("cannot read log segment " + path);
+    };
     WalScan s;
     s.file_size = std::filesystem::file_size(path);
     unsigned char h[wal::kHeaderSize];
-    if (s.file_size < wal::kHeaderSize || !in.read(reinterpret_cast<char*>(h), wal::kHeaderSize))  // GCOVR_EXCL_BR_LINE: a read fails only on a disk error
-        throw FormatError("log segment header incomplete");
+    if (s.file_size < wal::kHeaderSize) throw FormatError("log segment header incomplete");
+    must_read(in, h, sizeof h);
     if (std::memcmp(h, kMagic, 8) != 0) throw FormatError("not a log segment (wrong magic)");
     if (persist::kVerifyChecksums && get<std::uint32_t>(h + 36) != persist::crc32(0, h, 36)) throw FormatError("log segment header checksum mismatch");
     if (get<std::uint32_t>(h + 8) != kVersion) throw FormatError("unsupported log segment version");
@@ -183,9 +190,11 @@ WalScan scan(const std::string& path, bool keep) {
         std::ifstream z(path, std::ios::binary);
         z.seekg(static_cast<std::streamoff>(from));
         char buf[4096];
-        while (z.read(buf, sizeof buf) || z.gcount() > 0) {
-            for (std::streamsize i = 0; i < z.gcount(); ++i)
-                if (buf[i] != 0) return false;
+        for (std::uint64_t left = s.file_size - from; left > 0;) {
+            const std::size_t n = static_cast<std::size_t>(std::min<std::uint64_t>(left, sizeof buf));
+            must_read(z, buf, n);
+            if (std::any_of(buf, buf + n, [](char c) { return c != 0; })) return false;
+            left -= n;
         }
         return true;
     };
@@ -193,7 +202,7 @@ WalScan scan(const std::string& path, bool keep) {
         unsigned char r[wal::kRecordHeaderSize];
         if (s.file_size - pos < wal::kRecordHeaderSize) break;  // incomplete record header: torn tail
         in.seekg(static_cast<std::streamoff>(pos));
-        in.read(reinterpret_cast<char*>(r), wal::kRecordHeaderSize);
+        must_read(in, r, sizeof r);
         const std::uint32_t length = get<std::uint32_t>(r);
         const std::uint64_t end = pos + wal::kRecordHeaderSize + length;
         if (length > wal::kMaxPayload) {  // garbage length: its end is unknown
@@ -205,7 +214,7 @@ WalScan scan(const std::string& path, bool keep) {
             throw FormatError("log segment corrupt (record length) at offset " + std::to_string(pos));
         }
         payload.resize(length);
-        if (length > 0) in.read(reinterpret_cast<char*>(payload.data()), length);
+        if (length > 0) must_read(in, payload.data(), length);
         std::uint32_t crc = persist::crc32(0, r + 8, 9);
         if (length > 0) crc = persist::crc32(crc, payload.data(), length);
         const std::uint64_t lsn = get<std::uint64_t>(r + 8);
@@ -303,7 +312,13 @@ void WalWriter::close() noexcept {
 
 std::uint64_t WalWriter::append(std::uint8_t type, std::span<const unsigned char> payload) {
     if (broken_) throw std::runtime_error("log segment " + path_ + " is broken: reopen it");
+    return write_record(type, payload);
+}
+
+std::uint64_t WalWriter::write_record(std::uint8_t type, std::span<const unsigned char> payload) {
     if (type == 0) throw std::invalid_argument("log record type 0 is reserved");
+    // A copy made by fork() would write over the records of its parent.
+    if (process_ != process_id()) throw std::runtime_error("this process is a copy (fork) of the one that opened the durable index: only that one can change it; open it here instead, once it is closed there");
     if (payload.size() > wal::kMaxPayload) throw std::invalid_argument("log record payload larger than 1 GiB");  // GCOVR_EXCL_BR_LINE: needs a 1 GiB payload
     std::vector<unsigned char> rec(wal::kRecordHeaderSize + payload.size());
     put<std::uint32_t>(rec.data(), static_cast<std::uint32_t>(payload.size()));
@@ -359,6 +374,14 @@ void wal::sync_directory(const std::string& dir) {
 #endif
 }
 
+long process_id() noexcept {
+#ifdef _WIN32
+    return 0;
+#else
+    return ::getpid();
+#endif
+}
+
 FileLock::FileLock(const std::string& path) {
 #ifdef _WIN32
     HANDLE h = CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -371,7 +394,7 @@ FileLock::FileLock(const std::string& path) {
     }
     handle_ = reinterpret_cast<std::intptr_t>(h);
 #else
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) throw std::runtime_error("cannot open lock file " + path);
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         ::close(fd);
@@ -381,13 +404,26 @@ FileLock::FileLock(const std::string& path) {
 #endif
 }
 
+bool FileLock::is_at([[maybe_unused]] const std::string& path) const {
+#ifdef _WIN32
+    return true;
+#else
+    struct stat mine {}, there {};
+    return ::fstat(static_cast<int>(handle_), &mine) == 0 && ::stat(path.c_str(), &there) == 0 && mine.st_dev == there.st_dev && mine.st_ino == there.st_ino;
+#endif
+}
+
 FileLock::~FileLock() {
     if (handle_ == -1) return;
 #ifdef _WIN32
     OVERLAPPED ov{};
     UnlockFileEx(reinterpret_cast<HANDLE>(handle_), 0, 1, 0, &ov);
+#else
+    // Closing releases it only once every process forked meanwhile has closed its copy too;
+    // and such a process must not release the lock of its parent.
+    if (held_here()) (void)::flock(static_cast<int>(handle_), LOCK_UN);
 #endif
-    close_file(handle_);  // closing releases a flock
+    close_file(handle_);
 }
 
 }  // namespace vecdb

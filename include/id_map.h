@@ -6,6 +6,7 @@
 #include <span>
 #include <vector>
 
+#include "algorithms.h"
 #include "buffer.h"
 #include "common.h"
 
@@ -211,14 +212,7 @@ private:
     static constexpr NodeId kFree = std::numeric_limits<NodeId>::max();
     static constexpr std::size_t kNone = std::numeric_limits<std::size_t>::max();
 
-    static std::size_t mix(std::uint64_t x) noexcept {  // SplitMix64's finish: spreads sequential ids
-        x ^= x >> 30;
-        x *= 0xbf58476d1ce4e5b9ull;
-        x ^= x >> 27;
-        x *= 0x94d049bb133111ebull;
-        return static_cast<std::size_t>(x ^ (x >> 31));
-    }
-    std::size_t home(std::uint64_t key) const noexcept { return mix(key) & (buckets_.size() - 1); }
+    std::size_t home(std::uint64_t key) const noexcept { return static_cast<std::size_t>(mix_bits(key)) & (buckets_.size() - 1); }  // mixed: spreads sequential ids
 
     /// The bucket holding `key`, or kNone.
     std::size_t locate(std::uint64_t key) const noexcept {
@@ -244,7 +238,7 @@ private:
     template <class Table>
     void place(Table& table, NodeId v) const noexcept {
         const std::size_t mask = table.size() - 1;
-        std::size_t b = mix(to_external_[v]) & mask;
+        std::size_t b = static_cast<std::size_t>(mix_bits(to_external_[v])) & mask;
         while (table[b] != kFree) b = (b + 1) & mask;
         table[b] = v;
     }

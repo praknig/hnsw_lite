@@ -14,6 +14,7 @@
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/resource.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -451,6 +452,69 @@ TEST(server, sv07_impossible_options) {
     }
 }
 
+TEST(server, sv07b_no_file_left_for_one_more_client) {
+    // With every file the process may open in use, idle connections kept new clients out until
+    // they timed out. Now the one idle for longest makes room.
+#if defined(__linux__)
+    Server s(quiet());
+    s.start();  // (no request yet: a connection closing late would free a file more)
+    rlimit old{};
+    REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
+    rlimit low = old;
+    low.rlim_cur = std::min<rlim_t>(old.rlim_cur, 256);
+    std::vector<int> taken;
+    taken.reserve(256);
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+    for (int f; (f = ::dup(0)) >= 0;) taken.push_back(f);
+    REQUIRE(taken.size() > 7);
+    for (int i = 0; i < 7; ++i) ::close(taken.back()), taken.pop_back();
+    {
+        std::vector<std::unique_ptr<Client>> all;  // two files each: this end, and the server's
+        for (int i = 0; i < 4; ++i) {
+            all.push_back(std::make_unique<Client>(s.port()));
+            CHECK(all.back()->ask("GET", "/health") == 200);
+        }
+        CHECK(all[0]->ended());
+        CHECK(all[2]->ask("GET", "/health") == 200);
+    }
+    for (const int f : taken) ::close(f);
+    REQUIRE(setrlimit(RLIMIT_NOFILE, &old) == 0);
+#endif
+}
+
+TEST(server, sv05b_a_collection_that_cannot_be_made_leaves_nothing) {
+#if defined(__linux__)
+    const std::string dir = temp_path("sv05b.dir");
+    std::filesystem::remove_all(dir);
+    ServerOptions o = quiet();
+    o.data_dir = dir;
+    {
+        Server s(o);
+        s.start();
+        Client c(s.port());
+        CHECK(c.ask("PUT", "/collections/first", R"({"dim":4})") == 201);
+        rlimit old{};
+        REQUIRE(getrlimit(RLIMIT_NOFILE, &old) == 0);
+        rlimit low = old;
+        low.rlim_cur = std::min<rlim_t>(old.rlim_cur, 256);
+        std::vector<int> taken;
+        taken.reserve(256);
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &low) == 0);
+        for (int f; (f = ::dup(0)) >= 0;) taken.push_back(f);
+        for (int free = 0; free < 8 && !taken.empty(); ++free) {  // each file it opens is once the one too many
+            if (c.ask("PUT", "/collections/c" + std::to_string(free), R"({"dim":4})") == 201) break;
+            CHECK(!std::filesystem::exists(dir + "/c" + std::to_string(free)));
+            ::close(taken.back());
+            taken.pop_back();
+        }
+        for (const int f : taken) ::close(f);
+        REQUIRE(setrlimit(RLIMIT_NOFILE, &old) == 0);
+        CHECK(c.ask("PUT", "/collections/c0", R"({"dim":4})") == 201);  // the name is free
+    }
+    std::filesystem::remove_all(dir);
+#endif
+}
+
 TEST(server, sv08_slow_silent_and_many_clients) {
     ServerOptions o = quiet();
     o.threads = 1;
@@ -756,4 +820,59 @@ TEST(server, sv15_recommend_accepts_what_it_describes) {
     REQUIRE(at != std::string::npos);
     const std::size_t end = text.find("\"/collections/{collection}/", at + 10);
     CHECK(text.substr(at, end - at).find("SearchOptions") == std::string::npos);
+}
+
+TEST(server, sv16_more_busy_clients_than_connections) {
+    // Whoever waited took the place of one just answered, whose next request was lost. Now each
+    // answer says that the connection ends after it, and nothing is lost.
+    ServerOptions o = quiet();
+    o.threads = 2;
+    o.max_connections = 3;
+    Server s(o);
+    s.start();
+    CHECK(has(once(s, "PUT", "/collections/a", R"({"dim":2})"), "201 "));
+    std::atomic<int> connected{0}, answered{0}, lost{0}, told{0};
+    std::vector<std::thread> clients;
+    for (int k = 0; k < 8; ++k)
+        clients.emplace_back([&] {
+            auto c = std::make_unique<Client>(s.port());
+            ++connected;
+            while (connected < 8) std::this_thread::yield();  // so that some wait from the start
+            for (int i = 0; i < 60; ++i) {
+                if (!c) c = std::make_unique<Client>(s.port());
+                if (c->ask("GET", "/collections/a") != 200) {
+                    ++lost;
+                    c.reset();
+                    continue;
+                }
+                ++answered;
+                if (has(c->headers, "Connection: close")) {
+                    ++told;
+                    c.reset();
+                }
+            }
+        });
+    for (std::thread& t : clients) t.join();
+    CHECK(answered == 480 && lost == 0 && told > 0);
+    CHECK(!has(once(s, "GET", "/health"), "503"));
+}
+
+TEST(server, sv17_a_relative_data_directory_and_timeouts_of_centuries) {
+    const Dir dir;
+    const std::filesystem::path before = std::filesystem::current_path();
+    std::filesystem::create_directories(dir.path / "a");
+    std::filesystem::create_directories(dir.path / "b");
+    std::filesystem::current_path(dir.path / "a");
+    {
+        ServerOptions o = quiet("data");
+        o.request_timeout = o.idle_timeout = std::chrono::milliseconds::max();  // went round: every client was too late
+        Server s(o);
+        s.start();
+        std::filesystem::current_path(dir.path / "b");
+        Client c(s.port());
+        CHECK(c.ask("PUT", "/collections/x", R"({"dim":2})") == 201 && c.ask("POST", "/collections/x/checkpoint", "{}") == 200);
+    }
+    const bool elsewhere = !std::filesystem::is_empty(dir.path / "b");
+    std::filesystem::current_path(before);
+    CHECK(!elsewhere && std::filesystem::exists(dir.path / "a" / "data" / "x"));
 }

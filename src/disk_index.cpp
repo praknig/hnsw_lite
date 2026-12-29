@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "files.h"
 #include "kmeans.h"
 #include "prepared_vector.h"
 #include "serialize.h"
@@ -46,6 +47,7 @@ namespace vecdb {
 // ---------------------------------------------------------------- BlockFile
 
 BlockFile::BlockFile(const std::string& path) {
+    (void)checked_path(path);
 #ifdef _WIN32
     // FILE_SHARE_DELETE: as on POSIX, the file can be deleted or replaced (an
     // index rebuilt in place) while open; this handle keeps reading the old one.
@@ -60,7 +62,7 @@ BlockFile::BlockFile(const std::string& path) {
     handle_ = reinterpret_cast<std::intptr_t>(h);
     size_ = static_cast<std::uint64_t>(size.QuadPart);
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("cannot open " + path);
     struct stat st {};
     if (::fstat(fd, &st) != 0) {  // GCOVR_EXCL_START: fstat of a file that just opened does not fail
@@ -263,17 +265,15 @@ void replace_file(const std::string& from, const std::string& to) {
 /// a DiskIndex has it open).
 template <class Fill>
 void write_atomically(const std::string& path, Fill&& fill) {
-    static std::atomic<unsigned> counter{0};
-    const std::string tmp = path + ".tmp-" + std::to_string(counter++) + "-" + std::to_string(std::random_device{}());
+    const std::string target = file_to_replace(path), tmp = temporary_path(target);
     try {
         {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            if (!out) throw std::runtime_error("cannot create " + tmp);
+            std::ofstream out = create_replacement(tmp, target);
             fill(out);
             out.flush();
             if (!out) throw std::runtime_error("cannot write " + tmp);  // GCOVR_EXCL_LINE: needs a failing or full disk
         }
-        replace_file(tmp, path);
+        replace_file(tmp, target);
     } catch (...) {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);
@@ -596,7 +596,8 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
         {
             std::ifstream in(tmp / ("members-" + std::to_string(p)), std::ios::binary);
             std::vector<unsigned char> buf(4 * sizes[p]);
-            in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size()));
+            if (!in.read(reinterpret_cast<char*>(buf.data()), std::streamsize(buf.size())))
+                throw std::runtime_error("cannot read a temporary file in " + tmp.string());  // GCOVR_EXCL_LINE: needs a failing disk
             for (std::size_t j = 0; j < sizes[p]; ++j) ids_of[j] = load_le<std::uint32_t>(&buf[4 * j]);
         }
         std::vector<float> vectors(sizes[p] * dim);
@@ -628,6 +629,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
         void advance() {
             unsigned char b[8];
             more = bool(in.read(reinterpret_cast<char*>(b), 8));
+            if (!more && !(in.eof() && in.gcount() == 0)) throw std::runtime_error("cannot read a temporary graph file");  // GCOVR_EXCL_LINE: needs a failing disk
             if (more) {
                 id = load_le<std::uint32_t>(b);
                 degree = load_le<std::uint32_t>(b + 4);
@@ -642,12 +644,6 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
     std::vector<float> decoded(dim), other(dim), table;
     const float alpha = params.index.graph.alpha;
     auto code_of = [&](std::size_t i) { return codes.data() + i * pq.code_size(); };
-    auto tie = [](NodeId i, NodeId q) {  // equal distances: by a hash of the pair, not by node number
-        std::uint64_t z = (std::uint64_t(i) << 32 | q) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    };
     // 4a. Merge, in ID order, into an adjacency table (R numbers per vector,
     // held in memory like the PQ codes): each vector's lists from its partitions,
     // joined and, beyond R, pruned again with distances from the PQ codes.
@@ -658,12 +654,12 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
         for (auto& r : readers) {
             if (!r.more || r.id != i) continue;
             std::vector<unsigned char> b(4 * std::size_t(r.degree));
-            r.in.read(reinterpret_cast<char*>(b.data()), std::streamsize(b.size()));
+            if (!r.in.read(reinterpret_cast<char*>(b.data()), std::streamsize(b.size())))
+                throw std::runtime_error("cannot read a temporary graph file");  // GCOVR_EXCL_LINE: needs a failing disk
             for (std::size_t s = 0; s < r.degree; ++s) nbs.push_back(load_le<std::uint32_t>(&b[4 * s]));
             r.advance();
         }
-        std::sort(nbs.begin(), nbs.end());
-        nbs.erase(std::unique(nbs.begin(), nbs.end()), nbs.end());
+        sort_unique(nbs);
         std::erase(nbs, i);
         if (nbs.size() > R) {
             ++st.merged_and_pruned;
@@ -676,7 +672,7 @@ void DiskIndex::build_from_file(const std::string& path, const std::string& vect
             // copy prefer the same lowest-numbered ones (found by dk37).
             std::sort(c.begin(), c.end(), [&](const auto& x, const auto& y) {
                 if (x.first != y.first) return x.first < y.first;
-                return tie(i, x.second) < tie(i, y.second);
+                return pair_hash(i, x.second) < pair_hash(i, y.second);
             });
             std::vector<NodeId> kept;
             std::vector<bool> dropped(c.size(), false);
@@ -853,13 +849,15 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
     // IDs.
     if (sec[kIds].size() != 8 * n) throw FormatError("wrong number of IDs");
     d->ids_.resize(static_cast<std::size_t>(n));
+    d->by_id_.resize(d->ids_.size());
     for (std::size_t i = 0; i < n; ++i) {
         d->ids_[i] = load_le<std::uint64_t>(&sec[kIds][8 * i]);
-        if (!d->node_of_.emplace(d->ids_[i], static_cast<NodeId>(i)).second) throw FormatError("repeated ID");
-        d->by_id_.emplace_back(d->ids_[i], static_cast<NodeId>(i));
+        d->by_id_[i] = static_cast<NodeId>(i);
     }
-    std::sort(d->by_id_.begin(), d->by_id_.end());
-    if (options.io_threads > 0) d->io_ = std::make_unique<detail::IoPool>(options.io_threads);
+    const auto& ids = d->ids_;
+    if (!std::is_sorted(ids.begin(), ids.end())) std::sort(d->by_id_.begin(), d->by_id_.end(), [&ids](NodeId a, NodeId b) { return ids[a] < ids[b]; });
+    if (std::adjacent_find(d->by_id_.begin(), d->by_id_.end(), [&ids](NodeId a, NodeId b) { return ids[a] == ids[b]; }) != d->by_id_.end()) throw FormatError("repeated ID");
+    if (options.io_threads > 0) d->io_.set(std::make_unique<detail::IoPool>(options.io_threads));
     // Metadata, in the usual section format.
     try {
         std::istringstream in(std::string(reinterpret_cast<const char*>(sec[kMeta].data()), sec[kMeta].size()));
@@ -868,6 +866,8 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
         d->metadata_ = MetadataStore::load(r, static_cast<std::size_t>(n), [](NodeId) { return true; });
         r.end_section();
     } catch (const FormatError&) {
+        throw;
+    } catch (const std::bad_alloc&) {
         throw;
     } catch (const std::exception& e) {
         throw FormatError(std::string("invalid metadata: ") + e.what());
@@ -878,9 +878,11 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
 // ---------------------------------------------------------------- nodes
 
 std::optional<NodeId> DiskIndex::node_of(std::uint64_t id) const {
-    const auto it = node_of_.find(id);
-    if (it == node_of_.end()) return std::nullopt;
-    return it->second;
+    // 4 bytes a vector, where a hash map took 44: about 20 steps for a million, and what is
+    // looked up is then read from the disk, which takes far longer.
+    const auto it = std::lower_bound(by_id_.begin(), by_id_.end(), id, [this](NodeId n, std::uint64_t wanted) { return ids_[n] < wanted; });
+    if (it == by_id_.end() || ids_[*it] != id) return std::nullopt;
+    return *it;
 }
 
 std::uint64_t DiskIndex::node_block(NodeId node) const {
@@ -958,13 +960,14 @@ std::vector<SearchResult> DiskIndex::search_now(std::span<const float> query, st
     auto fetch = [&](const std::vector<NodeId>& nodes) {
         std::vector<Node> out;
         out.reserve(nodes.size());
-        if (!io_ || nodes.size() < 2) {
+        detail::IoPool* const io = io_.get();
+        if (!io || nodes.size() < 2) {
             for (NodeId n : nodes) out.push_back(read_node(n));
             return out;
         }
         std::vector<std::future<Node>> pending;
         pending.reserve(nodes.size());
-        for (NodeId n : nodes) pending.push_back(io_->submit(std::packaged_task<Node()>([this, n] { return read_node(n); })));
+        for (NodeId n : nodes) pending.push_back(io->submit(std::packaged_task<Node()>([this, n] { return read_node(n); })));
         for (auto& f : pending) f.wait();
         for (auto& f : pending) out.push_back(f.get());  // the first error, if any, is thrown here
         return out;
@@ -1112,18 +1115,18 @@ Page DiskIndex::scan(const ScanOptions& options) const {
     if (options.limit == 0) throw std::invalid_argument("scan: limit must be at least 1");
     std::optional<CompiledFilter> compiled;
     if (options.filter) compiled.emplace(*options.filter, metadata_);
-    auto it = options.after ? std::upper_bound(by_id_.begin(), by_id_.end(), std::make_pair(*options.after, kEmpty)) : by_id_.begin();
+    auto it = options.after ? std::upper_bound(by_id_.begin(), by_id_.end(), *options.after, [this](std::uint64_t after, NodeId n) { return after < ids_[n]; }) : by_id_.begin();
     Page page;
     for (; it != by_id_.end(); ++it) {
-        if (compiled && !compiled->matches(it->second)) continue;
+        if (compiled && !compiled->matches(*it)) continue;
         if (page.records.size() == options.limit) {  // one more matches: there is a next page
             page.next = page.records.back().id;
             break;
         }
         Record r;
-        r.id = it->first;
-        if (options.with_vectors) r.vector = read_node(it->second).vector;
-        if (options.with_metadata) r.metadata = metadata_.read(it->second);
+        r.id = ids_[*it];
+        if (options.with_vectors) r.vector = read_node(*it).vector;
+        if (options.with_metadata) r.metadata = metadata_.read(*it);
         page.records.push_back(std::move(r));
     }
     return page;

@@ -27,13 +27,13 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 #include "codec.h"
 #include "filter.h"
 #include "health.h"
 #include "metadata.h"
+#include "thread_pool.h"
 #include "observe.h"
 #include "vamana.h"
 
@@ -222,7 +222,7 @@ public:
 
     /// Records, read from disk on demand. Vectors are returned as stored, that is
     /// normalized for cosine (the disk index keeps no copy as given).
-    bool contains(std::uint64_t id) const { return node_of_.count(id) > 0; }
+    bool contains(std::uint64_t id) const { return node_of(id).has_value(); }
     std::optional<std::vector<float>> get_vector(std::uint64_t id) const;
     std::optional<Record> get(std::uint64_t id) const;
     /// Pages of records in ascending ID order, as for the in-memory indexes.
@@ -254,7 +254,7 @@ private:
     std::uint64_t node_block(NodeId node) const;   // its first node block
 
     std::unique_ptr<BlockFile> file_;
-    std::unique_ptr<detail::IoPool> io_;  // after file_: destroyed first, as its reads use file_
+    OfThisProcess<detail::IoPool> io_;  // after file_: destroyed first, as its reads use file_
     std::size_t dim_ = 0, R_ = 0, node_bytes_ = 0, nodes_per_block_ = 0, blocks_per_node_ = 0;
     Metric metric_ = Metric::L2;
     DiskVectorFormat format_ = DiskVectorFormat::Float32;
@@ -264,8 +264,7 @@ private:
     std::unique_ptr<PQCodec> codec_;
     std::vector<std::uint8_t> codes_;
     std::vector<std::uint64_t> ids_;
-    std::unordered_map<std::uint64_t, NodeId> node_of_;
-    std::vector<std::pair<std::uint64_t, NodeId>> by_id_;  // sorted by ID, for scan()
+    std::vector<NodeId> by_id_;  // every node, in the order of their IDs: found by binary search, and for scan()
     MetadataStore metadata_;
     detail::Observed observed_{"disk"};
     mutable std::atomic<std::uint64_t> blocks_read_{0};

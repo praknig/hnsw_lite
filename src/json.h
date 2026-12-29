@@ -5,15 +5,19 @@
  */
 #pragma once
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <string_view>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace vecdb::json {
 
 /// A parsed value. An array of nothing but numbers (each exact as a double) is kept as
-/// doubles: a batch of embeddings takes 8 bytes a value, not a Value each.
+/// doubles: a batch of embeddings takes 8 bytes a value, not a Value each. A Value is 32
+/// bytes, and what does not fit is allocated only if there is any: a request may hold
+/// millions of `""` or `{}`. Copies share it (a Value never changes once parsed).
 class Value {
 public:
     enum class Type { Null, Bool, Int, UInt, Double, String, Array, Object };  // UInt: above the int64 range
@@ -41,22 +45,27 @@ public:
     std::vector<double> numbers(std::string_view what) const;
     const std::vector<std::pair<std::string, Value>>& object(std::string_view what) const;
     /// An array's elements.
-    std::size_t size() const { return numbers_.empty() ? items_.size() : numbers_.size(); }
+    std::size_t size() const { return items() ? items()->size() : numbers() ? numbers()->size() : 0; }
     Value operator[](std::size_t i) const;
     /// An object's member, or null (the pointer) if it has none.
     const Value* find(std::string_view key) const;
 
 private:
     friend class Parser;
+    static Value of(double d);
+    using Members = std::vector<std::pair<std::string, Value>>;
     Type type_ = Type::Null;
-    bool b_ = false;
-    std::int64_t i_ = 0;
-    std::uint64_t u_ = 0;
-    double d_ = 0;
-    std::string s_;
-    std::vector<double> numbers_;
-    std::vector<Value> items_;
-    std::vector<std::pair<std::string, Value>> members_;
+    /// Of an empty string, array or object: nothing.
+    std::variant<std::monostate, bool, std::int64_t, std::uint64_t, double, std::shared_ptr<const std::string>,
+                 std::shared_ptr<const std::vector<double>>, std::shared_ptr<const std::vector<Value>>, std::shared_ptr<const Members>>
+        v_;
+    template <class T>
+    const T* held() const {
+        const auto* p = std::get_if<std::shared_ptr<const T>>(&v_);
+        return p ? p->get() : nullptr;
+    }
+    const std::vector<double>* numbers() const { return held<std::vector<double>>(); }
+    const std::vector<Value>* items() const { return held<std::vector<Value>>(); }
 };
 
 /// The shortest text that reads back as the same number, in any locale; "null" for NaN and

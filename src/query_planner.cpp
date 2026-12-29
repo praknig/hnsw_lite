@@ -197,8 +197,7 @@ int CompiledFilter::build(const Filter::Node& n) {
                     if (v.type != FieldType::Keyword) type_error(n.field, "keyword field compared with a non-string");
                     if (auto id = store_->find_string(v.s)) c.ids.push_back(*id);
                 }
-                std::sort(c.ids.begin(), c.ids.end());  // binary search per vector; repeats once
-                c.ids.erase(std::unique(c.ids.begin(), c.ids.end()), c.ids.end());
+                sort_unique(c.ids);  // binary search per vector; repeats once
                 c.kind = c.ids.empty() ? K::False : K::KeyIn;
                 return add(std::move(c));
             }
@@ -233,8 +232,7 @@ int CompiledFilter::build(const Filter::Node& n) {
                 if (auto id = store_->find_string(t)) c.ids.push_back(*id);
                 else unknown = true;
             }
-            std::sort(c.ids.begin(), c.ids.end());  // binary search per vector; repeats once
-            c.ids.erase(std::unique(c.ids.begin(), c.ids.end()), c.ids.end());
+            sort_unique(c.ids);  // binary search per vector; repeats once
             if (n.kind == NK::HasAnyTag) c.kind = c.ids.empty() ? K::False : K::AnyTag;
             else if (unknown || c.ids.empty()) c.kind = K::False;  // a needed tag no vector has
             else c.kind = n.kind == NK::HasTag ? K::Tag : K::AllTags;
@@ -318,6 +316,13 @@ std::size_t CompiledFilter::fill_bitset(NodeId rows, const IdMap& ids, std::vect
     return matches;
 }
 
+/// out[r] = whether row r has a value `x[r]` whose comparison with `lit` is one that `mask`
+/// accepts (see eval_all).
+template <class T>
+static void compare_column(const T* x, T lit, unsigned mask, const std::uint8_t* present, NodeId have, std::uint8_t* out) {
+    for (NodeId r = 0; r < have; ++r) out[r] = static_cast<std::uint8_t>(present[r] & (mask >> ((x[r] > lit) - (x[r] < lit) + 1)) & 1u);
+}
+
 void CompiledFilter::eval_all(int index, NodeId rows, std::uint8_t* out) const {
     const CNode& c = nodes_[static_cast<std::size_t>(index)];
     const MetadataStore& s = *store_;
@@ -355,18 +360,8 @@ void CompiledFilter::eval_all(int index, NodeId rows, std::uint8_t* out) const {
         case K::Exists:
             for (NodeId r = 0; r < have; ++r) out[r] = present[r];
             return;
-        case K::IntCmp: {
-            const std::int64_t* x = v.ints;
-            const std::int64_t lit = c.i;
-            for (NodeId r = 0; r < have; ++r) out[r] = static_cast<std::uint8_t>(present[r] & (mask >> ((x[r] > lit) - (x[r] < lit) + 1)) & 1u);
-            return;
-        }
-        case K::FloatCmp: {
-            const double* x = v.floats;
-            const double lit = c.f;
-            for (NodeId r = 0; r < have; ++r) out[r] = static_cast<std::uint8_t>(present[r] & (mask >> ((x[r] > lit) - (x[r] < lit) + 1)) & 1u);
-            return;
-        }
+        case K::IntCmp: compare_column(v.ints, c.i, mask, present, have, out); return;
+        case K::FloatCmp: compare_column(v.floats, c.f, mask, present, have, out); return;
         case K::Key: {
             const std::uint32_t* x = v.keywords;
             const std::uint32_t id = c.id;

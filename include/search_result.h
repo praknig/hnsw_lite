@@ -60,6 +60,13 @@ struct Candidate {
     friend bool operator>(const Candidate& a, const Candidate& b) { return b < a; }
 };
 
+/// Sorts candidates, closest first, and drops repeated nodes (one node has one distance, so
+/// its repeats are neighbors after sorting).
+inline void sort_unique_nodes(std::vector<Candidate>& v) {
+    std::sort(v.begin(), v.end());
+    v.erase(std::unique(v.begin(), v.end(), [](const Candidate& a, const Candidate& b) { return a.id == b.id; }), v.end());
+}
+
 /// A distance as an index reports it: cosine distances are clamped at 0
 /// (rounding can make 1 - dot slightly negative for nearly identical
 /// directions, which is meaningless), then NaN is mapped as ordered_distance()

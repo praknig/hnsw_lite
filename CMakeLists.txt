@@ -322,6 +322,22 @@ if(HNSW_LITE_BUILD_PYTHON)
   find_package(pybind11 CONFIG REQUIRED)
   pybind11_add_module(_core python/src/bindings.cpp)
   target_link_libraries(_core PRIVATE hnsw_lite)
+  # A smaller module at the same speed: Python needs one symbol of it, so the library's own are
+  # not exported (nor called through the tables exporting takes), and what nothing calls is left
+  # out. (MSVC exports nothing unasked and drops unused functions by itself.) Compiling the
+  # bindings for size as well was measured: a tenth less, but short calls a third slower.
+  set_target_properties(hnsw_lite PROPERTIES CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON)
+  if(NOT MSVC)
+    foreach(part hnsw_lite _core)
+      target_compile_options(${part} PRIVATE -ffunction-sections -fdata-sections)
+    endforeach()
+    target_link_options(_core PRIVATE -ffunction-sections -fdata-sections)  # pybind11 compiles _core at link time
+    if(APPLE)
+      target_link_options(_core PRIVATE "LINKER:-dead_strip")
+    else()
+      target_link_options(_core PRIVATE "LINKER:--gc-sections" "LINKER:--exclude-libs,ALL")
+    endif()
+  endif()
   if(HNSW_LITE_BUILD_SERVER)
     target_compile_definitions(_core PRIVATE HNSW_LITE_SERVER)
   endif()

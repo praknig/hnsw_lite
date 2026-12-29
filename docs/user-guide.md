@@ -319,7 +319,7 @@ EfCurve curve = index.tune_ef(10, my_queries);     // optional: measured ahead, 
 std::cout << "ef " << curve.ef_for(0.95) << " finds 95%\n";
 ```
 
-The first such search measures what each `ef` finds (100 trial queries, each at up to about 20 beam widths, once per `k`, and again when the index has doubled or halved). It makes up queries like the stored vectors. If yours are unlike them, as questions are unlike the passages that answer them, give `tune_ef` a few hundred real ones, or the recall reached may be lower than asked for. Call it again when the index has doubled or halved: the automatic measurement then replaces yours. 1.0 is an exact scan. Collections take it too (`CollectionSearchOptions::target_recall`).
+The first such search measures what each `ef` finds (100 trial queries, each at up to about 20 beam widths, once per `k`, and again when the index has doubled or halved). It makes up queries about as far from the stored vectors as those are from each other. Still give `tune_ef` a few hundred real ones if you can: where yours are unlike the stored vectors, as questions are unlike the passages that answer them, the recall reached is otherwise lower than asked for; and with real ones searches also learn to stop by distance (`EfCurve::ratios`), going on for hard queries and ending early for easy ones, which finds as much in less time. Call it again when the index has doubled or halved: the automatic measurement then replaces yours. 1.0 is an exact scan. Collections take it too (`CollectionSearchOptions::target_recall`).
 
 ## Updating vectors
 
@@ -1021,6 +1021,8 @@ Every index is safe to use from any number of threads at once, with no lock of y
 - **References** returned by `storage()` and `metadata()` are for inspection while no other thread changes the index: the lock covers the call, not later use of the reference. From concurrent code, use `get_metadata`, `planner_params()` (which returns a copy) and the counting functions.
 - **Destroying an index** while another thread still uses it is undefined behavior, as for any C++ object: make sure all searches and changes have returned first.
 - Changes run one at a time. To build an HNSW index faster, use [`add_batch`](#adding-many-vectors-at-once), which links vectors on several threads inside a single change.
+
+After `fork()`, the new process has its own copy of an index held in memory and may use it freely (fork while no other thread uses it). A durable index opened before the fork can be read there, but not changed: its directory belongs to the process that opened it.
 
 ## Errors and guarantees
 

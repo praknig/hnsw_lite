@@ -27,7 +27,7 @@ struct Input {
 
     explicit Input(const std::string& p) : path(p) {
         std::error_code ec;
-        bytes = std::filesystem::file_size(p, ec);
+        bytes = std::filesystem::file_size(checked_path(p), ec);
         if (!ec) in.open(p, std::ios::binary);
         if (!in.is_open()) throw std::runtime_error("cannot read " + p);
     }
@@ -90,12 +90,6 @@ void write_vecs(const char* what, const std::string& path, std::span<const T> va
     });
 }
 
-std::string extension(const std::string& path) {
-    std::string e = std::filesystem::path(path).extension().string();
-    std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return e;
-}
-
 }  // namespace
 
 VectorRows<float> read_fvecs(const std::string& path, std::size_t limit, std::size_t first) { return read_vecs<float, float>(path, limit, first); }
@@ -115,12 +109,12 @@ VectorRows<float> read_fbin(const std::string& path, std::size_t limit, std::siz
 }
 
 bool is_vector_file(const std::string& path) {
-    const std::string e = extension(path);
+    const std::string e = format::extension(path);
     return e == ".fvecs" || e == ".bvecs" || e == ".ivecs" || e == ".fbin";
 }
 
 VectorRows<float> read_vector_file(const std::string& path, std::size_t limit, std::size_t first) {
-    const std::string e = extension(path);
+    const std::string e = format::extension(path);
     if (e == ".fvecs") return read_fvecs(path, limit, first);
     if (e == ".bvecs") return read_bvecs(path, limit, first);
     if (e == ".ivecs") return read_vecs<float, std::int32_t>(path, limit, first);

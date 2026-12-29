@@ -409,7 +409,7 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                                                std::size_t ef, int level, VisitedList& visited,
                                                NodeId exclude, const Eligibility& eligible,
                                                SearchStats* stats, LinkLocks* locks, std::size_t budget, bool* over_budget,
-                                               std::size_t sorted) const {
+                                               std::size_t sorted, float stop_ratio, std::size_t stop_rank) const {
     const NodeDistance dist = node_distance(query);
     // The excluded node's mark too: a planned or batched insertion's node lies beyond the stored ones.
     visited.reset(exclude == kEmpty ? storage_.size() : std::max<std::size_t>(storage_.size(), std::size_t(exclude) + 1));
@@ -424,6 +424,7 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
     thread_local std::vector<Candidate> res_storage;
     PackedMinHeap candidates(std::move(cand_storage));
     TopK results(ef, std::move(res_storage));
+    TopK nearest(stop_ratio > 0 ? stop_rank : 0);  // with a stop ratio: what it is a ratio of
     struct GiveBack {  // return both buffers however the search ends
         PackedMinHeap& heap;
         TopK& topk;
@@ -433,13 +434,34 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
         }
     } give_back{candidates, results};
 
+    // Once `full`, only what is nearer than `worst` matters, and the search ends when nothing
+    // left to expand is: with as many results as the beam holds or, given a stop ratio,
+    // with stop_rank of them, `worst` then being that many times the last one's distance.
+    bool full = false;
+    float worst = std::numeric_limits<float>::infinity();
+    const auto offer = [&results, &nearest, &full, &worst, stop_ratio](Candidate c) {
+        if (!results.push(c)) return;
+        if (results.full()) {
+            full = true;
+            worst = results.worst_distance();
+        }
+        if (stop_ratio > 0) {
+            nearest.push(c);
+            if (nearest.full()) {
+                full = true;
+                const float last = nearest.worst_distance();  // (an estimate from codes can be below 0)
+                worst = std::min(results.full() ? results.worst_distance() : std::numeric_limits<float>::infinity(), std::max(last, stop_ratio * last));
+            }
+        }
+    };
+
     const bool all_eligible = !eligible.filtered() && !eligible.include_pending &&
                               eligible.exclude == kEmpty && live_ == storage_.size();
 
     for (const Candidate& e : entries) {
         if (!visited.visit(e.id)) continue;  // GCOVR_EXCL_BR_LINE: defensive, entries are always unique
         candidates.push(e);
-        if (all_eligible || eligible(e.id)) results.push(e);
+        if (all_eligible || eligible(e.id)) offer(e);
     }
 
     std::size_t expanded = 0, computed = 0;
@@ -455,15 +477,15 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
         const DistanceFn fn = dist.fn;
         const std::size_t stride = dist.stride;
         const bool cosine = dist.cosine;
-        bool full = results.full();
-        float worst = full ? results.worst_distance() : std::numeric_limits<float>::infinity();
+        bool on = full;  // copies the compiler can keep in registers
+        float limit = worst;
         NodeId raw[64];
         NodeId todo[64];
         const float* todo_ptrs[64];
         while (!candidates.empty()) {
             if ((++steps & 31) == 0 && detail::search_should_stop()) break;
             const Candidate current = candidates.top();
-            if (full && current.distance > worst) break;
+            if (on && current.distance > limit) break;
             candidates.pop();
             if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top_id()));
             ++expanded;
@@ -492,17 +514,16 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                 const NodeId nb = todo[i];
                 float d = fn(query, todo_ptrs[i], stride);
                 if (cosine && d < 0.0f) d = 0.0f;
-                if (full) {
-                    if (!(d < worst)) continue;  // rejects both d >= worst and NaN in 1 compare
+                if (on) {
+                    if (!(d < limit)) continue;  // rejects both d >= worst and NaN in 1 compare
                 } else {
                     d = ordered_distance(d);
                 }
                 candidates.push(d, nb);
                 if (all_eligible || eligible(nb)) {
-                    if (results.push({d, nb})) {
-                        full = results.full();
-                        if (full) worst = results.worst_distance();
-                    }
+                    offer({d, nb});
+                    on = full;
+                    limit = worst;
                 }
             }
             if (budget && computed >= budget) {
@@ -532,15 +553,15 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
             const bool q_all_eligible = all_eligible;
             const std::size_t q_budget = budget;
             std::size_t q_expanded = expanded, q_computed = computed, q_steps = steps;
-            bool full = results.full();
-            float worst = full ? results.worst_distance() : std::numeric_limits<float>::infinity();
+            bool on = full;  // copies the compiler can keep in registers
+            float limit = worst;
             NodeId raw[64];
             NodeId todo[64];
             const std::uint8_t* todo_codes[64];
             while (!candidates.empty()) {
                 if ((++q_steps & 31) == 0 && detail::search_should_stop()) break;
                 const Candidate current = candidates.top();
-                if (full && current.distance > worst) break;
+                if (on && current.distance > limit) break;
                 candidates.pop();
                 if (!candidates.empty()) prefetch_read(graph.layer0_unchecked(candidates.top_id()));
                 ++q_expanded;
@@ -568,17 +589,16 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                     if (i + 4 < todo_n) prefetch_bytes(todo_codes[i + 4], q_cs);
                     const NodeId nb = todo[i];
                     float d = eval_code(todo_codes[i]);
-                    if (full) {
-                        if (!(d < worst)) continue;
+                    if (on) {
+                        if (!(d < limit)) continue;
                     } else {
                         d = ordered_distance(d);
                     }
                     candidates.push(d, nb);
                     if (q_all_eligible || eligible(nb)) {
-                        if (results.push({d, nb})) {
-                            full = results.full();
-                            if (full) worst = results.worst_distance();
-                        }
+                        offer({d, nb});
+                        on = full;
+                        limit = worst;
                     }
                 }
                 if (q_budget && q_computed >= q_budget) {
@@ -657,7 +677,7 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
             if ((++steps & 31) == 0 && detail::search_should_stop()) break;  // deadline or cancel: best so far
             const Candidate current = candidates.top();
             // Nothing left can beat the current results: stop.
-            if (results.full() && current.distance > results.worst_distance()) break;
+            if (full && current.distance > worst) break;
             candidates.pop();
             ++expanded;
 
@@ -677,9 +697,9 @@ std::vector<Candidate> HnswIndex::search_level(const float* query,
                 if (!visited.visit(neighbor)) continue;
                 const float d = dist(neighbor);
                 ++computed;
-                if (results.full() && d >= results.worst_distance()) continue;
+                if (full && d >= worst) continue;
                 candidates.push({d, neighbor});                       // ineligible nodes are traversed...
-                if (all_eligible || eligible(neighbor)) results.push({d, neighbor});  // ...but never returned
+                if (all_eligible || eligible(neighbor)) offer({d, neighbor});  // ...but never returned
             }
             if (budget && computed >= budget) {  // the caller falls back to an exact scan
                 if (over_budget) *over_budget = true;  // GCOVR_EXCL_BR_LINE: defensive: every caller passing a budget passes over_budget
@@ -746,6 +766,17 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
     // graph connected as the filter sees it. The start (the descent's end) is only
     // traversed if it is rejected.
     visited.reset(storage_.size());
+    // Whom a predicate rejected already: a node is seen from many others, and a predicate may
+    // be slow (a collection's looks up its metadata), so each is asked about once. A filter
+    // alone is quicker than this.
+    auto rejected = visited_pool_.acquire(eligible.predicate ? storage_.size() : 0);
+    const auto passes = [&](NodeId n) {
+        if (!eligible.predicate) return eligible(n);
+        if (rejected->visited(n)) return false;
+        if (eligible(n)) return true;
+        rejected->visit(n);
+        return false;
+    };
     const GraphStorage& graph = storage_.graph();
     const std::size_t m0 = graph.M0();
 
@@ -797,7 +828,7 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
             const NodeId neighbor = lp[i];
             if (neighbor == kEmpty) break;
             if (visited.visited(neighbor)) continue;
-            if (eligible(neighbor)) {
+            if (passes(neighbor)) {
                 visited.visit(neighbor);
                 todo.push_back(neighbor);
                 if (fast_vec && todo.size() <= 3) prefetch_vector(vectors->row_unchecked(neighbor), stride);
@@ -808,7 +839,7 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
                     const NodeId second = lp2[j];
                     if (second == kEmpty) break;
                     if (visited.visited(second)) continue;
-                    if (eligible(second)) {
+                    if (passes(second)) {
                         visited.visit(second);
                         todo.push_back(second);
                         if (fast_vec && todo.size() <= 3) prefetch_vector(vectors->row_unchecked(second), stride);
@@ -841,15 +872,7 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
 std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<Candidate>& sorted,
                                                 std::size_t max, const float* base_vector) const {
     // Equal distances (identical vectors) in an order that differs for every base
-    // node, a hash of the pair, not by node number: otherwise every copy would
-    // prefer the same lowest-numbered copies (hubs) and leave the rest unreachable.
-    // Most candidate lists have no ties, and then nothing is reordered.
-    auto tie = [base](NodeId q) {
-        std::uint64_t z = (std::uint64_t(base) << 32 | q) + 0x9E3779B97F4A7C15ull;
-        z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
-        z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
-        return z ^ (z >> 31);
-    };
+    // node (see pair_hash): otherwise duplicates would become unreachable. Most candidate lists have no ties, and then nothing is reordered.
     bool ties = false;
     for (std::size_t i = 1; i < sorted.size() && !ties; ++i) ties = sorted[i].distance == sorted[i - 1].distance;
     std::vector<Candidate> reordered;
@@ -860,7 +883,7 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
         // go unreported (found by md50). The order is total, so sort is deterministic.
         std::sort(reordered.begin(), reordered.end(), [&](const Candidate& a, const Candidate& b) {
             if (a.distance != b.distance) return a.distance < b.distance;
-            const std::uint64_t ta = tie(a.id), tb = tie(b.id);
+            const std::uint64_t ta = pair_hash(base, a.id), tb = pair_hash(base, b.id);
             return ta != tb ? ta < tb : a.id < b.id;
         });
     }
@@ -1689,37 +1712,45 @@ bool HnswIndex::plan_holds(const InsertPlan* plan, NodeId ignore, NodeId slot) c
     });
 }
 
+std::vector<NodeId> HnswIndex::live_neighbors(NodeId node, int level) const {
+    const GraphStorage& graph = storage_.graph();
+    std::vector<NodeId> around;
+    for (NodeId nb : graph.links(node, level)) {
+        if (nb == kEmpty) break;
+        // Coverage: nb == node is impossible (lists never contain self-links).
+        if (nb != node && !storage_.ids().is_deleted(nb) && graph.level(nb) >= level) around.push_back(nb);  // GCOVR_EXCL_BR_LINE
+    }
+    return around;
+}
+
+std::vector<NodeId> HnswIndex::rechosen_links(NodeId n, NodeId node, int level, const std::vector<NodeId>& around) const {
+    const GraphStorage& graph = storage_.graph();
+    const IdMap& ids = storage_.ids();
+    std::vector<Candidate> options;
+    auto consider = [&](NodeId c) {
+        if (c == n || c == node || ids.is_deleted(c) || graph.level(c) < level) return;
+        options.push_back({distance_between(n, c), c});
+    };
+    for (NodeId c : graph.links(n, level)) {
+        if (c == kEmpty) break;
+        consider(c);
+    }
+    for (NodeId c : around) consider(c);
+    sort_unique_nodes(options);
+    return select_neighbors(n, options, level == 0 ? graph.M0() : graph.M());
+}
+
 void HnswIndex::simulate_repair(NodeId node, std::vector<InsertPlan::Relink>& relinks) const {
     // repair_neighbors as it would run now, writing nothing: what it reads, and so every
     // distance it computes (recorded by the caller), on the graph as it is. The real repair
     // then finds them recorded, but for pairs with the new version, which it computes.
     const GraphStorage& graph = storage_.graph();
-    const IdMap& ids = storage_.ids();
     for (int l = 0; l <= graph.level(node); ++l) {
-        std::vector<NodeId> around;
-        for (NodeId nb : graph.links(node, l)) {
-            if (nb == kEmpty) break;
-            if (nb != node && !ids.is_deleted(nb) && graph.level(nb) >= l) around.push_back(nb);  // GCOVR_EXCL_BR_LINE: as repair_neighbors
-        }
-        const std::size_t capacity = l == 0 ? graph.M0() : graph.M();
+        const std::vector<NodeId> around = live_neighbors(node, l);
         for (NodeId n : around) {
-            std::vector<Candidate> options;
-            auto consider = [&](NodeId c) {
-                if (c == n || c == node || ids.is_deleted(c) || graph.level(c) < l) return;
-                options.push_back({distance_between(n, c), c});
-            };
-            for (NodeId c : graph.links(n, l)) {
-                if (c == kEmpty) break;
-                consider(c);
-            }
-            for (NodeId c : around) consider(c);
-            std::sort(options.begin(), options.end());
-            options.erase(std::unique(options.begin(), options.end(),
-                                      [](const Candidate& a, const Candidate& b) { return a.id == b.id; }),
-                          options.end());
             const auto list = graph.links(n, l);
             relinks.push_back({l, n, std::vector<NodeId>(list.begin(), list.begin() + std::ptrdiff_t(GraphStorage::count(list))),
-                               select_neighbors(n, options, capacity)});
+                               rechosen_links(n, node, l, around)});
         }
         for (NodeId x : around)
             for (NodeId n : around)
@@ -1735,15 +1766,8 @@ void HnswIndex::repair_neighbors(NodeId node, const std::vector<InsertPlan::Reli
     // over), the new version now (taken). The same entry, another node: decided again.
     std::size_t next = 0;
     GraphStorage& graph = storage_.graph();
-    const IdMap& ids = storage_.ids();
     for (int l = 0; l <= graph.level(node); ++l) {
-        // The removed node's live neighbors on this level.
-        std::vector<NodeId> around;
-        for (NodeId nb : graph.links(node, l)) {
-            if (nb == kEmpty) break;
-            // Coverage: nb == node is impossible (lists never contain self-links).
-            if (nb != node && !ids.is_deleted(nb) && graph.level(nb) >= l) around.push_back(nb);  // GCOVR_EXCL_BR_LINE
-        }
+        const std::vector<NodeId> around = live_neighbors(node, l);
         const std::size_t capacity = l == 0 ? graph.M0() : graph.M();
         const auto own = graph.links(node, l);
         const bool level_holds = std::find(own.begin(), own.end(), fresh) == own.end();
@@ -1758,23 +1782,7 @@ void HnswIndex::repair_neighbors(NodeId node, const std::vector<InsertPlan::Reli
                     continue;
                 }
             }
-            // Options: n's own links plus the removed node's neighbors, minus the
-            // removed node, n itself, removed nodes and stale links.
-            std::vector<Candidate> options;
-            auto consider = [&](NodeId c) {
-                if (c == n || c == node || ids.is_deleted(c) || graph.level(c) < l) return;
-                options.push_back({distance_between(n, c), c});
-            };
-            for (NodeId c : graph.links(n, l)) {
-                if (c == kEmpty) break;
-                consider(c);
-            }
-            for (NodeId c : around) consider(c);
-            std::sort(options.begin(), options.end());
-            options.erase(std::unique(options.begin(), options.end(),
-                                      [](const Candidate& a, const Candidate& b) { return a.id == b.id; }),
-                          options.end());
-            graph.set_links(n, l, select_neighbors(n, options, capacity));
+            graph.set_links(n, l, rechosen_links(n, node, l, around));
         }
         // Each former neighbor lost an incoming link (the removed node's), and the
         // diversity rule above can leave one with none from this group: under
@@ -1850,24 +1858,17 @@ bool HnswIndex::remove(std::uint64_t id) {
     return true;
 }
 
-bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) {
-    detail::Timed timed(observed_, "update");
-    const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
-    const auto guard = lock_.write("update");
-    // No existence check first: invalid input is rejected even for an unknown ID
-    // (an unknown ID is logged, and replays as a no-op).
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, nullptr); }));
-    return replace(id, vector, nullptr, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-}
+bool HnswIndex::update(std::uint64_t id, std::span<const float> vector) { return update_row(id, vector, nullptr); }
+bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) { return update_row(id, vector, &metadata); }
 
-bool HnswIndex::update(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
+bool HnswIndex::update_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata) {
     detail::Timed timed(observed_, "update");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
     const auto guard = lock_.write("update");
     // No existence check first: invalid input is rejected even for an unknown ID
     // (an unknown ID is logged, and replays as a no-op).
-    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, &metadata); }));
-    return replace(id, vector, &metadata, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+    const ChangeLog::Scope logged(log_, log_.begin(walop::kUpdate, [&] { return walop::encode_update(id, vector, metadata); }));
+    return replace(id, vector, metadata, plan ? &*plan : nullptr) || timed.none();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector) { return upsert(id, vector, plan_upsert(id, vector)); }
@@ -1884,26 +1885,25 @@ bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Up
     detail::Timed timed(observed_, "upsert");
     // Another index's plan, or another ID's, is not this insertion's: done directly then.
     const InsertPlan* const plan = prepared.owner_ == this && prepared.id_ == id && prepared.plan_ ? &*prepared.plan_ : nullptr;
-    const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
-    const bool exists = storage_.ids().find(id).has_value();  // logged as what it does: an update or an add
-    const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, nullptr) : walop::encode_add(id, vector, {});  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-    }));
-    if (replace(id, vector, nullptr, plan)) return false;
-    add_unlocked(id, vector, {}, false, plan);
-    return true;
+    return upsert_row(id, vector, nullptr, plan);
 }
 
 bool HnswIndex::upsert(std::uint64_t id, std::span<const float> vector, const Metadata& metadata) {
     detail::Timed timed(observed_, "upsert");
     const std::optional<InsertPlan> plan = plan_insert(id, vector);  // under the shared lock
+    return upsert_row(id, vector, &metadata, plan ? &*plan : nullptr);
+}
+
+bool HnswIndex::upsert_row(std::uint64_t id, std::span<const float> vector, const Metadata* metadata, const InsertPlan* plan) {
     const auto guard = lock_.write("upsert");  // one lock across both steps: atomic
-    const bool exists = storage_.ids().find(id).has_value();
+    const bool exists = storage_.ids().find(id).has_value();  // logged as what it does: an update or an add
+    const Metadata none;
+    const Metadata& given = metadata ? *metadata : none;
     const ChangeLog::Scope logged(log_, log_.begin(exists ? walop::kUpdate : walop::kAdd, [&] {
-        return exists ? walop::encode_update(id, vector, &metadata) : walop::encode_add(id, vector, metadata);
+        return exists ? walop::encode_update(id, vector, metadata) : walop::encode_add(id, vector, given);
     }));
-    if (replace(id, vector, &metadata, plan ? &*plan : nullptr)) return false;
-    add_unlocked(id, vector, metadata, false, plan ? &*plan : nullptr);
+    if (replace(id, vector, metadata, plan)) return false;
+    add_unlocked(id, vector, given, false, plan);
     return true;
 }
 
@@ -2192,8 +2192,7 @@ std::size_t HnswIndex::remove_batch(std::span<const std::uint64_t> ids) {
     slots.reserve(ids.size());
     for (std::uint64_t id : ids)
         if (const auto node = storage_.ids().find(id)) slots.push_back(*node);  // unknown IDs are skipped
-    std::sort(slots.begin(), slots.end());
-    slots.erase(std::unique(slots.begin(), slots.end()), slots.end());  // repeated IDs count once
+    sort_unique(slots);  // repeated IDs count once
     return timed.items = remove_slots(slots);
 }
 
@@ -2339,9 +2338,9 @@ std::vector<SearchResult> HnswIndex::search_now(std::span<const float> query, st
     std::vector<NodeId> rows;
     restrict_to(options, rows, eligible);
     SearchStats stats;
-    const auto [beam, strategy] = effort(options, k, ef);
-    auto results = search_impl(q.data(), k, beam, eligible, strategy,
-                               options.planner ? *options.planner : planner_, stats);
+    const Effort how = effort(options, k, ef, eligible.filtered());
+    auto results = search_impl(q.data(), k, how.ef, eligible, how.strategy,
+                               options.planner ? *options.planner : planner_, stats, nullptr, how.stop_ratio);
     if (options.stats) *options.stats = stats;
     return results;
 }
@@ -2351,8 +2350,7 @@ void HnswIndex::restrict_to(const SearchOptions& options, std::vector<NodeId>& r
     rows.reserve(options.among->size());
     for (const std::uint64_t id : *options.among)
         if (const auto slot = storage_.ids().find(id)) rows.push_back(*slot);
-    std::sort(rows.begin(), rows.end());
-    rows.erase(std::unique(rows.begin(), rows.end()), rows.end());
+    sort_unique(rows);
     eligible.rows = &rows;
 }
 
@@ -2427,7 +2425,7 @@ std::shared_ptr<const FilterBits> HnswIndex::filter_bits(const CompiledFilter& f
 std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t k, std::size_t ef,
                                                  const Eligibility& asked, Strategy strategy,
                                                  const PlannerParams& params, SearchStats& stats,
-                                                 VisitedList* reused_visited) const {
+                                                 VisitedList* reused_visited, float stop_ratio) const {
     if (k == 0 || live_ == 0) return {};
     k = std::min(k, live_);                          // cannot return more than exists
     ef = std::min(std::max(ef, k), storage_.size());  // at least k, at most every node
@@ -2561,12 +2559,14 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
     }
     if (run == Strategy::ForceGraph && !over_budget) {
         stats.ef = ef;
+        stats.stop_ratio = stop_ratio;
+        const std::size_t stop_rank = std::max<std::size_t>(k, 10);  // fewer make a poor measure of what is near
         const Candidate current = *start;
         // Only the order this needs: the best k, or none when re-ranking (it sorts again).
         const std::size_t sorted = rerank || paired ? 0 : k;
         auto run_level0 = [&](VisitedList& visited) {
             const Candidate first_entry[1] = {current};
-            found = search_level(query, first_entry, ef, 0, visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted);
+            found = search_level(query, first_entry, ef, 0, visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted, stop_ratio, stop_rank);
             if (!over_budget && found.size() < k) {
                 // The descent ended where few eligible nodes are reachable (possible
                 // after many removals without repair, or with a selective filter; links
@@ -2574,7 +2574,7 @@ std::vector<SearchResult> HnswIndex::search_impl(const float* query, std::size_t
                 // always live.
                 const Candidate retry_entries[2] = {current, {distance_to(query, entry_), entry_}};
                 found = search_level(query, retry_entries, ef, 0,
-                                     visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted);
+                                     visited, kEmpty, eligible, &stats, nullptr, budget, &over_budget, sorted, stop_ratio, stop_rank);
             }
         };
         if (reused_visited) {
@@ -2624,7 +2624,7 @@ EfCurve HnswIndex::tune_ef(std::size_t k, std::span<const float> queries, const 
     return curve;
 }
 
-std::pair<std::size_t, Strategy> HnswIndex::effort(const SearchOptions& options, std::size_t k, std::size_t ef) const {
+HnswIndex::Effort HnswIndex::effort(const SearchOptions& options, std::size_t k, std::size_t ef, bool filtered) const {
     if (!options.target_recall) return {ef, options.strategy};
     const double target = *options.target_recall;
     if (!(target > 0.0 && target <= 1.0)) throw std::invalid_argument("SearchOptions::target_recall must be more than 0 and at most 1");
@@ -2639,7 +2639,9 @@ std::pair<std::size_t, Strategy> HnswIndex::effort(const SearchOptions& options,
         if (curves_.size() >= 64) curves_.clear();  // a different k with every search: keep only the latest
         it = curves_.insert_or_assign(k, std::move(curve)).first;
     }
-    return {it->second.ef_for(target), options.strategy};
+    const EfCurve& curve = it->second;
+    if (const float ratio = filtered ? 0.0f : curve.ratio_for(target); ratio > 0) return {curve.ceiling, options.strategy, ratio};
+    return {curve.ef_for(target), options.strategy};
 }
 
 EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, const TuneOptions& options) const {
@@ -2647,7 +2649,9 @@ EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, con
     curve.k = k;
     curve.vectors = live_;
     if (live_ == 0) return curve;
-    k = std::min(k, live_);
+    // The nearest of all to a made-up query is mostly the vector it was made from, which any
+    // search finds: at least 10 are counted.
+    k = std::min(queries.empty() ? std::max<std::size_t>(k, 10) : k, live_);
     const detail::SearchStopScope no_limit(SearchOptions{}, nullptr);  // not the deadline of the search that asked
     const CodeQueryScope own_query(nullptr);                            // nor its query (when called within one)
     std::vector<PreparedVector> trials;
@@ -2663,28 +2667,35 @@ EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, con
             if (!storage_.ids().is_deleted(n)) nodes.push_back(n);
         std::mt19937_64 rng(options.seed);  // its raw output: the same on every platform
         const std::size_t take = std::min(options.sample, nodes.size());
+        // Real queries lie off the stored vectors, about as far as those lie from their own
+        // neighbors: each trial is a stored vector moved by the difference between two others
+        // that are neighbors. (Points halfway between neighbors, used before, are far too easy:
+        // asked for 0.95, real queries of SIFT1M and GloVe got 0.86, and 0.65 for k = 1.)
+        for (std::size_t i = 0; i < take; ++i) std::swap(nodes[i], nodes[i + std::size_t(rng() % (nodes.size() - i))]);  // a partial shuffle
         for (std::size_t i = 0; i < take; ++i) {
-            std::swap(nodes[i], nodes[i + std::size_t(rng() % (nodes.size() - i))]);  // a partial shuffle
-            std::vector<float> v = stored_copy(nodes[i]);
+            const std::vector<float> start = stored_copy(nodes[i]);
+            std::vector<float> v = start;
+            const NodeId from = nodes[std::size_t(rng() % nodes.size())];
             std::vector<NodeId> near;
-            for (const NodeId other : storage_.graph().links(nodes[i], 0)) {
+            for (const NodeId other : storage_.graph().links(from, 0)) {
                 if (other == kEmpty) break;
                 if (!storage_.ids().is_deleted(other)) near.push_back(other);
             }
             if (!near.empty()) {
-                const std::vector<float> w = stored_copy(near[std::size_t(rng() % near.size())]);
+                const std::vector<float> a = stored_copy(from), b = stored_copy(near[std::size_t(rng() % near.size())]);
                 for (std::size_t j = 0; j < v.size(); ++j) {
-                    if (metric_ == Metric::Hamming) {  // packed bits: each from one of the two (the exponent is the same in both)
-                        const auto a = std::bit_cast<std::uint32_t>(v[j]), b = std::bit_cast<std::uint32_t>(w[j]);
-                        const auto mask = static_cast<std::uint32_t>(rng());
-                        v[j] = std::bit_cast<float>((a & mask) | (b & ~mask));
-                    } else {
-                        v[j] = 0.5f * v[j] + 0.5f * w[j];
-                    }
+                    if (metric_ == Metric::Hamming)  // packed bits: those in which the two differ (the exponent is the same in both)
+                        v[j] = std::bit_cast<float>(std::bit_cast<std::uint32_t>(v[j]) ^ std::bit_cast<std::uint32_t>(a[j]) ^ std::bit_cast<std::uint32_t>(b[j]));
+                    else
+                        v[j] += a[j] - b[j];
                 }
             }
             trials.emplace_back(indexed_dim());
-            trials.back().prepare(v, metric_);  // (packed bits are copied as they are)
+            try {
+                trials.back().prepare(v, metric_);  // (packed bits are copied as they are)
+            } catch (const std::invalid_argument&) {  // too large, or nothing left to normalize
+                trials.back().prepare(start, metric_);
+            }
         }
     }
     curve.queries = trials.size();
@@ -2707,21 +2718,39 @@ EfCurve HnswIndex::measure_ef(std::size_t k, std::span<const float> queries, con
             for (const Candidate& c : exact_scan(q, k, live, ignored)) truth[t].push_back({storage_.ids().external(c.id), c.distance});
         }
     }
-    double reached = 0;
-    for (std::size_t ef = k;;) {
-        std::size_t hits = 0, wanted = 0;
+    double computed = 0;  // distances per query, by the last call
+    const auto recall = [&](std::size_t ef, float ratio) {
+        std::size_t hits = 0, wanted = 0, distances = 0;
         for (std::size_t t = 0; t < trials.size(); ++t) {
-            SearchStats ignored;
-            const auto found = search_impl(trials[t].data(), k, ef, live, Strategy::ForceGraph, planner_, ignored);
+            SearchStats st;
+            const auto found = search_impl(trials[t].data(), k, ef, live, Strategy::ForceGraph, planner_, st, nullptr, ratio);
             wanted += truth[t].size();
+            distances += st.distance_computations;
             for (const SearchResult& r : found)  // as near as the k-th nearest: right, whichever of equals it is
                 hits += r.distance <= truth[t].back().distance;
         }
-        reached = std::max(reached, std::min(1.0, double(hits) / double(wanted)));
-        curve.points.push_back({ef, reached});
-        if (ef >= widest || reached >= 0.9999) return curve;
-        ef = std::min(widest, ef + std::max<std::size_t>(1, ef / 4));
+        computed = double(distances) / double(trials.size());
+        return std::min(1.0, double(hits) / double(wanted));
+    };
+    double reached = 0;
+    for (std::size_t ef = k;; ef = std::min(widest, ef + std::max<std::size_t>(1, ef / 4))) {
+        reached = std::max(reached, recall(ef, 0));
+        curve.points.push_back({ef, reached, computed});
+        if (ef >= widest || reached >= 0.9999) break;
     }
+    curve.ceiling = widest;
+    // Stopping by a ratio pays only if learned from real queries: how far the 10th nearest lies
+    // from the others is what made-up ones get wrong (SIFT1M, asked for 0.95: an ef learned from
+    // them found 0.95 for real queries, a ratio 0.89; learned from real ones, both 0.95).
+    if (queries.empty() || metric_ == Metric::InnerProduct) return curve;
+    const double most = computed;  // past what the widest beam took, there is nothing to gain
+    reached = 0;
+    for (float beyond = 0.02f; beyond < 8 && reached < 0.9999; beyond *= 1.15f) {  // finer than for ef: the work grows faster
+        reached = std::max(reached, recall(widest, 1.0f + beyond));
+        curve.ratios.push_back({1.0f + beyond, reached, computed});
+        if (computed >= most) break;
+    }
+    return curve;
 }
 
 std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const float> queries, std::size_t k,
@@ -2745,7 +2774,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
         matching = filter_bits(*eligible.filter);
         eligible.use(*matching);
     }
-    const std::pair<std::size_t, Strategy> how = effort(options, k, ef);  // (a pair: Clang 15 cannot capture structured bindings)
+    const Effort how = effort(options, k, ef, eligible.filtered());
     std::atomic<bool> any_stopped{false};
     std::atomic<std::size_t> next{0};
     auto worker_loop = [&](std::size_t) {
@@ -2761,7 +2790,7 @@ std::vector<std::vector<SearchResult>> HnswIndex::search_batch(std::span<const f
             } note{stop, any_stopped};
             prepare_truncated(q, queries.subspan(i * dim(), dim()), dim(), metric_);
             SearchStats stats;
-            results[i] = search_impl(q.data(), k, how.first, eligible, how.second, params, stats, &(*visited));
+            results[i] = search_impl(q.data(), k, how.ef, eligible, how.strategy, params, stats, &(*visited), how.stop_ratio);
         }
     };
     if (threads == 1 || nq <= 1) {

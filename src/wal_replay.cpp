@@ -2,6 +2,8 @@
  * @file wal_replay.cpp
  * @brief Attaching a write-ahead log to an index, and replaying one (durability, D2).
  */
+#include <new>
+#include <system_error>
 #include <unordered_set>
 
 #include "flat_index.h"
@@ -13,6 +15,11 @@
 namespace vecdb {
 
 namespace {
+
+void refuse_with_log(IndexLock& lock, const ChangeLog& log) {
+    const auto guard = lock.read();
+    if (log.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
+}
 
 /// Replays records: skips aborted operations, and calls apply(op) for the others,
 /// which succeeded when they were made, so they must again. Only the final operation
@@ -36,7 +43,11 @@ bool replay_loop(std::span<const WalRecord> records, Apply&& apply) {
         } catch (const FormatError&) {  // GCOVR_EXCL_START: no index operation throws FormatError
             throw;
         }  // GCOVR_EXCL_STOP
-        catch (const std::exception& e) {
+        catch (const std::bad_alloc&) {  // of this machine now, not of the log: nothing may be dropped for it
+            throw;
+        } catch (const std::system_error&) {  // GCOVR_EXCL_LINE: no thread to be had
+            throw;                            // GCOVR_EXCL_LINE
+        } catch (const std::exception& e) {
             // The final operation may have been in progress when the process stopped:
             // logged, failed, and stopped before its abort record. Anywhere else, the
             // log does not match the index.
@@ -95,10 +106,7 @@ std::optional<WalWriter> HnswIndex::detach_log() {
 }
 
 bool HnswIndex::replay(std::span<const WalRecord> records) {
-    {
-        const auto guard = lock_.read();
-        if (log_.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
-    }
+    refuse_with_log(lock_, log_);
     return replay_records(*this, records, [&](const walop::Op& op) {
         switch (op.type) {
             case walop::kCompact: (void)compact(); return true;
@@ -126,10 +134,7 @@ std::optional<WalWriter> FlatIndex::detach_log() {
 }
 
 bool FlatIndex::replay(std::span<const WalRecord> records) {
-    {
-        const auto guard = lock_.read();
-        if (log_.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
-    }
+    refuse_with_log(lock_, log_);
     return replay_records(*this, records, [&](const walop::Op& op) {
         if (op.type != walop::kTrainLists) return false;
         train_lists();
@@ -140,10 +145,7 @@ bool FlatIndex::replay(std::span<const WalRecord> records) {
 // ---------------------------------------------------------------- SparseIndex
 
 bool SparseIndex::replay(std::span<const WalRecord> records) {
-    {
-        const auto guard = lock_.read();
-        if (log_.attached()) throw std::logic_error("replay: detach the log first (replayed changes must not be logged again)");
-    }
+    refuse_with_log(lock_, log_);
     return replay_loop(records, [&](const walop::Op& op) {
         switch (op.type) {
             case walop::kSparseWrite: {
