@@ -382,7 +382,7 @@ TEST(server, sv06_who_may) {
     for (const std::string good : {"localhost", "LOCALHOST:8080", "127.0.0.1", "127.0.0.1:1", "[::1]:80", "[::1]", "app.localhost:3", "192.168.1.2"}) CHECK(from("Host: " + good + "\r\n") == 200);
     for (const std::string bad : {"evil.example", "evil.example:80", "localhost.evil.example", "127.0.0.1.evil.example", "[::1", "", ".localhost", "1.2.3"}) CHECK(from("Host: " + bad + "\r\n") == 421);
     CHECK(from("Host: localhost:80\r\nOrigin: http://localhost:80\r\n") == 200 && from("Host: localhost\r\nOrigin: https://localhost\r\n") == 200);
-    for (const std::string bad : {"http://evil.example", "http://localhost:81", "null"}) CHECK(from("Host: localhost:80\r\nOrigin: " + bad + "\r\n") == 403 && from("Host: localhost:80\r\nOrigin: " + bad + "\r\n", "OPTIONS") == 403);
+    for (const std::string bad : {"https://evil.example", "http://localhost:81", "null"}) CHECK(from("Host: localhost:80\r\nOrigin: " + bad + "\r\n") == 403 && from("Host: localhost:80\r\nOrigin: " + bad + "\r\n", "OPTIONS") == 403);
 
     ServerOptions o = quiet();
     o.cors_origin = "https://app.example";
