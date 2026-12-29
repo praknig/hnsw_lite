@@ -376,3 +376,32 @@ TEST(maintenance, mt09_options_while_the_policy_changes) {
     CHECK_THROWS_AS(std::logic_error, (void)c.search(q, 1, s));
     CHECK(c.options().maintenance.checkpoint_records == 5);
 }
+
+TEST(maintenance, mt10_durations_of_centuries) {
+    // Added to a time they went round to the past: an interval waited not at all, and documents
+    // to be kept for ever expired as they were added.
+    CollectionOptions o;
+    o.dim = 2;
+    o.metric = Metric::L2;
+    o.ttl.enabled = true;
+    o.ttl.default_ms = std::numeric_limits<std::int64_t>::max();
+    o.maintenance.mode = Maintenance::Background;
+    o.maintenance.interval = std::chrono::milliseconds::max();
+    o.maintenance.budget = std::chrono::milliseconds::max();
+    o.maintenance.checkpoint_age = std::chrono::seconds::max();
+    o.durability.group_interval = std::chrono::milliseconds::max();
+    const std::string dir = durable_dir("mt10");
+    {
+        const auto c = Collection::open(dir, o);
+        Document d;
+        d.vector = {1, 2};
+        c->upsert(std::uint64_t(1), d);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        CHECK(c->maintenance_status().rounds == 0);
+        CHECK(c->remove_expired() == 0 && c->contains(std::uint64_t(1)) && c->get(std::uint64_t(1))->expires_at == std::numeric_limits<std::int64_t>::max());
+        CHECK(c->search({{1, 2}, "", {}, {}}, 1).size() == 1);
+        CHECK(!c->maintain(std::chrono::milliseconds::max()).budget_exhausted && !c->last_maintenance()->checkpointed);
+    }
+    CHECK(Collection::open(dir, o)->size() == 1);
+    std::filesystem::remove_all(dir);
+}

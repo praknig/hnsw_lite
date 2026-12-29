@@ -24,6 +24,7 @@
 #include <stdexcept>
 #include <unordered_set>
 
+#include "files.h"
 #include "kmeans.h"
 #include "prepared_vector.h"
 #include "serialize.h"
@@ -46,6 +47,7 @@ namespace vecdb {
 // ---------------------------------------------------------------- BlockFile
 
 BlockFile::BlockFile(const std::string& path) {
+    (void)checked_path(path);
 #ifdef _WIN32
     // FILE_SHARE_DELETE: as on POSIX, the file can be deleted or replaced (an
     // index rebuilt in place) while open; this handle keeps reading the old one.
@@ -60,7 +62,7 @@ BlockFile::BlockFile(const std::string& path) {
     handle_ = reinterpret_cast<std::intptr_t>(h);
     size_ = static_cast<std::uint64_t>(size.QuadPart);
 #else
-    const int fd = ::open(path.c_str(), O_RDONLY);
+    const int fd = ::open(path.c_str(), O_RDONLY | O_CLOEXEC);
     if (fd < 0) throw std::runtime_error("cannot open " + path);
     struct stat st {};
     if (::fstat(fd, &st) != 0) {  // GCOVR_EXCL_START: fstat of a file that just opened does not fail
@@ -263,17 +265,15 @@ void replace_file(const std::string& from, const std::string& to) {
 /// a DiskIndex has it open).
 template <class Fill>
 void write_atomically(const std::string& path, Fill&& fill) {
-    static std::atomic<unsigned> counter{0};
-    const std::string tmp = path + ".tmp-" + std::to_string(counter++) + "-" + std::to_string(std::random_device{}());
+    const std::string target = file_to_replace(path), tmp = temporary_path(target);
     try {
         {
-            std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
-            if (!out) throw std::runtime_error("cannot create " + tmp);
+            std::ofstream out = create_replacement(tmp, target);
             fill(out);
             out.flush();
             if (!out) throw std::runtime_error("cannot write " + tmp);  // GCOVR_EXCL_LINE: needs a failing or full disk
         }
-        replace_file(tmp, path);
+        replace_file(tmp, target);
     } catch (...) {
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);
@@ -855,7 +855,7 @@ std::unique_ptr<DiskIndex> DiskIndex::open(const std::string& path, const DiskOp
         d->by_id_.emplace_back(d->ids_[i], static_cast<NodeId>(i));
     }
     std::sort(d->by_id_.begin(), d->by_id_.end());
-    if (options.io_threads > 0) d->io_ = std::make_unique<detail::IoPool>(options.io_threads);
+    if (options.io_threads > 0) d->io_.set(std::make_unique<detail::IoPool>(options.io_threads));
     // Metadata, in the usual section format.
     try {
         std::istringstream in(std::string(reinterpret_cast<const char*>(sec[kMeta].data()), sec[kMeta].size()));
@@ -956,13 +956,14 @@ std::vector<SearchResult> DiskIndex::search_now(std::span<const float> query, st
     auto fetch = [&](const std::vector<NodeId>& nodes) {
         std::vector<Node> out;
         out.reserve(nodes.size());
-        if (!io_ || nodes.size() < 2) {
+        detail::IoPool* const io = io_.get();
+        if (!io || nodes.size() < 2) {
             for (NodeId n : nodes) out.push_back(read_node(n));
             return out;
         }
         std::vector<std::future<Node>> pending;
         pending.reserve(nodes.size());
-        for (NodeId n : nodes) pending.push_back(io_->submit(std::packaged_task<Node()>([this, n] { return read_node(n); })));
+        for (NodeId n : nodes) pending.push_back(io->submit(std::packaged_task<Node()>([this, n] { return read_node(n); })));
         for (auto& f : pending) f.wait();
         for (auto& f : pending) out.push_back(f.get());  // the first error, if any, is thrown here
         return out;

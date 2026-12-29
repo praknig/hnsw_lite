@@ -35,6 +35,8 @@
 #include <string>
 #include <vector>
 
+#include "common.h"
+
 namespace vecdb {
 
 /// One logged operation, as read back.
@@ -78,13 +80,19 @@ void sync_directory(const std::string& dir);
 class FileLock {
 public:
     explicit FileLock(const std::string& path);
-    FileLock(FileLock&& o) noexcept : handle_(o.handle_) { o.handle_ = -1; }
+    FileLock(FileLock&& o) noexcept : handle_(o.handle_), process_(o.process_) { o.handle_ = -1; }
     FileLock& operator=(FileLock&&) = delete;
     FileLock(const FileLock&) = delete;
     ~FileLock();
+    /// Whether the file at `path` is still the one locked (its directory may have been moved, and
+    /// another be in its place). Windows moves no directory with an open file: always true there.
+    bool is_at(const std::string& path) const;
+    /// Whether this process locked it, and is not a copy (fork()) of the one that did.
+    bool held_here() const { return process_ == process_id(); }
 
 private:
     std::intptr_t handle_ = -1;
+    long process_ = process_id();  // which locked it
 };
 
 /// Appends records to one segment. append() is not thread-safe (the index calls
@@ -139,6 +147,7 @@ private:
     std::string path_;
     std::intptr_t handle_ = -1;
     std::uint64_t next_lsn_ = 0;
+    long process_ = process_id();
     std::atomic<std::uint64_t> size_{0};  // atomic: a background flusher reads it while appends run
     std::atomic<bool> broken_{false};
 };

@@ -7,6 +7,7 @@
  * connection, and their answers come back to be written.
  */
 #include "server.h"
+#include "files.h"
 
 #if defined(_WIN32)
 #ifndef NOMINMAX
@@ -390,6 +391,7 @@ struct Server::Impl {
     bool closing = false;  // the pool ends once `jobs` is empty
 
     std::atomic<bool> stopping{false};
+    std::atomic<bool> crowded{false};  // others wait for a connection: answers end theirs
     std::mutex run_mutex;  // over the two below
     std::condition_variable run_ended;
     bool running = false, ran = false;
@@ -409,6 +411,8 @@ struct Server::Impl {
         if (o.max_connections == 0 || o.max_body_bytes == 0 || o.max_buffered_bytes == 0) throw std::invalid_argument("ServerOptions: limits must be at least 1");
         if (o.request_timeout.count() <= 0 || o.idle_timeout.count() <= 0) throw std::invalid_argument("ServerOptions: timeouts must be positive");
         if (o.cors_origin.find_first_of("\r\n") != std::string::npos) throw std::invalid_argument("ServerOptions::cors_origin is not an origin");
+        o.request_timeout = bounded_wait(o.request_timeout);
+        o.idle_timeout = bounded_wait(o.idle_timeout);
         workers = o.threads ? o.threads : std::max(1u, std::thread::hardware_concurrency());
         metrics->describe("hnsw_lite_http_requests_total", "HTTP requests answered, by route and status");
         metrics->describe("hnsw_lite_http_request_seconds", "Time to answer an HTTP request", "s");
@@ -424,6 +428,7 @@ struct Server::Impl {
     fs::path dir_of(const std::string& name) const { return fs::path(o.data_dir) / name; }
 
     void open_all() {
+        o.data_dir = fs::absolute(checked_path(o.data_dir)).string();  // the program may change its working directory
         fs::create_directories(o.data_dir);
         try {  // each collection has a lock of its own, but an empty directory has none, and new ones are not seen by the other
             data_lock.emplace((fs::path(o.data_dir) / ".lock").string());
@@ -810,7 +815,7 @@ struct Server::Impl {
                 job = std::move(jobs.front());
                 jobs.pop_front();
             }
-            Done d{job.connection, {}, job.request.keep_alive && !stopping};
+            Done d{job.connection, {}, job.request.keep_alive && !stopping && !crowded};
             try {
                 d.out = respond(job.request, d.keep);
             } catch (...) {  // not even the error could be put together: close the connection
@@ -993,9 +998,12 @@ struct Server::Impl {
         if (listener && now < accept_after_) {  // GCOVR_EXCL_BR_LINE: needs a failing system call
             next = std::min(next, accept_after_);  // GCOVR_EXCL_BR_LINE: needs a failing system call
         } else if (listener) {
-            // Full, or no file left for one more: the connection idle for longest makes room; else
-            // new ones wait.
+            // Full, or no file left for one more: the connection idle for longest makes room, if
+            // it is idle indeed: one just answered, or whose next request is arriving, is not.
+            // Without any, connections end after their next answer (which says so), and new ones wait
+            // for that: busy clients take turns, and none loses a request.
             const bool no_files = std::exchange(no_files_, false);
+            bool full = false;
             if (all.size() >= o.max_connections || no_files) {
                 fds.push_back({listener.get(), POLLIN, 0});
                 const bool waiting = poll_one(listener.get());
@@ -1003,10 +1011,13 @@ struct Server::Impl {
                 auto oldest = all.end();
                 for (auto c = all.begin(); waiting && c != all.end(); ++c)
                     if (!c->busy && c->out.empty() && (c->draining || c->parser.idle()) && (oldest == all.end() || c->since < oldest->since)) oldest = c;  // GCOVR_EXCL_BR_LINE: timing decides
-                if (oldest != all.end()) all.erase(oldest);
+                const bool rested = oldest != all.end() && (oldest->draining || no_files || (now - oldest->since >= std::chrono::seconds(1) && !poll_one(oldest->socket.get())));  // GCOVR_EXCL_BR_LINE: timing decides
+                full = waiting && !rested;
+                if (rested) all.erase(oldest);
                 else if (no_files) accept_after_ = now + std::chrono::milliseconds(100);  // GCOVR_EXCL_LINE: others of this program have them all
                 next = std::min(next, now + std::chrono::milliseconds(100));
             }
+            crowded = full;
             if (all.size() < o.max_connections && now >= accept_after_) fds.push_back({listener.get(), POLLIN, 0});
         }
         const std::size_t first = fds.size();

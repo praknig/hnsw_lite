@@ -73,7 +73,7 @@ CTest runs the tests as 86 entries: 82 for `test_comprehensive` (one per group, 
 The same tests can be run directly, which shows each test by name. See [Testing](testing.md) for everything the test runner can do.
 
 ```bash
-./build/test_comprehensive                   # all 1,169 tests
+./build/test_comprehensive                   # all 1,179 tests
 ./build/test_comprehensive --group filter    # one group
 ./build/test_comprehensive --list            # every test name
 ```

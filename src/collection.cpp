@@ -11,6 +11,7 @@
 #include <cstdio>
 #include <filesystem>
 #include <fstream>
+#include <limits>
 #include <mutex>
 #include <sstream>
 #include <unordered_set>
@@ -322,7 +323,10 @@ Collection::Prepared Collection::prepare_keyed(const Document& d, std::optional<
     p.metadata = d.metadata;  // checked under the lock: the field table changes with dynamic schemas
     if (rt.ttl.enabled && !replaying_) {  // the expiry time, fixed now, is logged with the document
         if (d.expires_at) p.metadata.set(kExpiresField, *d.expires_at);
-        else if (rt.ttl.default_ms > 0) p.metadata.set(kExpiresField, now_ms() + rt.ttl.default_ms);
+        else if (rt.ttl.default_ms > 0) {
+            const std::int64_t now = now_ms();
+            p.metadata.set(kExpiresField, now + std::min(rt.ttl.default_ms, std::numeric_limits<std::int64_t>::max() - now));  // (a sum going round would be in the past)
+        }
     }
     if (key) p.metadata.set(kKeyField, std::string(*key));
     return p;
@@ -1472,8 +1476,7 @@ std::unique_ptr<Collection> Collection::load(std::istream& in) {
 }
 
 std::unique_ptr<Collection> Collection::load(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open " + path);
+    std::ifstream in = open_for_reading(path);
     return load(in);
 }
 
@@ -1624,12 +1627,13 @@ void Collection::start_maintenance(const MaintenancePolicy& policy) {
         options_.maintenance = policy;
     }
     if (policy.mode != Maintenance::Background) return;
-    stopping_ = false;
-    maintainer_ = std::thread([this, interval = policy.interval, budget = policy.budget] {
-        std::unique_lock<std::mutex> l(wake_mutex_);
-        while (!stopping_) {
-            wake_.wait_for(l, interval, [this] { return stopping_; });
-            if (stopping_) break;
+    maintainer_.set(std::make_unique<Maintainer>());
+    Maintainer* const own = maintainer_.get();
+    own->thread = std::thread([this, own, interval = bounded_wait(policy.interval), budget = policy.budget] {
+        std::unique_lock<std::mutex> l(own->m);
+        while (!own->stopping) {
+            own->wake.wait_for(l, interval, [own] { return own->stopping; });
+            if (own->stopping) break;
             l.unlock();
             try {
                 (void)maintain(budget);
@@ -1647,12 +1651,15 @@ void Collection::start_maintenance(const MaintenancePolicy& policy) {
 }
 
 void Collection::stop_maintenance() {
-    {
-        const std::lock_guard<std::mutex> l(wake_mutex_);
-        stopping_ = true;
+    if (Maintainer* const own = maintainer_.get()) {
+        {
+            const std::lock_guard<std::mutex> l(own->m);
+            own->stopping = true;
+        }
+        own->wake.notify_all();
+        if (own->thread.joinable()) own->thread.join();  // GCOVR_EXCL_BR_LINE: not if the system had no thread left
     }
-    wake_.notify_all();
-    if (maintainer_.joinable()) maintainer_.join();
+    maintainer_.set(nullptr);
 }
 
 std::optional<MaintenanceReport> Collection::last_maintenance() const {
@@ -1666,7 +1673,7 @@ MaintenanceStatus Collection::maintenance_status() const {
     // readers do not): the log is read under the checkpoint mutex too, taken first, as
     // checkpoint() takes it.
     std::unique_lock<std::mutex> no_checkpoint;
-    if (durable_) no_checkpoint = std::unique_lock<std::mutex>(durable_->checkpoint_mutex);
+    if (durable_ && durable_->lock.held_here()) no_checkpoint = durable_->no_checkpoint();  // GCOVR_EXCL_BR_LINE: a forked process shows no coverage
     const auto lock = read_lock(mutex_, this);
     if (durable_) {
         st.log_bytes = log_.writer().size() - wal::kHeaderSize;
@@ -1702,7 +1709,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     using clock = std::chrono::steady_clock;
     const auto start = clock::now();
     std::optional<clock::time_point> deadline;
-    if (budget.count() > 0) deadline = start + budget;
+    if (budget.count() > 0) deadline = start + bounded_wait(budget);
     const auto out_of_time = [&] { return deadline && clock::now() >= *deadline; };
     const MaintenancePolicy p = options_.maintenance;
     MaintenanceReport r;
@@ -1829,7 +1836,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
     if (durable_) {
         std::uint64_t bytes = 0, records = 0;
         {
-            const std::lock_guard<std::mutex> no_checkpoint(durable_->checkpoint_mutex);  // see maintenance_status
+            const auto no_checkpoint = durable_->no_checkpoint();  // see maintenance_status
             const auto lock = read_lock(mutex_, this);
             bytes = log_.writer().size() - wal::kHeaderSize;
             records = log_.writer().next_lsn() - checkpoint_lsn_.load();
@@ -1838,7 +1845,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
         std::string why;
         if (bytes >= p.checkpoint_bytes && bytes > 0) why = "the log reached " + std::to_string(bytes) + " bytes";
         else if (records >= p.checkpoint_records && records > 0) why = "the log reached " + std::to_string(records) + " records";
-        else if (records > 0 && age >= p.checkpoint_age) why = "records have waited " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(age).count()) + " s";
+        else if (records > 0 && std::chrono::duration_cast<std::chrono::seconds>(age) >= p.checkpoint_age) why = "records have waited " + std::to_string(std::chrono::duration_cast<std::chrono::seconds>(age).count()) + " s";
         if (!why.empty()) {
             r.checkpoint_lsn = checkpoint();
             r.checkpointed = true;

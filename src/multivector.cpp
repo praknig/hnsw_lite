@@ -478,8 +478,7 @@ std::unique_ptr<MultiVectorIndex> MultiVectorIndex::load(std::istream& in) {
 }
 
 std::unique_ptr<MultiVectorIndex> MultiVectorIndex::load(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot open " + path);
+    std::ifstream in = open_for_reading(path);
     return load(in);
 }
 

@@ -4,6 +4,10 @@
  */
 #include "helpers.h"
 
+#if !defined(_WIN32)
+#include <sys/wait.h>
+#endif
+
 // ===========================================================================
 // Concurrency
 // ===========================================================================
@@ -1049,4 +1053,55 @@ TEST(concurrency, c22_collections_starve_nobody) {
     stop = true;
     for (auto& t : threads) t.join();
     CHECK(searches > 0 && c.size() == 300);
+}
+
+TEST(concurrency, c24_a_forked_process_has_threads_of_its_own) {
+#if defined(__linux__) && !defined(__SANITIZE_THREAD__)
+    // The worker threads of an index are not copied: a batch in the copy waited for them for
+    // ever, and so did destroying the index (Python's multiprocessing and data loaders fork).
+    if (emulated_cpu()) return;
+    const auto data = random_vectors(600, 8, 23);
+    std::vector<float> flat;
+    std::vector<std::uint64_t> ids;
+    for (std::uint64_t i = 0; i < 600; ++i) ids.push_back(i), flat.insert(flat.end(), data[i].begin(), data[i].end());
+    auto h = std::make_unique<HnswIndex>(8, Metric::L2);
+    auto f = std::make_unique<FlatIndex>(8, Metric::L2);
+    h->add_batch(std::span(ids).first(300), std::span(flat).first(300 * 8), 2);
+    for (std::uint64_t i = 0; i < 300; ++i) f->add(i, data[i]);
+    const std::string path = temp_path("c24");
+    DiskIndex::build(path, ids, flat, 8, Metric::L2);
+    DiskOpenOptions io;
+    io.io_threads = 2;
+    auto d = DiskIndex::open(path, io);
+    CollectionOptions o;
+    o.dim = 8;
+    o.maintenance.mode = Maintenance::Background;
+    auto c = std::make_unique<Collection>(o);
+    const std::span<const float> queries = std::span<const float>(flat).first(40 * 8);
+    const auto wanted = h->search_batch(queries, 3, 64, 2);
+    (void)f->search_batch(queries, 3, 2);
+    (void)d->search(data[1], 3);
+    std::fflush(stdout);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::alarm(30);
+        const auto got = h->search_batch(queries, 3, 64, 2);
+        bool same = got.size() == wanted.size();
+        for (std::size_t i = 0; same && i < got.size(); ++i) same = got[i].size() == 3 && got[i][0].id == wanted[i][0].id;
+        h->add_batch(std::span(ids).subspan(300), std::span(flat).subspan(300 * 8), 2);
+        same = same && h->size() == 600 && f->search_batch(queries, 3, 2).size() == 40 && d->search(data[1], 3)[0].id == 1;
+        h.reset();
+        f.reset();
+        d.reset();
+        c.reset();
+        ::_exit(same ? 0 : 1);
+    }
+    REQUIRE(child > 0);
+    int status = -1;
+    ::waitpid(child, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    CHECK(h->size() == 300 && h->search_batch(queries, 3, 64, 2).size() == 40);
+    d.reset();
+    std::filesystem::remove(path);
+#endif
 }

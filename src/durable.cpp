@@ -12,6 +12,7 @@
  *  - pruning comes last, once the new snapshot is safely in place.
  */
 #include <algorithm>
+#include <charconv>
 #include <cinttypes>
 #include <cstdio>
 #include <cstring>
@@ -20,6 +21,7 @@
 #include <random>
 
 #include "collection.h"
+#include "files.h"
 #include "inspect.h"
 #include "sparse.h"
 #include "flat_index.h"
@@ -52,8 +54,10 @@ std::vector<std::uint64_t> numbered_files(const std::string& dir, const std::str
         const std::string n = e.path().filename().string();
         if (n.size() != prefix.size() + 20 + suffix.size() || n.rfind(prefix, 0) != 0 || n.substr(n.size() - suffix.size()) != suffix) continue;
         const std::string digits = n.substr(prefix.size(), 20);
-        if (!std::all_of(digits.begin(), digits.end(), [](char c) { return c >= '0' && c <= '9'; })) continue;
-        out.push_back(std::stoull(digits));
+        std::uint64_t number = 0;  // (20 digits may be too many)
+        const auto [end, error] = std::from_chars(digits.data(), digits.data() + digits.size(), number);
+        if (error != std::errc() || end != digits.data() + digits.size() || !e.is_regular_file()) continue;
+        out.push_back(number);
     }
     std::sort(out.begin(), out.end());
     return out;
@@ -117,10 +121,11 @@ struct Opened {
 /// Creates or recovers a durable directory. `create` makes the empty index for a
 /// new directory; `load` reads a snapshot.
 template <class Index, class Create, class Load>
-Opened<Index> open_dir(const std::string& dir, Kind kind, Create&& create, Load&& load, const DurableOptions& options,
+Opened<Index> open_dir(const std::string& given, Kind kind, Create&& create, Load&& load, const DurableOptions& options,
                        RecoveryStats* stats) {
     if (options.keep_snapshots < 1) throw std::invalid_argument("DurableOptions::keep_snapshots must be at least 1");
     if (options.group_interval.count() < 1) throw std::invalid_argument("DurableOptions::group_interval must be at least 1 ms");
+    const std::string dir = fs::absolute(checked_path(given)).string();  // the program may change its working directory
     fs::create_directories(dir);
     FileLock lock(join(dir, "LOCK"));
     for (const auto& e : fs::directory_iterator(dir))  // a snapshot cut short by a crash
@@ -212,6 +217,8 @@ Opened<Index> open_dir(const std::string& dir, Kind kind, Create&& create, Load&
 /// lock that excludes changes). Returns the snapshot's LSN.
 template <class Save>
 std::uint64_t checkpoint_dir(detail::DurableState& d, ChangeLog& log, Save&& save) {
+    if (!d.lock.is_at(join(d.dir, "LOCK")))
+        throw std::runtime_error("checkpoint: the index's directory was moved, replaced or deleted while open, nothing is written there: " + d.dir);
     const std::uint64_t lsn = log.writer().next_lsn();
     const std::string snap = join(d.dir, snapshot_name(lsn));
     const std::string segment = join(d.dir, segment_name(lsn));
@@ -271,7 +278,7 @@ std::uint64_t checkpoint_index(const std::shared_ptr<detail::DurableState>& dura
                                Guard&& no_changes, Save&& save) {
     if (!durable) throw std::logic_error("checkpoint: not a durable index (open it with open_durable)");
     detail::Timed timed(observed, "checkpoint");
-    const std::lock_guard<std::mutex> one(durable->checkpoint_mutex);
+    const auto one = durable->no_checkpoint();
     const auto guard = no_changes();
     return checkpoint_dir(*durable, log, save);
 }
@@ -385,7 +392,7 @@ std::uint64_t Collection::checkpoint() {
     if (!durable_) throw std::logic_error("checkpoint: not a durable collection (open it with Collection::open)");
     if (searching_here()) throw std::logic_error("checkpoint: refused from inside a search of this collection");
     detail::Timed timed(observed_, "checkpoint");
-    const std::lock_guard<std::mutex> one(durable_->checkpoint_mutex);
+    const auto one = durable_->no_checkpoint();
     const std::shared_lock<SharedMutex> lock(mutex_);  // no change can run until the snapshot is written
     const std::uint64_t lsn = checkpoint_dir(*durable_, log_, [&](std::ostream& out) { save_unlocked(out); });
     checkpoint_lsn_ = lsn;
@@ -409,8 +416,7 @@ const char* stored_kind_name(StoredKind kind) {
 namespace {
 /// A file's kind and format version, from its first 24 bytes.
 StoredInfo identify_file(const std::string& path) {
-    std::ifstream in(path, std::ios::binary);
-    if (!in) throw std::runtime_error("cannot read " + path);
+    std::ifstream in = open_for_reading(path);
     unsigned char h[24] = {};
     in.read(reinterpret_cast<char*>(h), sizeof h);
     StoredInfo info;
@@ -435,7 +441,7 @@ StoredInfo identify_file(const std::string& path) {
 }  // namespace
 
 StoredInfo identify(const std::string& path) {
-    if (!fs::is_directory(path)) return identify_file(path);
+    if (!fs::is_directory(checked_path(path))) return identify_file(path);
     unsigned char m[32];
     if (!read_meta_bytes(path, m)) throw FormatError("not an hnsw-lite durable directory (no valid DURABLE file): " + path);
     StoredInfo info;

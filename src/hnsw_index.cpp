@@ -746,6 +746,17 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
     // graph connected as the filter sees it. The start (the descent's end) is only
     // traversed if it is rejected.
     visited.reset(storage_.size());
+    // Whom a predicate rejected already: a node is seen from many others, and a predicate may
+    // be slow (a collection's looks up its metadata), so each is asked about once. A filter
+    // alone is quicker than this.
+    auto rejected = visited_pool_.acquire(eligible.predicate ? storage_.size() : 0);
+    const auto passes = [&](NodeId n) {
+        if (!eligible.predicate) return eligible(n);
+        if (rejected->visited(n)) return false;
+        if (eligible(n)) return true;
+        rejected->visit(n);
+        return false;
+    };
     const GraphStorage& graph = storage_.graph();
     const std::size_t m0 = graph.M0();
 
@@ -797,7 +808,7 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
             const NodeId neighbor = lp[i];
             if (neighbor == kEmpty) break;
             if (visited.visited(neighbor)) continue;
-            if (eligible(neighbor)) {
+            if (passes(neighbor)) {
                 visited.visit(neighbor);
                 todo.push_back(neighbor);
                 if (fast_vec && todo.size() <= 3) prefetch_vector(vectors->row_unchecked(neighbor), stride);
@@ -808,7 +819,7 @@ std::vector<Candidate> HnswIndex::acorn_level0(const float* query, std::span<con
                     const NodeId second = lp2[j];
                     if (second == kEmpty) break;
                     if (visited.visited(second)) continue;
-                    if (eligible(second)) {
+                    if (passes(second)) {
                         visited.visit(second);
                         todo.push_back(second);
                         if (fast_vec && todo.size() <= 3) prefetch_vector(vectors->row_unchecked(second), stride);

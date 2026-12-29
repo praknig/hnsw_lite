@@ -34,6 +34,7 @@
 #include "filter.h"
 #include "health.h"
 #include "metadata.h"
+#include "thread_pool.h"
 #include "observe.h"
 #include "vamana.h"
 
@@ -254,7 +255,7 @@ private:
     std::uint64_t node_block(NodeId node) const;   // its first node block
 
     std::unique_ptr<BlockFile> file_;
-    std::unique_ptr<detail::IoPool> io_;  // after file_: destroyed first, as its reads use file_
+    OfThisProcess<detail::IoPool> io_;  // after file_: destroyed first, as its reads use file_
     std::size_t dim_ = 0, R_ = 0, node_bytes_ = 0, nodes_per_block_ = 0, blocks_per_node_ = 0;
     Metric metric_ = Metric::L2;
     DiskVectorFormat format_ = DiskVectorFormat::Float32;

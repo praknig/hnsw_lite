@@ -27,7 +27,7 @@ struct Input {
 
     explicit Input(const std::string& p) : path(p) {
         std::error_code ec;
-        bytes = std::filesystem::file_size(p, ec);
+        bytes = std::filesystem::file_size(checked_path(p), ec);
         if (!ec) in.open(p, std::ios::binary);
         if (!in.is_open()) throw std::runtime_error("cannot read " + p);
     }

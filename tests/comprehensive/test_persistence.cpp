@@ -4,6 +4,10 @@
  */
 #include "helpers.h"
 
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#endif
+
 // ===========================================================================
 // Saving and loading (P1-P42 from the test plan, P50-P56 beyond it)
 // ===========================================================================
@@ -711,4 +715,63 @@ TEST(persistence, p56_writing_to_a_failing_stream) {
     out.setstate(std::ios::badbit);
     CHECK_THROWS_AS(std::runtime_error, golden_hnsw()->save(out));
     CHECK_THROWS_AS(std::runtime_error, golden_flat()->save(out));
+}
+
+// ===========================================================================
+// Files as a program finds them
+// ===========================================================================
+
+TEST(persistence, p60_what_a_save_replaces) {
+    namespace fs = std::filesystem;
+    HnswIndex h(4, Metric::L2);
+    FlatIndex f(4, Metric::L2);
+    const auto data = random_vectors(20, 4, 60);
+    for (std::uint64_t i = 0; i < 20; ++i) h.add(i, data[i]), f.add(i, data[i]);
+    const std::string dir = temp_path("p60") + ".dir";
+    fs::remove_all(dir);
+    fs::create_directories(dir);
+    const std::string file = dir + "/file";
+    // Not a directory, nor a name that says nothing or would be cut short.
+    CHECK_THROWS_AS(std::runtime_error, h.save(dir));
+    CHECK_THROWS_AS(std::runtime_error, (void)HnswIndex::load(dir));
+    CHECK_THROWS_AS(std::invalid_argument, h.save(std::string()));
+    const std::string cut = file + std::string("\0.idx", 5);
+    CHECK_THROWS_AS(std::invalid_argument, h.save(cut));
+    CHECK_THROWS_AS(std::invalid_argument, h.save_mapped(cut));
+    CHECK(!fs::exists(file));
+    h.save_mapped(file);
+    CHECK_THROWS_AS(std::invalid_argument, (void)HnswIndex::load(cut));
+    CHECK_THROWS_AS(std::invalid_argument, (void)HnswIndex::open_mmap(cut));
+    CHECK_THROWS_AS(std::invalid_argument, (void)DiskIndex::open(cut));
+    CHECK_THROWS_AS(std::invalid_argument, (void)Collection::load(cut));
+    CHECK_THROWS_AS(std::invalid_argument, (void)HnswIndex::open_durable(cut, 4, Metric::L2));
+    // The longest name there can be: the temporary file's was longer.
+    const std::string longest = dir + "/" + std::string(255, 'n');
+    if (std::ofstream(longest).good()) {  // (Windows limits whole paths)
+        h.save(longest);
+        CHECK(HnswIndex::load(longest)->size() == 20);
+    }
+#if !defined(_WIN32)
+    // A link keeps pointing to its file, which is replaced; who may not read a file still may not.
+    fs::create_symlink("file", dir + "/link");
+    fs::permissions(file, fs::perms::owner_read | fs::perms::owner_write);
+    f.save(dir + "/link");
+    CHECK(fs::is_symlink(dir + "/link") && FlatIndex::load(file)->size() == 20);
+    CHECK(fs::status(file).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    std::vector<std::uint64_t> ids(20);
+    std::vector<float> flat;
+    for (std::uint64_t i = 0; i < 20; ++i) ids[i] = i, flat.insert(flat.end(), data[i].begin(), data[i].end());
+    DiskIndex::build(dir + "/link", ids, flat, 4, Metric::L2);
+    CHECK(fs::is_symlink(dir + "/link") && DiskIndex::open(file)->size() == 20 && fs::status(file).permissions() == (fs::perms::owner_read | fs::perms::owner_write));
+    // What is no file is not renamed over (run as root, that removed a device).
+    const std::string pipe = dir + "/pipe";
+    REQUIRE(::mkfifo(pipe.c_str(), 0600) == 0);
+    CHECK_THROWS_AS(std::runtime_error, h.save(pipe));
+    CHECK_THROWS_AS(std::runtime_error, DiskIndex::build(pipe, ids, flat, 4, Metric::L2));
+    CHECK(fs::is_fifo(pipe));
+#endif
+    std::size_t files = 0;
+    for (const auto& e : fs::directory_iterator(dir)) files += e.path().string().find(".tmp") != std::string::npos;
+    CHECK(files == 0);
+    fs::remove_all(dir);
 }

@@ -615,10 +615,13 @@ private:
     mutable std::mutex report_mutex_;
     std::optional<MaintenanceReport> last_report_;
     std::size_t rounds_ = 0;
-    std::thread maintainer_;
-    std::mutex wake_mutex_;
-    std::condition_variable wake_;
-    bool stopping_ = false;
+    struct Maintainer {
+        std::thread thread;
+        std::mutex m;
+        std::condition_variable wake;
+        bool stopping = false;
+    };
+    OfThisProcess<Maintainer> maintainer_;
 };
 
 }  // namespace vecdb

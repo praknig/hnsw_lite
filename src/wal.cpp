@@ -20,6 +20,7 @@
 #else
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
@@ -58,7 +59,7 @@ std::intptr_t open_file(const std::string& path, bool create) {
     if (h == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open log segment " + path);
     return reinterpret_cast<std::intptr_t>(h);
 #else
-    const int fd = ::open(path.c_str(), O_RDWR | (create ? O_CREAT | O_EXCL : 0), 0644);
+    const int fd = ::open(path.c_str(), O_RDWR | (create ? O_CREAT | O_EXCL : 0) | O_CLOEXEC, 0644);
     if (fd < 0) throw std::runtime_error("cannot open log segment " + path);
     return fd;
 #endif
@@ -316,6 +317,8 @@ std::uint64_t WalWriter::append(std::uint8_t type, std::span<const unsigned char
 
 std::uint64_t WalWriter::write_record(std::uint8_t type, std::span<const unsigned char> payload) {
     if (type == 0) throw std::invalid_argument("log record type 0 is reserved");
+    // A copy made by fork() would write over the records of its parent.
+    if (process_ != process_id()) throw std::runtime_error("this process is a copy (fork) of the one that opened the durable index: only that one can change it; open it here instead, once it is closed there");
     if (payload.size() > wal::kMaxPayload) throw std::invalid_argument("log record payload larger than 1 GiB");  // GCOVR_EXCL_BR_LINE: needs a 1 GiB payload
     std::vector<unsigned char> rec(wal::kRecordHeaderSize + payload.size());
     put<std::uint32_t>(rec.data(), static_cast<std::uint32_t>(payload.size()));
@@ -371,6 +374,14 @@ void wal::sync_directory(const std::string& dir) {
 #endif
 }
 
+long process_id() noexcept {
+#ifdef _WIN32
+    return 0;
+#else
+    return ::getpid();
+#endif
+}
+
 FileLock::FileLock(const std::string& path) {
 #ifdef _WIN32
     HANDLE h = CreateFileW(std::filesystem::path(path).wstring().c_str(), GENERIC_READ | GENERIC_WRITE,
@@ -383,7 +394,7 @@ FileLock::FileLock(const std::string& path) {
     }
     handle_ = reinterpret_cast<std::intptr_t>(h);
 #else
-    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT, 0644);
+    const int fd = ::open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0644);
     if (fd < 0) throw std::runtime_error("cannot open lock file " + path);
     if (::flock(fd, LOCK_EX | LOCK_NB) != 0) {
         ::close(fd);
@@ -393,13 +404,26 @@ FileLock::FileLock(const std::string& path) {
 #endif
 }
 
+bool FileLock::is_at([[maybe_unused]] const std::string& path) const {
+#ifdef _WIN32
+    return true;
+#else
+    struct stat mine {}, there {};
+    return ::fstat(static_cast<int>(handle_), &mine) == 0 && ::stat(path.c_str(), &there) == 0 && mine.st_dev == there.st_dev && mine.st_ino == there.st_ino;
+#endif
+}
+
 FileLock::~FileLock() {
     if (handle_ == -1) return;
 #ifdef _WIN32
     OVERLAPPED ov{};
     UnlockFileEx(reinterpret_cast<HANDLE>(handle_), 0, 1, 0, &ov);
+#else
+    // Closing releases it only once every process forked meanwhile has closed its copy too;
+    // and such a process must not release the lock of its parent.
+    if (held_here()) (void)::flock(static_cast<int>(handle_), LOCK_UN);
 #endif
-    close_file(handle_);  // closing releases a flock
+    close_file(handle_);
 }
 
 }  // namespace vecdb

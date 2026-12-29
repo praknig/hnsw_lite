@@ -5,20 +5,17 @@
  */
 #pragma once
 #include <algorithm>
-#include <atomic>
 #include <cctype>
-#include <chrono>
 #include <cmath>
 #include <cstdint>
-#include <cstdio>
 #include <filesystem>
 #include <fstream>
 #include <memory>
 #include <string>
-#include <thread>
 #include <vector>
 
 #include "codec.h"
+#include "files.h"
 #include "original_store.h"
 #include "serialize.h"
 
@@ -171,42 +168,22 @@ inline void check_codes_only(bool values, const VectorCodec* codec, const Quanti
 
 inline constexpr std::uint32_t kEnd = persist::tag("END ");
 
-/// Largest dimension accepted from a file (16 million floats per vector).
-
-/// A temporary file name next to `path`, unique to this save, so several saves
-/// to the same path at once (from threads or processes) never write into one
-/// temporary file: "<path>.tmp-<counter>-<mix>". The counter makes names unique
-/// within this program; the mix of thread, time and a memory address separates
-/// programs.
-inline std::string temporary_path(const std::string& path) {
-    static std::atomic<std::uint64_t> counter{0};
-    const std::uint64_t n = counter.fetch_add(1);
-    std::uint64_t mix = std::uint64_t(std::hash<std::thread::id>{}(std::this_thread::get_id()));
-    mix ^= std::uint64_t(std::chrono::steady_clock::now().time_since_epoch().count()) * 0x9E3779B97F4A7C15ull;
-    mix ^= std::uint64_t(reinterpret_cast<std::uintptr_t>(&counter)) << 7;
-    char suffix[48];
-    std::snprintf(suffix, sizeof suffix, ".tmp-%llx-%016llx", static_cast<unsigned long long>(n),
-                  static_cast<unsigned long long>(mix));
-    return path + suffix;
-}
-
 /// Writes to a temporary file, then renames it over `path`; removes the
 /// temporary file if anything fails, so an existing file at `path` is never
 /// damaged. Saves to the same path at the same time each write their own
 /// temporary file, and the last rename wins: the result is always one complete file.
 template <class Write>
 inline void save_to_file(const std::string& path, Write&& write) {
-    const std::string tmp = temporary_path(path);
+    const std::string target = file_to_replace(path), tmp = temporary_path(target);
     try {
         {
-            std::ofstream file(tmp, std::ios::binary | std::ios::trunc);
-            if (!file) throw std::runtime_error("cannot open " + tmp + " for writing");
+            std::ofstream file = create_replacement(tmp, target);
             const persist::StreamErrorsThrow errors(file);
             write(file);
             file.close();
             if (!file) throw std::runtime_error("writing " + tmp + " failed");  // GCOVR_EXCL_BR_LINE: defensive, StreamErrorsThrow throws first
         }
-        std::filesystem::rename(tmp, path);
+        std::filesystem::rename(tmp, target);
     } catch (const std::ios_base::failure&) {  // its message says only "iostream error"
         std::error_code ignored;
         std::filesystem::remove(tmp, ignored);
@@ -223,12 +200,6 @@ inline std::string extension(const std::string& path) {
     std::string e = std::filesystem::path(path).extension().string();
     std::transform(e.begin(), e.end(), e.begin(), [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
     return e;
-}
-
-inline std::ifstream open_for_reading(const std::string& path) {
-    std::ifstream file(path, std::ios::binary);
-    if (!file) throw std::runtime_error("cannot open " + path + " for reading");
-    return file;
 }
 
 /// Whether the stream, where it stands, holds a file written by save_mapped(). Reads nothing

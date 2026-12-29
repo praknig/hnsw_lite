@@ -4,6 +4,10 @@
  */
 #include "helpers.h"
 
+#if !defined(_WIN32)
+#include <csignal>
+#endif
+
 // ===========================================================================
 // Durability D3: durable directories, checkpoints and recovery (DU1-DU10)
 // ===========================================================================
@@ -520,6 +524,132 @@ TEST(durable, du12d_a_lost_identity_file_deletes_nothing) {
         CHECK(HnswIndex::open_durable(dir, 8, Metric::L2)->size() == 5);
         std::filesystem::remove_all(dir);
     }
+}
+
+TEST(durable, du12g_a_relative_directory_and_a_program_that_moves) {
+    // Later segments and snapshots were written relative to the new working directory.
+    namespace fs = std::filesystem;
+    const fs::path before = fs::current_path();
+    const std::string dir = durable_dir("du12g");
+    fs::create_directories(dir + "/a");
+    fs::create_directories(dir + "/b");
+    const auto data = random_vectors(9, 4, 12);
+    fs::current_path(dir + "/a");
+    {
+        const auto h = HnswIndex::open_durable("index", 4, Metric::L2);
+        h->add(1, data[1]);
+        fs::current_path(dir + "/b");
+        CHECK(h->checkpoint() == 2);
+        h->add(2, data[2]);
+        CHECK(h->checkpoint() == 3);
+    }
+    CHECK(fs::is_empty(dir + "/b"));
+    fs::current_path(before);
+    CHECK(HnswIndex::open_durable(dir + "/a/index", 4, Metric::L2)->size() == 2);
+    fs::remove_all(dir);
+}
+
+TEST(durable, du12h_a_directory_moved_or_replaced_while_open) {
+#if !defined(_WIN32)  // (there, a directory with an open file cannot be moved)
+    // A checkpoint wrote into the index that had taken its place, which then could not be opened.
+    const std::string dir = durable_dir("du12h"), moved = durable_dir("du12h_moved");
+    const auto data = random_vectors(9, 4, 13);
+    const auto old = HnswIndex::open_durable(dir, 4, Metric::L2);
+    old->add(1, data[1]);
+    std::filesystem::rename(dir, moved);
+    CHECK_THROWS_AS(std::runtime_error, (void)old->checkpoint());
+    {
+        const auto other = HnswIndex::open_durable(dir, 4, Metric::L2);
+        other->add(7, data[7]);
+        CHECK_THROWS_AS(std::runtime_error, (void)old->checkpoint());
+    }
+    const auto other = HnswIndex::open_durable(dir, 4, Metric::L2);
+    CHECK(other->size() == 1 && other->contains(7));
+    old->add(2, data[2]);  // logged in its own file, wherever that is
+    std::filesystem::remove_all(dir);
+    std::filesystem::rename(moved, dir);
+    CHECK(old->checkpoint() == 3);  // back in place
+    std::filesystem::remove_all(dir);
+#endif
+}
+
+TEST(durable, du12i_files_that_are_not_ours) {
+    // Names almost like ours (a number beyond 64 bits stopped the directory from opening).
+    const std::string dir = durable_dir("du12i");
+    const auto data = random_vectors(9, 4, 14);
+    { HnswIndex::open_durable(dir, 4, Metric::L2)->add(1, data[1]); }
+    for (const char* name : {"snapshot-99999999999999999999.idx", "wal-99999999999999999999.log", "snapshot-0000000000000000000x.idx", "wal-+0000000000000000005.log", "snapshot-.idx", "notes.txt"})
+        std::ofstream(dir + "/" + name) << "x";
+    std::filesystem::create_directory(dir + "/snapshot-00000000000000000009.idx");
+    {
+        const auto h = HnswIndex::open_durable(dir, 4, Metric::L2);
+        CHECK(h->size() == 1);
+        h->add(2, data[2]);
+        CHECK(h->checkpoint() == 3);
+    }
+    CHECK(HnswIndex::open_durable(dir, 4, Metric::L2)->size() == 2 && std::filesystem::exists(dir + "/notes.txt"));
+    std::filesystem::remove_all(dir);
+}
+
+TEST(durable, du12j_a_forked_process_leaves_the_directory_alone) {
+#if defined(__linux__) && !defined(__SANITIZE_THREAD__)
+    if (emulated_cpu()) return;
+    // It kept a closed directory locked, and what it changed was written over the parent's log.
+    const std::string dir = durable_dir("du12j"), other = durable_dir("du12j_c");
+    const auto data = random_vectors(9, 4, 15);
+    CollectionOptions o;
+    o.dim = 4;
+    o.maintenance.mode = Maintenance::Background;
+    auto h = HnswIndex::open_durable(dir, 4, Metric::L2);
+    auto c = Collection::open(other, o);
+    Document d;
+    d.vector = data[1];
+    h->add(1, data[1]);
+    c->add(std::uint64_t(1), d);
+    const pid_t child = ::fork();
+    if (child == 0) {
+        ::alarm(20);
+        const auto refused = [](auto&& f) {
+            try {
+                f();
+            } catch (const std::runtime_error& e) {
+                return std::string(e.what()).find("fork") != std::string::npos;
+            }
+            return false;
+        };
+        bool ok = h->search(data[1], 1).size() == 1 && c->size() == 1 && c->maintenance_status().rounds < 1000000;  // it can read
+        ok = ok && refused([&] { h->add(2, data[2]); }) && refused([&] { (void)h->checkpoint(); });
+        ok = ok && refused([&] { c->add(std::uint64_t(2), d); }) && refused([&] { (void)c->checkpoint(); });
+        h.reset();  // without waiting for threads it does not have, or unlocking
+        c.reset();
+        bool locked = false;
+        try {
+            (void)HnswIndex::open_durable(dir, 4, Metric::L2);
+        } catch (const std::runtime_error&) {
+            locked = true;
+        }
+        ::_exit(ok && locked ? 0 : 1);
+    }
+    REQUIRE(child > 0);
+    int status = -1;
+    ::waitpid(child, &status, 0);
+    CHECK(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+    h->add(3, data[3]);
+    const pid_t idle = ::fork();
+    if (idle == 0) {
+        ::sleep(60);
+        ::_exit(0);
+    }
+    REQUIRE(idle > 0);
+    h.reset();
+    c.reset();
+    const auto again = HnswIndex::open_durable(dir, 4, Metric::L2);  // it said: in use
+    CHECK(again->size() == 2 && again->contains(3) && Collection::open(other, o)->size() == 1);
+    ::kill(idle, SIGKILL);
+    ::waitpid(idle, &status, 0);
+    std::filesystem::remove_all(dir);
+    std::filesystem::remove_all(other);
+#endif
 }
 
 TEST(durable, du13_an_operation_unfinished_at_a_crash) {

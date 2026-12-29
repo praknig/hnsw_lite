@@ -72,6 +72,7 @@ enum class MappedCheck { Sizes, Values, Everything };
 class MappedFile {
 public:
     explicit MappedFile(const std::string& path) {
+        (void)checked_path(path);
 #ifdef _WIN32
         HANDLE file = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_DELETE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
         if (file == INVALID_HANDLE_VALUE) throw std::runtime_error("cannot open " + path + " for reading");

@@ -504,6 +504,8 @@ with hl.Server("data", port=8080, api_key=key) as server:    # collections made 
 
 **Threads.** Every search, batch add, save, checkpoint and maintenance round releases the GIL, so Python threads run them in parallel. Conversions from Python objects (metadata dicts, lists) happen before the GIL is released. Batch methods with a `threads` argument also parallelize inside C++.
 
+**Processes.** A process made by `fork()` (`multiprocessing` on Linux, PyTorch's data loaders, web servers that preload) can search and change its copy of an index held in memory; the copies are independent. Fork while no other thread is changing or searching the index. A durable index opened before the fork can only be read there: changes and checkpoints raise `RuntimeError`.
+
 **Errors.**
 
 | Python exception | When |

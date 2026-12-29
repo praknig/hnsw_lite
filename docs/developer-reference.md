@@ -2726,6 +2726,8 @@ class WalWriter {
 class FileLock {
     explicit FileLock(const std::string& path);
     FileLock(FileLock&& o) noexcept;
+    bool is_at(const std::string& path) const;
+    bool held_here() const;
 };
 ```
 

@@ -1022,6 +1022,8 @@ Every index is safe to use from any number of threads at once, with no lock of y
 - **Destroying an index** while another thread still uses it is undefined behavior, as for any C++ object: make sure all searches and changes have returned first.
 - Changes run one at a time. To build an HNSW index faster, use [`add_batch`](#adding-many-vectors-at-once), which links vectors on several threads inside a single change.
 
+After `fork()`, the new process has its own copy of an index held in memory and may use it freely (fork while no other thread uses it). A durable index opened before the fork can be read there, but not changed: its directory belongs to the process that opened it.
+
 ## Errors and guarantees
 
 | Exception | When |

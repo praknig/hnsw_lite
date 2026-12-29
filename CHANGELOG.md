@@ -70,6 +70,12 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Fixed
 
+- With more busy clients than `max_connections`, the server cut off connections just answered, whose next requests were lost. Answers now end the connection (`Connection: close`) while others wait, and only connections idle for a second are closed for them.
+- `save()` and the other functions that write a file refuse a target that is not a regular file (a device or pipe was replaced), write through a symbolic link instead of replacing it, keep the permissions of the file they replace, take names of up to 255 bytes, and refuse a path with a NUL character.
+- Durable directories and the server's data directory may be given relative to a working directory that changes later. A checkpoint of an index whose directory was moved or replaced while open is refused: it could write into another index.
+- After `fork()` (Python's `multiprocessing` and data loaders, preloading web servers), batches in the new process waited for ever for worker threads it does not have, and so did closing an index: it now starts its own. A durable index opened before the fork can be read there; changes, which were written over the parent's log, are refused. Closing it in the parent releases the directory although the other process still runs.
+- `HealthOptions` sample sizes that add up to more than 2^64 made `health()` read out of bounds. Lifetimes, intervals, budgets and timeouts of centuries overflowed: `ttl.default_ms` of 2^63 - 1 ("for ever") expired documents at once.
+- Collections searched with a filter ask it about each document once per search (up to 40% faster when few match).
 - **Filters matching about 1% to 3% of a large `HnswIndex` missed results** when the field had no payload index (and, at 2% to 3%, with one): SIFT1M at 1%, recall@10 0.75 at `ef` 16 and 0.95 at 256. The planner now counts a filter's matches when its sample finds few, and scans up to 3% of the vectors (50,000 at most) exactly: recall 1.00, in less time. Custom predicates are still sampled.
 - **Searches repeating a filter listed its matches again each time.** An `HnswIndex` now keeps the lists of the last 8 filters until it changes: with 10% of a million vectors matching, a search takes 0.7 ms instead of 3.0 (`ef` 16), or instead of 5.6 with a payload index. Same results.
 

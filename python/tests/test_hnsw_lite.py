@@ -2,6 +2,7 @@
 import datetime
 import gc
 import os
+import signal
 import sys
 import threading
 
@@ -1024,3 +1025,31 @@ def test_the_module_exports_none_of_the_library():
 
     with open(_core.__file__, "rb") as f:
         assert b"\0_ZN5vecdb" not in f.read()  # the name of an exported function of namespace vecdb
+
+
+@pytest.mark.skipif(not hasattr(os, "fork") or sys.platform == "darwin", reason="needs a system where forking is usual")
+@pytest.mark.filterwarnings("ignore::DeprecationWarning")
+def test_a_forked_process_uses_its_copy(tmp_path):
+    # Batches waited for ever for worker threads that a fork does not copy.
+    vectors = np.random.default_rng(1).normal(size=(400, 8)).astype(np.float32)
+    index = hl.HnswIndex(8, "l2")
+    index.add(np.arange(200), vectors[:200], threads=2)
+    index.search_batch(vectors[:50], 3, threads=2)
+    durable = hl.HnswIndex.open_durable(str(tmp_path / "index"), 8, hl.Metric.L2)
+    durable.add(1, vectors[1])
+    child = os.fork()
+    if child == 0:
+        signal.alarm(20)
+        code = 1
+        try:
+            index.add(np.arange(200, 400), vectors[200:], threads=2)
+            ids, _ = index.search_batch(vectors, 1, threads=2)
+            try:
+                durable.add(2, vectors[2])
+            except RuntimeError as e:
+                code = 0 if "fork" in str(e) and len(index) == 400 and (ids[:, 0] == np.arange(400)).mean() > 0.95 else 2
+        finally:
+            os._exit(code)
+    assert os.waitpid(child, 0)[1] == 0
+    durable.add(2, vectors[2])
+    assert len(index) == 200 and len(durable) == 2

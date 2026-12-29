@@ -23,7 +23,8 @@ namespace {
 /// when both do not fit, the live vectors split between them in proportion, so a
 /// requested retraining comparison is never silently skipped.
 std::pair<std::size_t, std::size_t> sample_sizes(const HealthOptions& o, std::size_t live) {
-    const std::size_t e = o.codec_sample, t = o.retrain_sample;
+    constexpr std::size_t kMost = std::numeric_limits<std::size_t>::max() / 2;  // (the sum must not go round)
+    const std::size_t e = std::min(o.codec_sample, kMost), t = std::min(o.retrain_sample, kMost);
     if (e == 0 || e + t <= live) return {std::min(e, live), std::min(t, live)};
     const std::size_t eval = std::max<std::size_t>(1, std::size_t(double(live) * double(e) / double(e + t)));
     return {std::min(eval, live), live - std::min(eval, live)};

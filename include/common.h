@@ -13,6 +13,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <algorithm>
+#include <chrono>
 #include <limits>
 #include <stdexcept>
 
@@ -46,6 +47,15 @@ inline std::size_t clamped_count(double x, std::size_t limit) noexcept {
 // beyond it, sizes computed from the dimension could overflow (round_up of a
 // dimension near 2**64 wraps around to a tiny size).
 inline constexpr std::size_t kMaxDim = std::size_t(1) << 24;
+
+/// `d`, but at most a year: what waits longer waits for ever, and the clocks count in
+/// nanoseconds, so that adding three centuries to a time goes round to the past.
+constexpr std::chrono::milliseconds bounded_wait(std::chrono::milliseconds d) {
+    return std::min<std::chrono::milliseconds>(d, std::chrono::hours(24 * 365));
+}
+
+/// The process this runs in (0 on Windows, where no process is a copy of another).
+long process_id() noexcept;
 
 // The dimension, checked before anything is computed or allocated from it.
 inline std::size_t checked_dim(std::size_t dim) {
