@@ -4,9 +4,9 @@ Published by the nightly workflow (`.github/workflows/benchmark.yml`) from `benc
 
 Comparisons on real datasets (SIFT1M, GloVe) against hnswlib, FAISS and USearch: [real-datasets](real-datasets/README.md).
 
-## Latest: 2026-12-30 09:10 UTC, commit [`0e22cf2`](https://github.com/praknig/hnsw_lite/commit/0e22cf21b437120b0c311bbf0b7fde3d334a50d5)
+## Latest: 2026-12-31 09:09 UTC, commit [`c121c63`](https://github.com/praknig/hnsw_lite/commit/c121c63f2e468300593134bc6e8f7bb7ba794911)
 
-**7,800,000 vectors of 128 dimensions**, M 16, ef_construction 200; 4 cores; Python 3.12.16. **17 of 17 checks passed** ([run](https://github.com/praknig/hnsw_lite/actions/runs/52714969840)).
+**7,800,000 vectors of 128 dimensions**, M 16, ef_construction 200; 4 cores; Python 3.12.16. **17 of 17 checks passed** ([run](https://github.com/praknig/hnsw_lite/actions/runs/52934044373)).
 
 ![latest-recall.png](latest-recall.png)
 
@@ -22,6 +22,7 @@ Runs on different machines or of different sizes are not directly comparable (si
 
 | Date (UTC) | Commit | Vectors | Inserts/s | Recall@10 (ef 128) | Queries/s (ef 128) | p99 ms | Checks |
 |---|---|---|---|---|---|---|---|
+| 2026-12-31 09:09 | `c121c63` | 7,800,000 | 8,316 | 0.872 | 3,707 | 0.59 | 17/17 |
 | 2026-12-30 09:10 | `0e22cf2` | 7,800,000 | 8,483 | 0.872 | 3,695 | 0.56 | 17/17 |
 | 2026-12-29 09:19 | `27c147f` | 8,000,000 | 8,643 | 0.873 | 3,563 | 0.69 | 17/17 |
 | 2026-12-28 09:22 | `80be6c0` | 8,000,000 | 8,591 | 0.873 | 3,814 | 0.69 | 17/17 |
@@ -51,4 +52,3 @@ Runs on different machines or of different sizes are not directly comparable (si
 | 2026-12-04 03:06 | `a10eec9` | 8,000,000 | 6,761 | 0.873 | 3,497 | 0.75 | 17/17 |
 | 2026-12-03 00:04 | `a10eec9` | 7,900,000 | 5,378 | 0.872 | 3,485 | 0.77 | 17/17 |
 | 2026-12-01 18:50 | `a10eec9` | 7,800,000 | 5,236 | 0.872 | 3,117 | 0.83 | 17/17 |
-| 2026-11-30 11:18 | `a10eec9` | 7,800,000 | 5,215 | 0.872 | 3,043 | 0.81 | 17/17 |
