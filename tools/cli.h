@@ -7,6 +7,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <iosfwd>
 #include <memory>
 #include <stdexcept>
@@ -62,6 +63,14 @@ Loaded load(const std::string& path, bool in_place = false);
 
 /// Writes every record or document (`limit` of them, 0: all); returns how many.
 std::size_t export_all(const Loaded& l, std::ostream& out, bool csv, bool vectors, std::size_t limit);
+
+/// Throws Usage if writing the file `output` would destroy `input`: they are the same, or
+/// `output` lies in the directory `input`. `why` is the message.
+void refuse_over(const std::string& input, const std::string& output, const char* why);
+
+/// Writes a text file as save() writes an index: whole, or an existing one stays as it was.
+/// What is there and no file (a pipe, /dev/stdout) is written to directly.
+void write_text(const std::string& path, const std::function<void(std::ostream&)>& write);
 
 std::string with_commas(std::uint64_t n);
 /// The value after the option args[i], which moves on to it; Usage if there is none.

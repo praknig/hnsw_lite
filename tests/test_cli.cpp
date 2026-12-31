@@ -164,6 +164,54 @@ void make_fixtures() {
     }
 }
 
+/// A command never writes over what it reads, under whatever name, nor into a durable directory
+/// it reads (export and --ids did, and the index was gone); a failed one leaves the old file.
+void test_nothing_is_written_over_its_source() {
+    std::string out;
+    const fs::path here = work / "over";
+    fs::create_directories(here);
+    const std::string file = (here / "a.idx").string(), dir = (here / "a.dir").string();
+    fs::copy_file(work / "flat.idx", file);
+    fs::copy(work / "flat.dir", dir);
+    const std::string before = contents(here) + contents(dir);
+    const auto in = [&](const std::string& name) { return "\"" + (here / name).string() + "\""; };
+    std::vector<std::string> commands = {
+        "export " + in("a.idx") + " --output " + in("a.idx"),
+        "export " + in("a.idx") + " --output " + in("a.dir/../a.idx"),
+        "export " + in("a.dir") + " --output " + in("a.dir/DURABLE"),
+        "export " + in("a.dir") + " --output " + in("a.dir/new.jsonl"),
+        "convert " + in("a.idx") + " " + in("b.fvecs") + " --ids " + in("a.idx"),
+        "convert " + in("a.idx") + " " + in("b.fvecs") + " --ids " + in("b.fvecs"),
+        "convert " + in("a.dir") + " " + in("b.fvecs") + " --ids " + in("a.dir/DURABLE"),
+        "convert " + in("a.dir") + " " + in("a.dir/b.idx"),
+        "convert " + in("a.dir") + " " + in("a.dir/DURABLE"),
+        "compact " + in("a.dir") + " " + in("a.dir/b.idx"),
+    };
+#if !defined(_WIN32)  // (there, links need a privilege)
+    fs::create_symlink(file, here / "link");
+    fs::create_hard_link(file, here / "other");
+    commands.push_back("export " + in("a.idx") + " --output " + in("link"));
+    commands.push_back("export " + in("link") + " --output " + in("a.idx"));
+    commands.push_back("export " + in("a.idx") + " --output " + in("other"));
+    commands.push_back("convert " + in("a.idx") + " " + in("b.fvecs") + " --ids " + in("other"));
+#endif
+    for (const std::string& c : commands) check(run(c, out) == 2 && has(out, "inside") + has(out, "is OUTPUT") > 0, "refused: " + c + ": " + out);
+    check(run("export " + in("a.idx") + " --output " + in("a.dir"), out) == 1 && has(out, "not a file"), "nor over a directory: " + out);
+#if !defined(_WIN32)
+    fs::remove(here / "link");
+    fs::remove(here / "other");
+    check(run("export " + in("a.idx") + " --output /dev/null", out) == 0 && fs::is_character_file("/dev/null"), "a device is written to: " + out);
+#endif
+    check(contents(here) + contents(dir) == before, "and nothing changed");
+    // A damaged source: the file that would be replaced stays.
+    std::ofstream(here / "keep.jsonl") << "mine";
+    std::ofstream(here / "bad.idx") << "not an index";
+    check(run("export " + in("bad.idx") + " --output " + in("keep.jsonl"), out) == 1, "a damaged index: " + out);
+    check(run("export " + at("disk.idx") + " --output " + in("keep.jsonl"), out) == 1, "one that has no export: " + out);
+    std::ifstream kept(here / "keep.jsonl");
+    check(std::string((std::istreambuf_iterator<char>(kept)), {}) == "mine", "leaves the old file");
+}
+
 /// convert and compact: every kind to every other, round trips, and what is refused.
 void test_convert() {
     std::string out;
@@ -388,6 +436,7 @@ int main() {
     check(run("export " + at("flat.idx") + " --output " + at("flat.jsonl"), out) == 0 && fs::exists(work / "flat.jsonl") && has(out, "exported 30 rows"),
           "export to a file: " + out);
     check(run("export " + at("disk.idx"), out) == 1, "export refuses a disk index");
+    test_nothing_is_written_over_its_source();
 
     // Edges.
     check(run("export " + at("hnsw.idx") + " --limit 0", out) == 0 && lines(out) == 119, "--limit 0 means all");

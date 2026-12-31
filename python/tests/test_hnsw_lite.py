@@ -1053,3 +1053,177 @@ def test_a_forked_process_uses_its_copy(tmp_path):
     assert os.waitpid(child, 0)[1] == 0
     durable.add(2, vectors[2])
     assert len(index) == 200 and len(durable) == 2
+
+
+# ---------------------------------------------------------------- what is given is of a wrong kind
+
+def test_ids_beyond_64_bits():
+    col = hl.Collection(dim=2, maintenance="manual")
+    idx = hl.HnswIndex(2)
+    for call in (lambda: col.get(2**64), lambda: col.add(2**64, [1, 0]), lambda: col.upsert(2**64, [1, 0]), lambda: col.remove(2**64),
+                 lambda: col.remove([1, 2**64]), lambda: idx.add([2**64], [[1, 0]]), lambda: idx.remove([2**64])):
+        with pytest.raises(ValueError, match="2.64"):
+            call()
+    col.add(2**64 - 1, [1, 0])
+    assert col.get(2**64 - 1)["id"] == 2**64 - 1 and len(col) == 1 and len(idx) == 0
+
+
+def test_schemas_take_the_same_types_everywhere():
+    given = {"i": "int", "f": float, "b": hl.FieldType.BOOL, "k": "str", "K": "Keyword", "s": str, "t": list, "T": "tags", "I": int, "B": bool}
+    want = {"i": "int", "f": "float", "b": "bool", "k": "keyword", "K": "keyword", "s": "keyword", "t": "tags", "T": "tags", "I": "int", "B": "bool"}
+    options = hl.CollectionOptions()
+    options.dim = 2
+    options.set_schema(given, strict=True)
+    made = [hl.HnswIndex(2, schema=given, strict=True), hl.FlatIndex(2, schema=given, strict=True), hl.Collection(dim=2, schema=given, strict=True),
+            hl.Collection(options=options)]
+    for x in made:
+        assert x.schema() == want
+    for make in (lambda s: hl.HnswIndex(2, schema=s), lambda s: hl.FlatIndex(2, schema=s), lambda s: hl.Collection(dim=2, schema=s), options.set_schema):
+        with pytest.raises(ValueError, match="integer"):
+            make({"year": "integer"})
+        for bad in (5, None, dict, [int]):
+            with pytest.raises(TypeError):
+                make({"year": bad})
+
+
+def test_lists_in_filters_hold_one_kind_of_value():
+    idx = hl.HnswIndex(2, "l2")
+    idx.add([1, 2, 3], [[0, 0], [1, 0], [2, 0]], metadata=[{"a": 1.0}, {"a": 2.5}, {"a": 4.0}])
+    for bad in (["x", 1], [1, "x"], [1, None], [[1], [2]], [{}]):
+        with pytest.raises(TypeError):
+            hl.Filter.in_("a", bad)
+        with pytest.raises(TypeError):
+            idx.search([0, 0], 3, filter={"a": bad})
+    assert sorted(idx.search([0, 0], 3, filter=hl.Filter.in_("a", [1, 2.5]))[0].tolist()) == [1, 2]
+
+
+@pytest.mark.parametrize("keys", [False, True])
+def test_upsert_many_wants_one_of_everything_for_each_id(keys):
+    # With expiry times and integer ids, a list too short was an IndexError after some
+    # documents were stored, and one too long was cut.
+    col = hl.Collection(dim=2, metric="l2", maintenance="manual", ttl=True, string_ids=keys)
+    ids = ["a", "b"] if keys else [1, 2]
+    whole = dict(vectors=[[1, 0], [2, 0]], texts=["x", "y"], sparse=None, metadata=[{"n": 1}, {"n": 2}], expires_at=[4e12, None])
+    for name in ("vectors", "texts", "metadata", "expires_at"):
+        for wrong in (whole[name][:1], whole[name] * 2, []):
+            with pytest.raises(ValueError):
+                col.upsert_many(ids, **{**whole, name: wrong})
+            assert len(col) == 0
+    assert col.upsert_many(ids, **whole) == 2
+    assert col.get(ids[0])["expires_at"] == 4 * 10**12 and "expires_at" not in col.get(ids[1])
+    assert col.upsert_many(ids[:1], vectors=[5, 0], expires_at=[4e12]) == 0  # one vector, as a list
+
+
+def test_a_dataframe_with_rows_without_a_vector():
+    col = hl.Collection(dim=2, metric="l2", maintenance="manual", vectors={"title": 2})
+    col.add(1, [1, 0], text="one", metadata={"n": 1})
+    col.add(2, text="two", metadata={"n": 2}, vectors={"title": [0, 1]})
+    col.add(3, [3, 0], metadata={"n": 3})
+    df = col.to_pandas()
+    again = hl.Collection(dim=2, metric="l2", maintenance="manual", vectors={"title": 2})
+    assert again.upsert_dataframe(df, id_column="id", vector_column="vector", vectors_column="vectors", text_column="text") == 3
+    for i in (1, 2, 3):
+        a, b = col.get(i), again.get(i)
+        assert (a["vector"] is None) == (b["vector"] is None) == (i == 2)
+        assert (a["text"] or "", a["metadata"], sorted(a["vectors"])) == (b["text"] or "", b["metadata"], sorted(b["vectors"]))
+    df["vector"] = [None, float("nan"), None]  # none at all
+    assert again.upsert_dataframe(df, id_column="id", vector_column="vector", metadata_columns=["n"]) == 0
+    assert all(again.get(i)["vector"] is None for i in (1, 2, 3))
+    assert again.upsert_dataframe(df[:0], id_column="id", vector_column="vector") == 0
+
+
+def test_a_dataframe_of_hits_has_every_column():
+    col = hl.Collection(dim=2, metric="l2", maintenance="manual", vectors={"title": 2})
+    for i in range(6):
+        col.add(i, [i, 0], text=f"word{i} common", vectors={"title": [0, i]})
+    kwargs = dict(text="common", rerank=lambda query, texts: [float(t[4]) for t in texts], k=3)
+    df = col.search(vectors={"title": [0, 0]}, as_dataframe=True, **kwargs)
+    hits = col.search(vectors={"title": [0, 0]}, **kwargs)
+    assert df["rerank_score"].tolist() == [5, 4, 3] == [h["rerank_score"] for h in hits]
+    assert df["vectors"].tolist() == [h["vectors"] for h in hits] and df["id"].tolist() == [5, 4, 3]
+    assert "rerank_score" not in col.search(text="common", as_dataframe=True).columns
+
+
+def test_recommend_takes_numpy_numbers():
+    col = hl.Collection(dim=2, metric="l2", maintenance="manual")
+    for i in range(6):
+        col.add(i, [i, 0])
+    want = [h["id"] for h in col.recommend([2], k=2)]
+    for examples in ([np.uint64(2)], np.array([2]), np.array([2], dtype=np.uint32), (np.int8(2),)):
+        assert [h["id"] for h in col.recommend(examples, k=np.int64(2))] == want
+    for bad in ([np.int64(-1)], [np.bool_(True)], [2.0], [None]):
+        with pytest.raises(ValueError):
+            col.recommend(bad)
+
+
+def test_wrong_kinds_are_named():
+    col = hl.Collection(dim=2, metric="l2", maintenance="manual")
+    col.add(1, [1, 0], metadata={"n": 1, "t": ["a"]})
+    for bad in ("decay", ["decay"], 3):
+        with pytest.raises(TypeError, match="modifiers: expected a dict"):
+            col.search([1, 0], modifiers=bad)
+    for bad in ({"decay": {"half_life_days": 1}}, {"decay": {"field": "n", "half_life_days": 1, "speed": 2}}):
+        with pytest.raises(ValueError, match="a decay takes field"):
+            col.search([1, 0], modifiers=bad)
+    for bad in ({"$has": 1}, {"$has_any": [1]}, {"$has_all": ["a", 1]}):
+        with pytest.raises(TypeError):
+            col.search([1, 0], filter={"t": bad})
+    for bad in ("n", 5, [("n", 1)]):
+        with pytest.raises(TypeError, match="metadata: expected a dict"):
+            col.set_metadata(1, bad)
+    for bad in (-1, 1.5, True, "3", None):
+        with pytest.raises(ValueError, match="k must be a whole number"):
+            col.recommend([1], k=bad)
+    assert col.recommend([1], k=0) == [] and col.get(1)["metadata"] == {"n": 1, "t": ["a"]}
+
+
+def test_settings_and_state_of_a_collection(tmp_path):
+    col = hl.Collection(path=str(tmp_path / "c"), dim=2, metric="l2", maintenance="manual", ttl=True, ef=77, bm25_avg_doc_length=12.5, durability="buffered")
+    assert (col.options.ef, col.options.bm25.avg_doc_length, col.durable) == (77, 12.5, True)
+    for bad in (0, -1, float("inf"), float("nan")):
+        with pytest.raises(ValueError, match="avg_doc_length"):
+            hl.Collection(dim=2, bm25_avg_doc_length=bad)
+    seen = hl.Metrics()
+    col.observe(seen, name="c")
+    before = col.unsynced_log_bytes()
+    col.add(1, [1, 0], text="one", metadata={"a": np.array(["x", "y"])}, expires_at=4e12)
+    col.add(2, [2, 0])
+    assert col.unsynced_log_bytes() > before
+    df = col.to_pandas()
+    assert str(df["expires_at"].dtype) == "Int64" and df["expires_at"][0] == 4 * 10**12 and pd.isna(df["expires_at"][1])
+    assert list(df["a"][0]) == ["x", "y"]
+    assert "2 documents, dim 2, text True" in repr(col)
+    col.checkpoint()
+    assert col.unsynced_log_bytes() == 0
+    col.search([1, 0], k=1)
+    name = next(line.split("_bucket")[0] for line in seen.prometheus().splitlines() if "search" in line and "seconds_bucket" in line)
+    labels = {"index": "c"}
+    assert np.isnan(seen.quantile(name, 0.5, index="nobody")) and seen.value(name, index="nobody") == 0
+    assert isinstance(seen.quantile(name, 0.5, **labels), float)
+    col.close()
+    assert "closed" in repr(col)
+
+
+def test_adapters_keep_metadata_of_any_kind():
+    """What the LangChain and LlamaIndex stores do with metadata (needs neither of them)."""
+    from hnsw_lite_lib import _rag
+
+    when = datetime.datetime(2026, 1, 2, tzinfo=datetime.timezone.utc)
+    given = {"i": np.int64(3), "f": np.float32(0.5), "b": np.bool_(True), "s": "x", "tags": ["a", "b"], "when": when, "day": datetime.date(2026, 1, 2),
+             "n64": np.datetime64("2026-01-02"), "none": None, "nested": {"a": [1, np.int64(2)], "at": when}, "array": np.array([1.5, 2]), "set": {"b", "a"},
+             "twice": ["a", "a"], "empty": [], "big": 1 << 70, "inf": float("inf"), "": "no name"}
+    schema = {}
+    stored = _rag.split_metadata(given, schema)
+    assert schema == {"i": "int", "f": "float", "b": "bool", "s": "keyword", "tags": "tags", "when": "int", "day": "int", "n64": "int"}
+    assert stored["when"] == stored["day"] == stored["n64"] == 1767312000000
+    back = _rag.join_metadata(stored)
+    assert back == {"i": 3, "f": 0.5, "b": True, "s": "x", "tags": ["a", "b"], "when": "2026-01-02T00:00:00+00:00", "day": "2026-01-02", "n64": "2026-01-02",
+                    "none": None, "nested": {"a": [1, 2], "at": "2026-01-02T00:00:00+00:00"}, "array": [1.5, 2.0], "set": ["a", "b"], "twice": ["a", "a"],
+                    "empty": [], "big": 1 << 70, "inf": float("inf"), "": "no name"}
+    with pytest.warns(UserWarning, match="filters will not see it"):  # another type than the field has: kept, not searched
+        assert _rag.join_metadata(_rag.split_metadata({"i": "three"}, schema)) == {"i": "three"}
+    assert _rag.split_metadata({"f": 2}, schema) == {"f": 2} and _rag.split_metadata(None, schema) == {}
+    for bad, error in (({"x": object()}, TypeError), ({"x": {"y": b"z"}}, TypeError), ({5: 1}, TypeError), ({_rag.EXTRA: 1}, ValueError)):
+        with pytest.raises(error, match="metadata"):
+            _rag.split_metadata(bad, {})
+    assert [_rag.similarity(m, 0.5, 4) for m in (hl.Metric.COSINE, hl.Metric.INNER_PRODUCT, hl.Metric.HAMMING, hl.Metric.L2, hl.Metric.L1)] == [0.5, -0.5, 0.875, 1 / 1.5, 1 / 1.5]

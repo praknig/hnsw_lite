@@ -3,7 +3,7 @@
  * @brief Durable index directories: creating, recovering, checkpointing; see durable.h.
  *
  * The order of steps keeps a directory recoverable whatever moment a crash hits:
- *  - creating: DURABLE (the identity) is written first, atomically; without it a
+ *  - creating: DURABLE (the identity) is written last, atomically; without it a
  *    directory is an unfinished creation and is created again;
  *  - checkpoint: the new log segment exists before the snapshot is written, so a
  *    crash in between leaves the older snapshot and both segments;

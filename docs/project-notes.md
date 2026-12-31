@@ -85,7 +85,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Benchmark results on SIFT1M and GloVe, published on the `benchmarks` branch (`real-datasets/`, from 2026-10-28)
 - [x] Collections: scanning every document, and exporting to a DataFrame (`scan()`, `documents()`, `to_pandas()`)
 - [x] Faceted search: counts by field over the top hits and the whole corpus, filtered counts, numeric ranges
-- [x] A command-line tool: `inspect`, `verify`, `health` and `export` for any file (`health` not for a sparse index)
+- [x] A command-line tool: `inspect`, `verify`, `health` and `export` for any file (`health` not for a sparse index or a collection of text only, `export` not for a disk index)
 - [x] A first release on PyPI (v0.4.0), with a [changelog](../CHANGELOG.md) (from v0.4.1)
 - [x] LangChain and LlamaIndex vector stores
 - [ ] An ann-benchmarks adapter

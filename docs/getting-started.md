@@ -64,16 +64,16 @@ With Visual Studio, programs are placed in `build\Release\`.
 
 ### What a successful run looks like
 
-CTest runs the tests as 86 entries: 82 for `test_comprehensive` (one per group, the heaviest in shards), and one each for the C interface, the command-line tool, the adversarial and the race tests. Each of the 82 runs one group, or one shard of a heavy group, so its log starts with a line such as `16 of 1161 tests selected`: that entry's share, not tests left out. Together the 82 run all 1,161 tests; `test_comprehensive` on its own runs them all in one process.
+CTest runs the tests as 86 entries: 82 for `test_comprehensive` (one per group, the heaviest in shards), and one each for the C interface, the command-line tool, the adversarial and the race tests. Each of the 82 runs one group, or one shard of a heavy group, so its log starts with a line such as `16 of 1197 tests selected`: that entry's share, not tests left out. Together the 82 run all 1,197 tests; `test_comprehensive` on its own runs them all in one process.
 
 ```
-100% tests passed, 0 tests failed out of 84
+100% tests passed, 0 tests failed out of 87
 ```
 
 The same tests can be run directly, which shows each test by name. See [Testing](testing.md) for everything the test runner can do.
 
 ```bash
-./build/test_comprehensive                   # all 1,184 tests
+./build/test_comprehensive                   # all 1,197 tests
 ./build/test_comprehensive --group filter    # one group
 ./build/test_comprehensive --list            # every test name
 ```
@@ -216,5 +216,5 @@ All public names live in the `vecdb` namespace. Include `hnsw_index.h` for `Hnsw
 | `cl` or MSVC not found | Use **Developer PowerShell for VS 2022**, not a plain PowerShell window. |
 | Everything is very slow | You are probably running a Debug build. Rebuild with `-DCMAKE_BUILD_TYPE=Release` (or `--config Release` with Visual Studio). |
 | `std::span` or other C++20 errors in your project | Set `CMAKE_CXX_STANDARD` to 20 in your own `CMakeLists.txt`. |
-| A test reports `SKIP` | Expected in two cases: tests that need another operating system's features (on Windows, one that reads memory through Linux's `/proc`, one that needs POSIX `fork()` and one that replaces a mapped file, so 1,132 passed and 3 skipped; on macOS, the `/proc` one only); and under the sanitizers, the out-of-memory tests, which need a custom memory allocator that the sanitizers replace. |
+| A test reports `SKIP` | Expected in two cases: tests that need another operating system's features (on Windows, one that reads memory through Linux's `/proc`, one that needs POSIX `fork()` and one that replaces a mapped file, so 1,192 passed and 3 skipped, and the two tests of a full disk are not built there; on macOS, the `/proc` one only); and under the sanitizers, the out-of-memory tests, which need a custom memory allocator that the sanitizers replace, the one that needs `fork()` and the one that measures memory. |
 | Your CPU lacks AVX2 or AVX-512 | Nothing to do: a slower version is chosen automatically, with the same results up to the last digits of float distances. The test output's first line shows which one (`kernel: ...`). |

@@ -101,9 +101,9 @@ for (const CollectionHit& h : docs->search(q, 10, so)) { /* h.id, h.score, h.vec
 
   `LowMemory` keeps one byte per dimension and no full vectors (product quantization is not used: without full vectors to re-rank against, its recall measured 0.3 to 0.4). `CollectionOptions::ef` is the default search beam (a runtime setting, not stored; `CollectionSearchOptions::ef` overrides it per search).
 - **Sides:** a dense side (`dim > 0`, an HNSW index), a text side (`text`, BM25), and a learned sparse side (`sparse`, for SPLADE vectors; kept apart from text because their term numbers mean different things). Each document goes into the sides for the parts it has; a document with no parts at all keeps its metadata and is found by filters only. Giving a part the collection does not have is an error.
-- **Changes** (`add`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where`) are all or nothing: everything is checked before anything changes, and if a later side runs out of memory, the earlier ones are restored. `upsert` replaces the whole document: a part left out is removed from its side.
+- **Changes** (`add`, `upsert`, `remove`, `set_metadata`, `set_metadata_where`) are all or nothing: everything is checked before anything changes, and if a later side runs out of memory, the earlier ones are restored. `remove_batch` and `remove_where` are so for each document: if memory runs out midway, the documents removed until then stay removed, the others are untouched, and the error is thrown. `upsert` replaces the whole document: a part left out is removed from its side.
 - **Search** takes any combination of a vector, text and a sparse vector. One part gives that side's ranking; several are fused by Reciprocal Rank Fusion (`rrf_k = 60`) or, with `Fusion::Weighted`, by scores scaled to [0, 1], with a weight per side. Filters and predicates run on the collection's metadata and apply to every side. Each hit tells which sides found it, at what rank and distance or score, and can carry its metadata and text.
-- **Durability:** `Collection::open(dir, options)` creates or recovers a durable directory with one write-ahead log for the whole collection, so text and sparse vectors are as safe as the dense side (see [Durability](#durability) for modes and checkpoints). Reopening requires the same dimension, metric, sides, named vectors, tenant field and text analysis (`stem`, `stop_words`, `unicode`). `ef`, `durability` and `maintenance` come from the options given, `ttl` and `string_ids` can be switched on by them, and the other settings come from the directory. In memory, `save` and `load` write and read one file.
+- **Durability:** `Collection::open(dir, options)` creates or recovers a durable directory with one write-ahead log for the whole collection, so text and sparse vectors are as safe as the dense side (see [Durability](#durability) for modes and checkpoints). Reopening requires the same dimension, metric, sides, named vectors, tenant field and text analysis (`stem`, `stop_words`, `unicode`). `ef`, `durability`, `maintenance` and `hnsw.colocate_links` (which can only be switched on) come from the options given, `ttl` and `string_ids` can be switched on by them, and the other settings come from the directory. In memory, `save` and `load` write and read one file.
 - **Maintenance:** with `options.maintenance.mode = Maintenance::Background`, a background thread does what is due every `interval` (1 s): upkeep of the dense side when it has churned (vectors replaced or removed: a quick reachability check past 5%, upkeep if it finds damage; upkeep regardless past 20%), a rebuild when a compressed side's codec has drifted (checked past 50% churn; rebuilt when its error exceeds 4 times a retrained one's), and, for durable collections, a checkpoint when the log reaches 64 MiB or 100,000 records, or when 10 minutes have passed since the last checkpoint and the log holds any record. It also removes expired documents, and looks after the graphs of named vectors and of every tenant. Each round has a time budget (250 ms), which a rebuild, once started, may exceed; upkeep stops at it after at least one repair, so work left over continues next round. With the default `Maintenance::Manual`, call `maintain(budget)` when convenient: it does the same, only what is due. `last_maintenance()` reports what the last round did and why (in `notes`), `maintenance_status()` the counters it decides from, and `set_maintenance()` changes the policy while running. Maintenance is not logged: the next snapshot keeps its effect. Loading from a file starts with manual maintenance.
 - **Limits:** changes run one at a time; searches run in parallel. A predicate may read the collection (`get`, `contains`, even a nested search) but not change it or any other index. BM25 document weights use `bm25.avg_doc_length` as set at creation: set it near your corpus' mean. `dense_index()`, `text_index()` and `sparse_index()` give read-only access to the sides, for example for `health()`.
 
@@ -319,7 +319,7 @@ EfCurve curve = index.tune_ef(10, my_queries);     // optional: measured ahead, 
 std::cout << "ef " << curve.ef_for(0.95) << " finds 95%\n";
 ```
 
-The first such search measures what each `ef` finds (100 trial queries, each at up to about 20 beam widths, once per `k`, and again when the index has doubled or halved). It makes up queries about as far from the stored vectors as those are from each other. Still give `tune_ef` a few hundred real ones if you can: where yours are unlike the stored vectors, as questions are unlike the passages that answer them, the recall reached is otherwise lower than asked for; and with real ones searches also learn to stop by distance (`EfCurve::ratios`), going on for hard queries and ending early for easy ones, which finds as much in less time. Call it again when the index has doubled or halved: the automatic measurement then replaces yours. 1.0 is an exact scan. Collections take it too (`CollectionSearchOptions::target_recall`).
+The first such search measures what each `ef` finds (100 trial queries, each at up to about 20 beam widths, once per `k`, and again when the index has doubled or halved). It makes up queries about as far from the stored vectors as those are from each other. Still give `tune_ef` a few hundred real ones if you can: where yours are unlike the stored vectors, as questions are unlike the passages that answer them, the recall reached is otherwise lower than asked for; and with real ones searches also learn to stop by distance (`EfCurve::ratios`), going on for hard queries and ending early for easy ones, which finds as much in less time (not with inner product, nor in searches with a filter or predicate, which use the `ef` measured). Call it again when the index has doubled or halved: the automatic measurement then replaces yours. 1.0 is an exact scan. Collections take it too (`CollectionSearchOptions::target_recall`).
 
 ## Updating vectors
 
@@ -511,7 +511,7 @@ auto all2 = flat.search_batch(queries, /*k=*/10, /*threads=*/4);
 
 - Results are identical to separate `search` calls, whatever the thread count.
 - Every query is checked before any work starts; one invalid query rejects the whole batch.
-- An optional `SearchOptions` (filter, predicate) applies to all queries. Of the statistics, only `stopped_early` is filled in for batches.
+- An optional `SearchOptions` (filter, predicate) applies to all queries; `modifiers` and `diversity` are refused (`std::invalid_argument`). Of the statistics, only `stopped_early` is filled in for batches.
 - Thread counts are capped at a sensible maximum (64, or 4 per core on larger machines).
 - Each thread holds a visited list: 1 byte per vector slot up to 262,144 slots, 1 bit beyond (and up to 4 bytes per 64 slots a search touches), so a batch on 64 threads over 1 million vectors uses at most about 16 MB extra while it runs.
 - Keep the thread count the same from call to call: asking for another count rebuilds the thread pool, which costs milliseconds (0, the default, is one per hardware thread). A batch of fewer queries than threads uses one thread per query, so varying the size of such batches does the same.
@@ -530,7 +530,7 @@ auto capped = hnsw.search_range(query, 0.2f, /*max_results=*/100);     // at mos
 - With cosine, rounding can give an exact copy of the query a distance of about 0.0000001 instead of 0, so use a small radius such as `1e-6f`, rather than 0, to find exact copies.
 - Without `max_results`, there is no limit: a large radius can return the whole index.
 - `FlatIndex` is exact. `HnswIndex` is approximate, like its normal search; pass `Strategy::ForceExact` in the options when every vector within the radius must be found.
-- Filters and predicates work here too.
+- Filters and predicates work here too; `among`, `target_recall`, `modifiers` and `diversity` are refused (`std::invalid_argument`).
 
 ## The command-line tool
 
@@ -545,7 +545,7 @@ hnsw-lite compact index.idx smaller.idx          # rebuilt without what was remo
 hnsw-lite convert sift_base.fvecs sift.idx --metric l2 --options '{"M": 24, "quantization": {"codec": "sq8"}}'
 ```
 
-It reads HNSW, flat, sparse, multivector and disk index files, collection files, and durable directories of every kind, and never changes them (except for `compact --in-place`): a durable directory is recovered from a temporary copy. Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error. Exported vectors read back exactly (9 significant digits per float); CSV quotes values with commas, quotes or newlines. In C++, `identify(path)` (`inspect.h`) tells what a file or directory holds from its headers alone. `hnsw-lite serve DATA_DIR` runs the [HTTP server](server.md), which does write to its directory.
+It reads HNSW, flat, sparse, multivector and disk index files, collection files, and durable directories of every kind, and never changes them (except for `compact --in-place`): a durable directory is recovered from a temporary copy, and an output that is the input itself, or a file inside the directory read, is refused. Text output (`--output`, `.jsonl`, `.csv`, `--ids`) replaces a file only once it is complete. Exit status: 0 success, 1 a damaged file or a failed operation, 2 a usage error. Exported vectors read back exactly (9 significant digits per float); CSV quotes values with commas, quotes or newlines. In C++, `identify(path)` (`inspect.h`) tells what a file or directory holds from its headers alone. `hnsw-lite serve DATA_DIR` runs the [HTTP server](server.md), which does write to its directory.
 
 ### Converting
 
@@ -559,12 +559,12 @@ It reads HNSW, flat, sparse, multivector and disk index files, collection files,
 | collections without vectors | collection | | yes | yes |
 | sparse, multivector | the same kind | | yes | yes |
 
-- `--to KIND` says what to make: `hnsw` (the default for vectors files and `.jsonl`; an index or collection keeps its own kind), `flat`, `disk`, `sparse`, `multivector` or `collection`; `--metric` how distances are measured (needed unless INPUT is an index, which knows); `--options` the settings, [as JSON](c-api.md).
+- `--to KIND` says what to make: `hnsw` (the default for vectors files and `.jsonl`; an index or collection keeps its own kind), `flat`, `disk`, `sparse`, `multivector` or `collection`; `--metric` how distances are measured (needed for vectors files and for `.jsonl` with vectors; an index or collection knows its own); `--options` the settings, [as JSON](c-api.md).
 - `--mapped` writes the format that `open_mmap()` uses in place (HNSW, flat); `--durable` makes a durable directory instead of a file (HNSW, flat, collection).
 - Vectors files hold no IDs: they are 0, 1, 2, ... unless `--ids FILE` names a text file with one per line. Converting an index to a vectors file writes that file.
-- `--limit N` takes the first N; `--threads N` builds an HNSW index with that many (0: all). `--options` is refused for disk indexes, and when a collection is made from a collection.
-- An `.fbin` file becomes a disk index without being read into memory.
-- Records, metadata and payload indexes are kept. Settings of the index (M, codec) are kept only when the kind stays the same and none of `--metric`, `--options`, `--limit` and `--durable` is given (then it is copied as it is); otherwise pass them again with `--options`. A collection made from a collection always keeps its settings and keys. An index made from a collection has its vectors and metadata, not its text, keys or payload indexes.
+- `--limit N` takes the first N; `--threads N` builds an HNSW index with that many (0: all). `--options` is refused for disk indexes; `--options` and `--metric` are when a collection is made from a collection.
+- An `.fbin` file becomes a disk index without being read into memory (unless `--limit` is given).
+- Records, metadata and payload indexes are kept (a disk index has no payload indexes). Settings of the index (M, codec) are kept only when the kind stays the same and none of `--metric`, `--options`, `--limit` and `--durable` is given (then it is copied as it is); otherwise pass them again with `--options`. A collection made from a collection always keeps its settings and keys. An index made from a collection has its vectors and metadata, not its text, keys or payload indexes.
 
 In C++: `read_fvecs`, `read_bvecs`, `read_ivecs`, `read_fbin`, `read_vector_file`, `write_fvecs` and `write_ivecs` (`vector_files.h`), which check a file against its size before allocating anything, and `Collection::rebuild()`, which compacts every side of a collection while it is in use.
 
@@ -612,7 +612,7 @@ o.among = std::vector<std::uint64_t>{17, 42, 99, 1003};
 auto ranked = index.search(query, 3, 64, o);  // the 3 closest of those 4
 ```
 
-It works with `HnswIndex` (`search`, `search_batch`) and `SparseIndex`; `search_range`, `FlatIndex` and `DiskIndex` refuse it.
+It works with `HnswIndex` (`search`, `search_batch`), `SparseIndex` and `MultiVectorIndex` (`search`); `search_range`, `FlatIndex` and `DiskIndex` refuse it.
 
 **A C++ trap with functions returning `std::optional`** (`search_by_id`, `get_vector`, `get`): do not loop directly over `*index.search_by_id(...)`. A range-based `for` keeps only its outermost value alive, here a reference into the temporary optional, which is destroyed before the loop body runs (fixed in C++23). Store the result in a variable first, as above.
 
@@ -773,7 +773,7 @@ index->checkpoint();                          // a snapshot; older log segments 
 - **Modes:** every change reaches the operating system at once, so a process crash never loses an acknowledged change. `Buffered` flushes to the disk itself at checkpoints and on close; `Grouped` (the default) also every `group_interval` (10 ms) from a background thread, so a power loss can lose at most that interval; `Synced` flushes before each change is applied. Measured on a virtual disk, 2,000 additions of 64 dimensions: not durable 10,000 per second, `Buffered` 3% slower, `Grouped` 13%, `Synced` 2.4 times slower. On real disks a flush costs 0.1 to several milliseconds, so `Synced` can be 10 to 50 times slower there; run `bench_durability` on your storage.
 - **Checkpoints** start a new log segment and write a snapshot as of that point (searches continue; changes wait while it is written), then delete what the kept snapshots (`keep_snapshots`, 2) no longer need. Call them when the log has grown; recovery replays everything since the last one.
 - **Recovery refuses what a crash cannot cause:** damage before the end of the log, a missing segment, a segment of another index. A record cut short at the very end is a crash and is discarded. If the final logged operation fails on replay, it was in progress at the crash (logged, failed, and stopped before its abort record): it is dropped, and a checkpoint taken.
-- **One process per directory** (a lock file); attaching or detaching another log is refused. If a flush fails, or an abort record cannot be written, changes are refused until the next `checkpoint()`, which writes the true state. In `Synced` mode a change reported as failed because its flush failed may still appear after a crash (its record may have reached the disk anyway), as with any database.
+- **One process per directory** (a lock file); attaching or detaching another log is refused. If a flush fails, or an abort record cannot be written, changes are refused until the next `checkpoint()`, which writes the true state. In `Synced` mode a change reported as failed because its flush failed may still appear after a crash (its record may have reached the disk anyway), as with any database. If the directory is moved, replaced or deleted while the index is open, `checkpoint()` throws `std::runtime_error` and writes nothing there. A directory that lost its `DURABLE` file but holds snapshots or a log is refused with `FormatError`, never started anew.
 
 ## Documents of many vectors (ColBERT)
 
@@ -851,7 +851,7 @@ auto results = index->search(query, 10, DiskSearchParams{100, 4}, options, &stat
 // stats.nodes_read: disk reads for this query
 ```
 
-- **For indexes larger than memory** (DiskANN-style): the graph and the full vectors stay on disk in 4 KB blocks, one read per node; memory holds only compact PQ codes (by default one byte per 2 dimensions, an eighth of the floats), the IDs and the metadata.
+- **For indexes larger than memory** (DiskANN-style): the graph and the full vectors stay on disk in 4 KB blocks, one read per node; memory holds only compact PQ codes (by default one byte per 2 dimensions, an eighth of the floats), the IDs with their order (12 bytes per vector), a checksum per block (4 bytes) and the metadata.
 - **Half-precision vectors** (`params.vectors = DiskVectorFormat::Float16` or `BFloat16`): smaller files (about 29% at 64 dimensions, 45% at 768), so more of the index stays in the page cache. A search reads one 4 KB block per node, so reads drop only for wide vectors: at 1536 dimensions a float32 node spans 2 blocks and a float16 one fits in 1, halving the blocks read (measured: 93.2 to 46.6 per search, same recall). Float16 holds values up to 65504 in magnitude (cosine vectors are normalized, so always fit); bfloat16 has float32's range with less precision.
 - **Searching:** PQ codes rank the candidates; the best unread ones are read from disk, `beam_width` (W) per round, their exact distances computed from the vectors read, their neighbors added; the search ends when the best `L` candidates were all read. Results carry exact distances. Measured on 5,000 vectors of 32 dimensions: `L` 50 read 56 nodes (1.1%) for recall@10 0.98, `L` 100 read 105 for 1.00. Raise `L` for recall, `W` for fewer round trips (W 4 needed 3 times fewer rounds than W 1, for the same reads).
 - **The PQ codes guide which nodes are read**, so they are finer than PQ's general default: with one part per 8 dimensions, recall at `L` 50 fell to 0.71 for the same number of reads. Set `DiskIndexParams::pq_subspaces` to trade memory for fewer wasted reads.
@@ -960,7 +960,7 @@ auto flat = FlatIndex::load("exact.flat");           // the same for FlatIndex
 ```
 
 - **Everything is saved:** vectors, the HNSW graph, removed slots and the order they will be reused in, metadata with its schema and payload indexes, HNSW and planner settings, and the random generator's state. A loaded index continues exactly as if the program had never stopped: adding the same vectors afterwards builds the same graph.
-- **Saving never damages an existing file.** The index is written to a temporary file next to it (`<path>.tmp-` and a unique suffix) and renamed over `path` only when complete, so a crash or a full disk leaves the previous file intact. (Standard C++ cannot force data onto the physical disk, so a power cut immediately after `save` returns could still lose that latest save.)
+- **Saving never damages an existing file.** The index is written to a temporary file next to it (`<path>.tmp-` and a unique suffix) and renamed over `path` only when complete, so a crash or a full disk leaves the previous file intact. A symbolic link is followed: the file it names is replaced, and the link stays. A replaced file keeps its permissions (except on Windows). A path that names something other than a file, such as a directory or a device, is refused with `std::runtime_error`, an empty one with `std::invalid_argument`. (Standard C++ cannot force data onto the physical disk, so a power cut immediately after `save` returns could still lose that latest save.)
 - **Loaded files are checked thoroughly.** Each section carries a checksum, every count is checked before memory is allocated, and every link, level and value is validated. A damaged, truncated or foreign file throws `vecdb::FormatError`; a failed load never produces a half-built index.
 - **Streams work too:** `save(std::ostream&)` and `load(std::istream&)`, for example with `std::stringstream`. A stream given to `load` must be seekable (files and string streams are).
 - A save reads the index, so searches and other saves run alongside it, and changes wait until it finishes. Several threads may save to the **same path** at once: each writes its own temporary file and the last to finish wins, so the file is always complete. (On Windows, two renames over one file at the very same moment can be refused; that save then throws `std::runtime_error` and the file stays complete.)
@@ -984,7 +984,7 @@ By default `open_mmap()` reads the file once, comparing its checksum and checkin
 
 ## Files of vectors
 
-`vector_files.h` reads and writes the formats of public test data (`.fvecs`, `.bvecs`, `.ivecs`, `.fbin`):
+`vector_files.h` reads the formats of public test data (`.fvecs`, `.bvecs`, `.ivecs`, `.fbin`) and writes `.fvecs` and `.ivecs`:
 
 ```cpp
 #include "vector_files.h"
@@ -1022,7 +1022,7 @@ Every index is safe to use from any number of threads at once, with no lock of y
 - **Destroying an index** while another thread still uses it is undefined behavior, as for any C++ object: make sure all searches and changes have returned first.
 - Changes run one at a time. To build an HNSW index faster, use [`add_batch`](#adding-many-vectors-at-once), which links vectors on several threads inside a single change.
 
-After `fork()`, the new process has its own copy of an index held in memory and may use it freely (fork while no other thread uses it). A durable index opened before the fork can be read there, but not changed: its directory belongs to the process that opened it.
+After `fork()`, the new process has its own copy of an index held in memory and may use it freely (fork while no other thread uses it). A durable index opened before the fork can be read there, but not changed: its directory belongs to the process that opened it, and changes and `checkpoint()` throw `std::runtime_error`.
 
 ## Errors and guarantees
 
@@ -1032,7 +1032,7 @@ After `fork()`, the new process has its own copy of an index held in memory and 
 | `std::logic_error` | A change (`add`, `update`, `remove`, `set_metadata`, `compact` and the like) attempted from inside a search on any index, for example from a filter predicate (a change from another thread simply waits); a string-key call on a collection created without `string_ids`; a change to an index opened with `open_mmap()`; `train_codec()` without a codec, or once only codes are kept; `checkpoint()` on an index that is not durable; a second `rebuild()` while one runs |
 | `vecdb::FormatError` (a `std::runtime_error`) | `load` was given a damaged, truncated or unsupported file, or a file of the other index type |
 | `vecdb::Cancelled` (a `std::runtime_error`) | A deadline or cancel flag stopped `add_batch`, `compact`, `reorder`, `rebuild`, `save` or `save_mapped`; the operation is undone |
-| `std::runtime_error` | `save` or `load` could not open or write a file |
+| `std::runtime_error` | `save` or `load` could not open or write a file, or the path to save to is not a file; a durable directory is open already; a durable index is changed in a forked process, or after its log failed (until the next `checkpoint()`); `checkpoint()` when its directory was moved or deleted |
 | `std::bad_alloc` | Out of memory |
 | `std::length_error` | More than about 4 billion vectors in one index |
 

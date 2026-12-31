@@ -256,6 +256,7 @@ Searches wait 5 to 9 times less during collection writes. Additions get it for n
 | Now, 4 threads | 5,833 ms | 23 | 71 ms (a chunk of up to 256) | 1,258 ms |
 
 Searches wait 67 to 1,500 times less. When this was measured, links were applied on one thread (about a fifth of the work here); they are applied on the batch's threads since. A bulk-load mode for batches nobody searches alongside is on the roadmap.
+
 ### Group-by
 
 Filling groups by searching among each group's members, instead of widening the whole search until every group is full (50,000 chunks in documents of 8, a payload index on the document field; one shared virtual core):

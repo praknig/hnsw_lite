@@ -436,7 +436,7 @@ struct ScoreModifiers {
 struct SearchOptions {
     /// IVF (FlatIndex with IvfParams): lists to probe; 0: the index's default.
     std::size_t probes = 0;
-    /// HnswIndex and SparseIndex: search only among these IDs, scored exactly (unknown or
+    /// HnswIndex, SparseIndex and MultiVectorIndex: search only among these IDs, scored exactly (unknown or
     /// removed IDs are ignored; a filter and predicate still apply). Costs work in
     /// proportion to the list, not the index: for a known, small set of candidates.
     /// FlatIndex and DiskIndex refuse it (std::invalid_argument).
