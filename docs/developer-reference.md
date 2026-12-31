@@ -34,6 +34,7 @@ Everything lives in the namespace `vecdb`. Headers are in `include/`; one `#incl
 | Exact answers, small data, or very fast inserts | [`FlatIndex`](#5-flatindex-exact-search-optionally-with-an-inverted-file) |
 | More vectors than fit in memory, built once and searched many times | [`DiskIndex`](#6-diskindex-indexes-larger-than-memory) |
 | Keyword or SPLADE vectors on their own | [`SparseIndex`](#7-sparse-vectors-bm25-and-hybrid-search) |
+| Documents of many vectors each (ColBERT, late interaction) | `MultiVectorIndex` ([user guide](user-guide.md#documents-of-many-vectors-colbert)), or a `multi` [named vector](user-guide.md#named-vectors-collections) of a collection |
 
 ### IDs
 
@@ -199,6 +200,9 @@ Rules, checked **before anything changes** (a violation throws `std::invalid_arg
 - `sparse` must have as many `values` as `indices`, distinct indices, and finite values (see [`SparseVector`](#71-sparsevector)).
 - `metadata` must fit the schema.
 - `vectors` may name only the collection's fields; each value must have exactly the field's `dim` values (a `multi` field: a multiple of it, at least one vector), all finite.
+- A `multi` field takes at most 65,536 vectors per document.
+- With `tenant_field`, `metadata` must hold that field, a non-empty keyword.
+- With `Metric::Hamming`, every value must be 0 or 1.
 - Text with no words (such as `"!!!"`) is accepted and stored, but matches no query.
 
 ### 2.5 Changing documents
@@ -231,7 +235,7 @@ Rules, checked **before anything changes** (a violation throws `std::invalid_arg
 | `std::optional<DocumentRecord> get(std::uint64_t id) const` | The document, or nothing if `id` is not stored. |
 | `CollectionPage scan(const CollectionScanOptions& options = {}) const` | Lists documents **a page at a time, in ascending ID order**, optionally only those matching a filter (see *Reading every document* below). Throws `std::invalid_argument` if `limit` is 0, or for an unknown field under a strict schema. |
 | `std::vector<CollectionGroup> search_groups(const CollectionQuery& query, const GroupBy& group_by, const CollectionSearchOptions& options = {}) const` | **Group-by:** the `groups` best values of `group_by.field` (keyword, integer or boolean), each with its `per_group` best documents, ranked as `search()` ranks them. Documents without the field are in no group. Widens the search 4× at a time until the groups are found (and while that is cheap: up to 4 × groups × per_group), every match was seen, or `max_candidates` (0: all) is reached; a group still short is then filled by a search among its own documents (up to 4,096, through a payload index on the field if there is one; a filtered search beyond). With an exact single-list search, equal to grouping the full ranking; with fusion, a group's documents are ranked within the group. With `max_candidates`, everything comes from the best `max_candidates` documents. Under one read lock. `GroupBy { field, groups = 10, per_group = 3, max_candidates = 0 }`; `CollectionGroup { Value value; std::vector<CollectionHit> hits; }`. Other field types, an empty name, or an unknown field under a strict schema throw `std::invalid_argument`. |
-| `std::vector<CollectionHit> recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options = {}) const` | **Recommendation:** documents like `examples.positive` and unlike `examples.negative` (`Recommend { std::vector<std::uint64_t> positive, negative; }`): a vector search from avg(positive), or 2 avg(positive) - avg(negative), each example normalized first for cosine; computed in double and clamped to float's range. The examples are never returned; options apply as in `search()`. Under one read lock. Throws `std::invalid_argument` without a positive example, for an unknown or expired document, one without a vector, one in both lists, or a collection without vectors. |
+| `std::vector<CollectionHit> recommend(const Recommend& examples, std::size_t k, const CollectionSearchOptions& options = {}) const` | **Recommendation:** documents like `examples.positive` and unlike `examples.negative` (`Recommend { std::vector<std::uint64_t> positive, negative; }`): a vector search from avg(positive), or 2 avg(positive) - avg(negative), each example normalized first for cosine; computed in double and clamped to float's range (with Hamming, each value becomes 1 if above 0.5, else 0). The examples are never returned; options apply as in `search()`. Under one read lock. Throws `std::invalid_argument` without a positive example, for an unknown or expired document, one without a vector, one in both lists, or a collection without vectors. |
 | `std::vector<FacetResult> facets(requests, filter)`, `facets_for(ids, requests)` | Faceted counts, as for `HnswIndex` (see *Faceted search*); expired documents are never counted. |
 | `void create_payload_index(std::string_view field)` | Counts and posting lists for a keyword, boolean or tag field, which make `count_where`, `remove_where`, `set_metadata_where`, `scan`, `facets` and `search_groups` read only the documents that can match. Unlike in an `HnswIndex`, `search()` does not use them: its planner estimates the matches from a sample. Logged for durable collections. |
 | `Schema schema() const`, `std::vector<std::string> payload_indexes() const` | The schema in force (also in `options().schema`, which always reports the current one) and the indexed fields. |
@@ -337,7 +341,7 @@ struct CollectionSearchOptions {
 | `predicate` | Any condition on the ID, for data outside the collection (permissions, say). Both `filter` and `predicate` must pass. It may read the collection (`get`, `contains`, even a nested search) but **must not change** it or any other index (`std::logic_error`). |
 | `fusion` | `Fusion::Rrf` (default): **Reciprocal Rank Fusion**. Each document scores `weight / (rrf_k + rank)` summed over the lists that found it (rank 1 is best). It uses ranks only, so it needs no tuning and is robust when the sides' scores are on different scales. `Fusion::Weighted`: each list's scores are scaled to [0, 1] (best 1, worst 0) and added with the weights; it keeps *how much* better one result is than the next, but is more sensitive to outliers. |
 | `rrf_k` | The RRF constant (60, the value from the original paper). Smaller values favor the top ranks more strongly. Must be finite and non-negative. |
-| `vector_weight`, `text_weight`, `sparse_weight` | How much each side counts in the fusion. 0 ignores a side's ranking (its candidates still appear if another side found them). Finite and non-negative. |
+| `vector_weight`, `text_weight`, `sparse_weight` | How much each side counts in the fusion. 0 ignores a side's ranking, but not its candidates: a document only that side found is still returned, with score 0, after the others. To leave a side out, leave its part out of the query. Finite and non-negative. |
 | `candidates` | How many candidates each side contributes before fusion; 0 means max(4·k, 20). More candidates give fusion more to work with, at the cost of more work per side. A value below `k` also limits how many hits a one-part query returns. |
 | `ef` | Beam width of the dense search and of single named vectors (`multi` fields choose their own). 0 uses `CollectionOptions::ef`, or the library default max(candidates, 64). |
 | `target_recall` | Chooses `ef` for those searches: see [`SearchOptions::target_recall`](#46-searching). |
@@ -391,7 +395,7 @@ struct MaintenancePolicy {
 };
 ```
 
-**Churn** is the number of dense vectors **replaced or removed** since the work last ran, divided by the number of live vectors. Additions are not churn: they do not damage the graph.
+**Churn** is the number of vectors of a graph **replaced or removed** since the work last ran, divided by the vectors it holds. Each graph has its own: the dense side's, each named vector's (a `multi` field counts every vector of a document), and with tenants each tenant's. Additions are not churn: they do not damage the graph.
 
 | Field | What it does |
 |---|---|
@@ -410,10 +414,11 @@ Invalid values (an interval under 1 ms, negative or non-finite thresholds) throw
 
 | Method | What it does |
 |---|---|
-| `MaintenanceReport maintain(std::chrono::milliseconds budget = std::chrono::milliseconds(0))` | Runs **only what is due**, in this order: a health check and upkeep of the dense side (within `budget`; 0 means no limit), a rebuild if the codec drifted, then a checkpoint if the log has grown. With `ttl`, expired documents are removed before the checkpoint. Searches and changes continue during health checks and rebuilds; **upkeep holds the dense side alone**, so vector searches wait for it (at most about `budget`: give one if that matters), and changes wait while a checkpoint is written. Returns what it did. |
+| `MaintenanceReport maintain(std::chrono::milliseconds budget = std::chrono::milliseconds(0))` | Runs **only what is due**, in this order: for each graph (the dense side's, the named vectors', every tenant's) a health check and upkeep (within `budget`; 0 means no limit) and a rebuild if its codec drifted, then a checkpoint if the log has grown. With `ttl`, expired documents are removed before the checkpoint. Searches and changes continue during health checks and rebuilds; **upkeep holds the graph it repairs alone**, so searches of it wait (at most about `budget`: give one if that matters), and changes wait while a checkpoint is written. Returns what it did. |
 | `void set_maintenance(const MaintenancePolicy& policy)` | Changes the policy at any time; starts or stops the background thread as needed. |
 | `std::optional<MaintenanceReport> last_maintenance() const` | The last round's report (manual or background), or nothing if none ran. |
 | `MaintenanceStatus maintenance_status() const` | The counters maintenance decides from, right now. |
+| `RebuildStats rebuild(const RebuildOptions& options = {})` | Builds every graph again from its live vectors (retraining codecs unless `retrain` is false) and drops removed documents from the text and sparse sides. Searches and changes continue meanwhile. Not logged, like `maintain()`: the next snapshot keeps it. |
 
 ```cpp
 struct MaintenanceReport {
@@ -441,7 +446,7 @@ struct MaintenanceStatus {
 **Limitations:**
 - Maintenance is **not logged**: its effect on the graph is kept by the next snapshot (a checkpoint with no change logged since the last snapshot writes none, so `rebuild()` followed at once by `checkpoint()` is not kept). After a crash, a recovered collection has the same documents, but its graph may be as it was before the last maintenance round.
 - In background mode, an error in a round (a full disk during a checkpoint, say) is recorded in that round's report (`error`) and the next round tries again; nothing is thrown to your code.
-- `maintain()` and `set_maintenance()` called from inside a search of the same collection throw `std::logic_error`.
+- `maintain()`, `rebuild()` and `set_maintenance()` called from inside a search of the same collection throw `std::logic_error`.
 - The text and sparse sides need no maintenance: they compact themselves.
 
 ### 2.8a Expiry and string keys
@@ -464,7 +469,8 @@ struct MaintenanceStatus {
 |---|---|
 | `std::uint64_t checkpoint()` | Durable collections: starts a new log segment and writes a snapshot as of that moment (searches continue; changes wait while it is written), then deletes log segments and snapshots no longer needed. Returns the snapshot's sequence number (the last one's, writing nothing, if no change was logged since). Throws `std::logic_error` for an in-memory collection, or from inside a search of the same collection. Background maintenance calls it for you. |
 | `bool durable() const` | Whether the collection was opened with `open()`. |
-| `void save(const std::string& path) const`, `void save(std::ostream& out) const` | Writes the whole collection to one file (for in-memory collections; a durable one saves itself). The file is written to a temporary name and renamed into place, so an existing file is never damaged by a failed save. Throws `std::runtime_error` if it cannot be written. |
+| `std::uint64_t unsynced_log_bytes() const` | Bytes of the log not flushed to disk yet, which a power failure now would lose (0 with `Durability::Synced`, or if not durable). |
+| `void save(const std::string& path) const`, `void save(std::ostream& out) const` | Writes the whole collection to one file (for in-memory collections; a durable one saves itself). The file is written to a temporary name and renamed into place, so an existing file is never damaged by a failed save. Throws `std::runtime_error` if it cannot be written. Through a symbolic link, the file it points to is replaced; the old file's permissions are kept (not on Windows). A path that is there but no regular file is refused (`std::runtime_error`), and so is an empty path or one with a NUL character (`std::invalid_argument`). |
 | `static std::unique_ptr<Collection> load(const std::string& path)`, `load(std::istream& in)` | Reads a file written by `save()`. Throws `FormatError` for a damaged file, a file of another kind (an index file, for example), or content that does not fit together; `std::runtime_error` if it cannot be opened. The loaded collection starts with **manual** maintenance. |
 | `bool replay(std::span<const WalRecord> records)` | Advanced: applies logged records as recovery does. See [Durability](#8-durability-write-ahead-logs-and-snapshots). |
 
@@ -506,7 +512,7 @@ A small map from field names to values, attached to a record.
 
 To build a `Value` directly (rarely needed: `set` and the filter functions build them for you), use `Value::of_int(std::int64_t)`, `Value::of_float(double)`, `Value::of_bool(bool)`, `Value::of_keyword(std::string)`, `Value::of_tags(std::vector<std::string>)`, or `Value::from(x)`, which picks the type from `x`'s C++ type as in the table above. A `Value`'s fields are `type`, `i`, `f`, `b`, `s` and `tags`; only the one matching `type` is meaningful.
 
-**Limitations:** strings are stored once per distinct value per index (repeated keywords cost little), and strings no record uses any more are cleaned up automatically, so a field with ever-new values (session IDs) does not grow memory forever; very large strings and huge tag sets still cost memory like any data. There is no date or geographic type: store dates as integers (for example seconds since 1970) and compare them with ranges.
+**Limitations:** strings are stored once per distinct value per index (repeated keywords cost little), and strings no record uses any more are cleaned up automatically, so a field with ever-new values (session IDs) does not grow memory forever; very large strings and huge tag sets still cost memory like any data. There is no separate date or geographic type: store dates as integers in milliseconds since 1970 ([Dates](#33a-dates)) and compare them with ranges; store coordinates in two numeric fields and filter them with `geo_radius` or `geo_box`.
 
 ### 3.3 `Schema`
 
@@ -584,7 +590,7 @@ An approximate nearest-neighbor index based on HNSW (Hierarchical Navigable Smal
 | `seed` | 42 | Seed of the random level of each node. The same seed and the same operations give the same graph on the same machine (different CPUs' SIMD instructions round distances slightly differently, so graphs may differ across machines). |
 | `repair_on_remove` | `true` | When a vector is removed, its neighbors re-choose their links so the graph stays well connected. Keeps search quality high under heavy churn; costs some time per removal. Turn it off only for bulk deletions you follow with `compact()` or `upkeep()`. |
 | `quantization` | `QuantizationParams{}` | Compression of the stored vectors: see below. |
-| `colocate_links` | `false` | Keep each vector's bottom-level links right after it in memory, so that a search step touches neighboring cache lines. The same results; no difference in speed was measured on our test machine, so measure on yours. Not with a codec. `HnswIndex::colocate_links(on)` changes it later. |
+| `colocate_links` | `false` | Keep each vector's bottom-level links right after it in memory, so that a search step touches neighboring cache lines. The same results; no difference in speed was measured on our test machine, so measure on yours. Not with a codec. Not saved with the index: `HnswIndex::colocate_links(on)` sets it after loading (`std::logic_error` with a codec), and `open_durable` takes it from the parameters you pass. |
 
 Invalid values throw `std::invalid_argument` from the constructor.
 
@@ -665,7 +671,7 @@ Returns up to `k` approximately closest vectors, closest first. **`ef`** is the 
 ```cpp
 struct SearchOptions {
     std::size_t probes = 0;                         // FlatIndex with IVF: lists to probe (0: the index's default)
-    std::optional<std::vector<std::uint64_t>> among; // HnswIndex, SparseIndex: only these IDs, scored exactly
+    std::optional<std::vector<std::uint64_t>> among; // HnswIndex, SparseIndex, MultiVectorIndex: only these IDs, scored exactly
     std::optional<Filter> filter;
     std::function<bool(std::uint64_t)> predicate;
     Strategy strategy = Strategy::Auto;
@@ -680,13 +686,13 @@ struct SearchOptions {
 };
 ```
 
-**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. With those, a search without a filter stops by distance instead of at an `ef` where that was measured to compute less: once everything left to visit is more than `ratio_for(target)` times as far as the best max(k, 10)-th found (`SearchStats::stop_ratio`; its `ef` is then `EfCurve::ceiling`, the widest beam allowed). 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`).
+**`target_recall`** (more than 0, at most 1) replaces `ef` by the smallest one measured to find that share of the true nearest `k` on average. The first search that asks measures it (`EfCurve`, kept per `k`, and again when the index has doubled or halved); `tune_ef(k, queries, TuneOptions)` does so ahead of time, with queries of your own, and returns the curve. With those, a search without a filter stops by distance instead of at an `ef` where that was measured to compute less: once everything left to visit is more than `ratio_for(target)` times as far as the best max(k, 10)-th found (`SearchStats::stop_ratio`; its `ef` is then `EfCurve::ceiling`, the widest beam allowed). 1 is an exact scan. `FlatIndex` is exact without it; with an inverted file it refuses it, as `DiskIndex` does (`std::invalid_argument`). `search_range` refuses it on every index.
 
 **Filters whose matches lie away from the query** are noticed by the planner: when few of the vectors around the query match, compared with the whole index, the search starts among the matches (`PlanReason::Correlated`). `PlannerParams::correlation_below` (0.25; 0 turns it off) and `seeds` (64) set when and from how many.
 
 | Field | What it does |
 |---|---|
-| `among` | `HnswIndex` (`search`, `search_batch`) and `SparseIndex`: search only these IDs, scored exactly, in time proportional to the list (unknown or removed IDs are ignored; a filter and predicate still apply). The sparse index adds each document's products in query order in `float`, so its results are the full search's restricted to the list, bit for bit. `search_range`, `FlatIndex` and `DiskIndex` throw `std::invalid_argument` rather than ignore it. |
+| `among` | `HnswIndex` (`search`, `search_batch`), `SparseIndex` and `MultiVectorIndex` (`search`): search only these IDs, scored exactly, in time proportional to the list (unknown or removed IDs are ignored; a filter and predicate still apply). The sparse index adds each document's products in query order in `float`, so its results are the full search's restricted to the list, bit for bit. `search_range`, `FlatIndex` and `DiskIndex` throw `std::invalid_argument` rather than ignore it. |
 | `filter` | Only vectors whose metadata matches are returned. **You get k results if at least k match** (the search widens as needed). |
 | `predicate` | Any condition on the ID, for data outside the index (permissions, say). With a filter, both must pass (the filter is checked first). Must be safe to call from several threads (batch searches call it concurrently), and must not change any index. |
 | `strategy` | `Auto` (default): the **query planner** chooses. `ForceExact`: scan every matching vector (exact answers). `ForceGraph`: the graph search that scores every vector it visits. `ForceAcorn`: the ACORN graph search (below; without a filter it is the ordinary graph search). |
@@ -833,7 +839,7 @@ Every type of field has values (a document counts once per distinct tag); bounda
 
 | Method | What it does |
 |---|---|
-| `void save(const std::string& path, const OperationOptions& options = {}) const` | Saves everything (vectors, graph, metadata, settings; for the planner's, see [`set_planner_params`](#46-searching)) to one file. Written to a temporary file and renamed into place, so a failure never damages an existing file; concurrent saves to one path each produce a complete file (the last wins). Searches continue meanwhile; changes from other threads wait. Throws `std::runtime_error` if the file cannot be written, `Cancelled` if a deadline or cancellation stops it (no file is left behind). |
+| `void save(const std::string& path, const OperationOptions& options = {}) const` | Saves everything (vectors, graph, metadata, settings; for the planner's, see [`set_planner_params`](#46-searching)) to one file. Written to a temporary file and renamed into place, so a failure never damages an existing file; concurrent saves to one path each produce a complete file (the last wins). Searches continue meanwhile; changes from other threads wait. Throws `std::runtime_error` if the file cannot be written, `Cancelled` if a deadline or cancellation stops it (no file is left behind). Through a symbolic link, the file it points to is replaced; the old file's permissions are kept (not on Windows). A path that is there but no regular file is refused (`std::runtime_error`), and so is an empty path or one with a NUL character (`std::invalid_argument`). |
 | `void save(std::ostream& out, const OperationOptions& options = {}) const` | The same, to a stream. |
 | `void save_mapped(path)`, `save_mapped(std::ostream&)` | Saves a file `open_mmap()` can use in place (format version 4). `load()` reads it too. |
 | `static std::unique_ptr<HnswIndex> open_mmap(path, const LoadOptions& = {})`, `bool is_mapped() const` | Opens such a file without reading it into memory, **read-only** (changes throw `std::logic_error`). By default its checksum and values are checked, reading it once; with `LoadOptions::verify_checksum` off it opens at once and is trusted. A file of `save()` throws `FormatError`. |
@@ -841,6 +847,7 @@ Every type of field has values (a document counts once per distinct tag); bounda
 | `static std::unique_ptr<HnswIndex> open_durable(dir, dim, metric, params = {}, schema = Schema::dynamic(), options = {}, stats = nullptr)` | Opens a **crash-safe** index in a directory: created, or recovered from its snapshot and log (see [Durability](#8-durability-write-ahead-logs-and-snapshots)). When recovering, the kind of index, `dim` and `metric` must match (`std::invalid_argument`); the stored settings apply. One process per directory (`std::runtime_error`). |
 | `std::uint64_t checkpoint()` | Durable indexes: a new log segment and a snapshot (searches continue; changes wait while it is written). Also heals a failed log. Throws `std::logic_error` for a non-durable index. **Call it from time to time** (a `Collection` with maintenance does it for you), or the log grows without limit. |
 | `bool durable() const` | Whether the index was opened with `open_durable`. |
+| `std::uint64_t unsynced_log_bytes() const` | Bytes of the log not flushed to disk yet, which a power failure now would lose (0 with `Durability::Synced`, or if not durable). |
 | `attach_log(WalWriter)`, `detach_log()`, `replay(records)` | Advanced: log a non-durable index's changes yourself. See [8.5](#85-low-level-log-access). |
 
 **Limitations:** files are portable between operating systems and CPUs (little-endian, checksummed). A plain `save()` does not force data onto the physical disk; durable indexes do. Saving takes a read lock for its whole duration, so changes wait for it.
@@ -910,7 +917,7 @@ Note the **argument order differs from `HnswIndex`**: the schema comes third, th
 
 `#include "disk_index.h"`
 
-A DiskANN-style index: the graph and the full vectors stay **on disk**, in 4 KB blocks; memory holds only compact PQ codes (which guide the search), IDs and metadata. A search reads a few dozen blocks from disk. Every block is checksummed and verified when read.
+A DiskANN-style index: the graph and the full vectors stay **on disk**, in 4 KB blocks; memory holds only compact PQ codes (which guide the search), IDs with their order (12 bytes per vector), a 4-byte checksum per block, and metadata. A search reads a few dozen blocks from disk. Every block is checksummed and verified when read.
 
 **It is read-only:** built once, then opened and searched. To change it, build it again.
 
@@ -922,7 +929,7 @@ static void DiskIndex::build(const std::string& path, std::span<const std::uint6
                              std::span<const Metadata> metadata = {}, Schema schema = Schema::dynamic());
 ```
 
-Builds an index over `vectors` (`ids.size() × dim` values) and writes it to `path`, replacing any file there only once complete. **The vectors must fit in memory** while building. `metadata`, if given, has one entry per vector. Throws `std::invalid_argument` for invalid input (sizes, repeated IDs, non-finite values, settings).
+Builds an index over `vectors` (`ids.size() × dim` values) and writes it to `path`, replacing any file there only once complete. At least one vector, and at most 1,048,576 dimensions. **The vectors must fit in memory** while building. `metadata`, if given, has one entry per vector. Throws `std::invalid_argument` for invalid input (sizes, repeated IDs, non-finite values, settings).
 
 ```cpp
 static void DiskIndex::build_from_file(const std::string& path, const std::string& vectors_path, Metric metric,
@@ -936,7 +943,7 @@ Builds from a **vectors file** that need not fit in memory: the `.fbin` layout u
 
 | `DiskIndexParams` field | Default | What it does |
 |---|---|---|
-| `graph.R` | 64 | Most neighbors per node. More: better recall, more disk space and reads. |
+| `graph.R` | 64 | Most neighbors per node (at most 65,536). More: better recall, more disk space and reads. |
 | `graph.L` | 100 | Beam width while building (at least `R`). |
 | `graph.alpha` | 1.2 | Pruning strength (at least 1): higher keeps more long-range links. |
 | `graph.seed` | 1 | Same seed, same graph. |
@@ -972,7 +979,7 @@ std::vector<SearchResult> search(std::span<const float> query, std::size_t k, co
 | `L` | 100 | Candidate list size (at least k is used): higher recall, more reads. |
 | `beam_width` | 4 | Blocks read per round (W): fewer round trips against more reads. |
 
-A search ranks candidates by PQ distance in memory, reads the best unread ones from disk `beam_width` per round, computes their exact distances, and follows their neighbors, until the best `L` candidates have all been read. **Distances in results are exact.** Filters and predicates work: you get k results if k match (the search widens as needed), and a filter (without a predicate) matching at most max(L, k) vectors skips the graph and reads exactly those (an exact answer). Deadlines and cancellation are checked every round. `among` and `target_recall` throw `std::invalid_argument`; `strategy` and `planner` do not apply, and of `options.stats` only `stopped_early` is set (use `DiskSearchStats`). Throws `FormatError` if a block read is damaged.
+A search ranks candidates by PQ distance in memory, reads the best unread ones from disk `beam_width` per round, computes their exact distances, and follows their neighbors, until the best `L` candidates have all been read. **Distances in results are exact.** Filters and predicates work: you get k results if k match (the search widens as needed), and a filter (without a predicate) matching at most max(L, k) vectors skips the graph and reads exactly those (an exact answer). Deadlines and cancellation are checked every round. `among`, `target_recall`, `modifiers` and `diversity` throw `std::invalid_argument`; `strategy`, `planner` and `probes` do not apply. Of `options.stats`, only `nodes_visited` and `stopped_early` are set (`search_batch`: only `stopped_early`); use `DiskSearchStats` for the rest. Throws `FormatError` if a block read is damaged.
 
 `DiskSearchStats` reports `nodes_read`, `blocks_read`, `rounds` and `stopped_early`.
 
@@ -1032,7 +1039,7 @@ An **inverted index**: for each term, the list of documents containing it. Searc
 | `compact()` | Drops removed documents from the lists. Runs automatically once removed entries or slots outnumber live ones and are more than 1,024. |
 | `save(path)`, `save(out)`, `load(path)`, `load(in)` | One file, checksummed. Saving writes the compacted form, so the bytes do not depend on pending removals. |
 
-**Limitations:** queries of more than 12 terms read their posting lists in full, and very common terms (stop words) make long lists: drop them for large text collections. A standalone `SparseIndex` is durable through `SparseIndex::open_durable` (a `Collection` logs its sparse sides in its own log). Term numbers are 32-bit.
+**Limitations:** queries of more than 12 terms read their posting lists in full (unless `strategy` is `ForceGraph`), and very common terms (stop words) make long lists: drop them for large text collections. A standalone `SparseIndex` is durable through `SparseIndex::open_durable` (a `Collection` logs its sparse sides in its own log). Term numbers are 32-bit.
 
 ### 7.3 Searching combined dense and sparse indexes by hand
 
@@ -1152,6 +1159,8 @@ Do not change these files by hand. To back up a durable index, call `checkpoint(
 
 **Limitations:**
 - **One process per directory.** A second open throws `std::runtime_error`.
+- **After `fork()`**, the child can read a durable index opened before it, but changes and checkpoints there throw `std::runtime_error`: the directory belongs to the process that opened it. An index in memory is an independent copy; fork while no other thread uses it.
+- If the directory is moved, replaced or deleted while open, `checkpoint()` throws `std::runtime_error` and writes nothing.
 - A checkpoint holds **changes** (not searches) while its snapshot is written.
 - With `Synced`, a change reported as failed because its flush failed may still appear after a crash: its record may have reached the disk anyway (every database has this ambiguity).
 - If a flush fails, or an abort record cannot be written, changes are refused until the next `checkpoint()`, which writes the true state.
@@ -1162,6 +1171,8 @@ Do not change these files by hand. To back up a durable index, call `checkpoint(
 
 For tools, and for logging a non-durable index yourself. Most applications never need these.
 
+`attach_log` and `detach_log` are on `HnswIndex` and `FlatIndex`; `replay` also on `SparseIndex` and `Collection`.
+
 | API | What it does |
 |---|---|
 | `index.attach_log(WalWriter log)` | Logs every later change of a non-durable index to `log` (refused for durable indexes). The log's next sequence number must be at least 1. |
@@ -1169,7 +1180,7 @@ For tools, and for logging a non-durable index yourself. Most applications never
 | `index.replay(records)` | Applies records in order, skipping aborted ones, as recovery does. No log may be attached (`std::logic_error`). Returns `true` if a failing **final** record was dropped as unfinished; a failure anywhere else throws `FormatError` (the log does not match the index). |
 | `WalWriter::create(path, identity, first_lsn)`, `WalWriter::open(path, identity)` | Create a log segment, or open one for appending (cutting off a torn tail). |
 | `writer.restart(identity)` | Makes a broken writer usable again if its segment holds no records. Throws `std::logic_error` if it holds any, `std::runtime_error` if the disk still fails. |
-| `writer.append(type, payload)`, `writer.sync()` | Append a record (returns its sequence number); force appended records onto the disk. A failed write is cut back; if that or a sync fails, the writer refuses further work (`broken()`). |
+| `writer.append(type, payload)`, `writer.sync()` | Append a record (returns its sequence number); force appended records onto the disk. A failed write is cut back; if that or a sync fails, the writer refuses further work (`broken()`). Type 0 and payloads over 1 GiB throw `std::invalid_argument`. |
 | `wal::read_segment(path)` | Reads a segment: `WalScan { std::uint64_t identity; std::uint64_t first_lsn; std::vector<WalRecord> records; std::uint64_t valid_end; std::uint64_t file_size; }`. `first_lsn` is the segment's first sequence number; `valid_end` is the byte offset just after the last valid record; `torn_tail()` is true when bytes after it were discarded. Each `WalRecord` is `{ std::uint64_t lsn; std::uint8_t type; std::vector<unsigned char> payload; }`. Throws `FormatError` for corruption. |
 | `writer.next_lsn()`, `writer.size()`, `writer.broken()`, `writer.path()` | The sequence number the next record will get; the segment's size in bytes; whether the writer refuses work after a failure; its file. |
 | `wal::sync_path(path)`, `wal::sync_directory(dir)`, `FileLock(path)` | Flush a file; flush a directory's entries (no-op on Windows); hold an exclusive lock on a file. |
@@ -1198,7 +1209,7 @@ HealthReport health(const HealthOptions& options = {}) const;   // HnswIndex, Fl
 `HealthReport` fields, by area:
 
 - **Storage:** `live` vectors, `slots`, `free_slots`.
-- **Graph** (bottom level unless stated): `levels` (nodes per level against the number expected), `mean_degree`, `min_degree`, `underfull` (fewer than M neighbors), `no_incoming` (no live node links to it: fragile), `unreachable` (a search cannot reach it: it can never be found), `links_to_removed` (wasted work for searches), `stale_links`.
+- **Graph** (bottom level unless stated): `levels` (nodes per level against the number expected), `mean_degree`, `min_degree`, `underfull` (fewer than M neighbors; a disk index: than R/2), `no_incoming` (no live node links to it: fragile), `unreachable` (a search cannot reach it: it can never be found), `links_to_removed` (wasted work for searches), `stale_links`.
 - **Compression:** `codec_error` (reconstruction error relative to the vectors' size; 0 is exact), `codec_error_retrained` (the same after retraining: **much lower means the data has drifted, and a rebuild would help**), `clipped` (SQ8: the share of values outside the trained range).
 - **IVF:** `lists`, `lists_trained`, `largest_list`, `empty_lists`, `list_imbalance` (1 is perfectly balanced), `centroid_distance` and `centroid_distance_retrained`.
 - **Quality:** `recall`, the estimated recall@k (none if not requested or codes only).
@@ -1251,7 +1262,7 @@ When a deadline passes or cancellation is requested, the operation is **undone**
 | Exception | Thrown for | State afterwards |
 |---|---|---|
 | `std::invalid_argument` | Invalid input: wrong dimension, NaN or infinity, a duplicate ID, metadata not fitting the schema, invalid settings, a filter on an unknown field (strict schema), a query part for a missing side | Unchanged |
-| `std::logic_error` | Misuse: a change from inside an index operation on the same thread, a second concurrent rebuild, `checkpoint()` on a non-durable index, swapping a durable index's log, training a codes-only codec again, a string-key call on a collection created without `string_ids` | Unchanged |
+| `std::logic_error` | Misuse: a change from inside an index operation on the same thread, a second concurrent rebuild, `checkpoint()` on a non-durable index, swapping a durable index's log, training a codes-only codec again, a string-key call while `string_ids` is off, `Collection::tenant()` without `tenant_field`, a change to an index opened with `open_mmap()` | Unchanged |
 | `std::runtime_error` | The outside world: a file that cannot be opened or written, a directory locked by another process, a broken log refusing changes | Unchanged (the failed change is not made) |
 | `FormatError` (a `std::runtime_error`; `#include "serialize.h"`) | A damaged, truncated or foreign file; a log that does not match its index | Nothing is loaded |
 | `Cancelled` (a `std::runtime_error`) | A deadline or cancellation stopped a long operation | Undone |
@@ -1266,7 +1277,7 @@ Searches stopped by a deadline or cancellation do **not** throw: they return the
 | Area | Limit |
 |---|---|
 | IDs | 64-bit unsigned integers; collections can also take string keys (opt-in `string_ids`), hashed to 64-bit ids with collisions refused |
-| Vectors | Given as `float` (not integers or doubles), finite values only; stored as float32, or with a codec as half precision or compressed codes; one dimension per index, from 1 to 16,777,216 (2²⁴) |
+| Vectors | Given as `float` (not integers or doubles), finite values only; stored as float32, or with a codec as half precision or compressed codes; one dimension per index, from 1 to 16,777,216 (2²⁴; `DiskIndex`: to 1,048,576, 2²⁰) |
 | Memory | In general about 4 × dim + 8 × M + 45 bytes per vector (2 × dim with half precision and codes only), plus metadata. Measured with M 16: 687 bytes at 128 dimensions (448 with float16 or bfloat16, 35% less) and 3,280 at 768 (1,753 with half precision, 47% less). Storage grows in blocks of up to 65,536 rows, but unused rows cost no resident memory |
 | Metrics | L2 (squared), inner product, cosine, L1, Hamming (values 0 and 1); `DiskIndex`: L2 and cosine |
 | Multivectors | At most 65,536 vectors per document |
@@ -1286,7 +1297,7 @@ Searches stopped by a deadline or cancellation do **not** throw: they return the
 
 ## Appendix: complete signatures
 
-Every public type, field and method exactly as declared in the headers: parameter types, names and default values, and every field's type and default. Generated from the compiler's view of the code, so it cannot drift from it; the sections above explain what each one does.
+The public types, fields and methods programs use, exactly as declared in the headers: parameter types, names and default values, and every field's type and default. Types nested in a class, constants and internal building blocks (codecs, stores, kernels) are left out: see the headers. Generated from the compiler's view of the code, so it cannot drift from it. The sections above explain most of them; for `MultiVectorIndex` see the [user guide](user-guide.md#documents-of-many-vectors-colbert), for observers [Observability](observability.md), for `Server` [the server](server.md).
 
 <!-- GENERATED by .github/scripts/gen_signatures.py from the headers: do not edit by hand -->
 

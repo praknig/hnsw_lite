@@ -102,7 +102,7 @@ The SIFT-1M and concurrent-read figures of hnsw-lite are from an index opened wi
 - **Inverted file (IVF, and IVF-PQ):** scan only the lists nearest to a query, with filters and every codec.
 - **Compression (SQ8, binary, PQ, half precision) and Matryoshka truncation:** one byte, four, two or one bits per dimension, one byte per part of the vector (PQ), or two bytes per dimension (float16 and bfloat16, which halve vector memory with almost no recall lost), searched with codes and re-ranked at full precision; or index only the first dimensions of embeddings trained for it; optionally keep only the codes (about a quarter of the memory) (more codecs and index types are [planned](docs/compression-and-index-types-plan.md)).
 - **Faceted search:** counts by field ("120 in English, 40 in French") over everything, a filter's matches or a search's top hits: top values, numeric range buckets, distinct counts. Payload indexes keep posting lists, so selective filters and facets read only matching documents (measured: up to 1,532× faster on 300,000 documents)
-- **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it (`health` needs dense vectors, so not for a sparse index); `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
+- **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it (`health` needs dense vectors, so not for a sparse index or a collection of text only; `export` not for a disk index); `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
 - **The API of 7 Python libraries:** `from hnsw_lite_lib import hnswlib, faiss, annoy, voyager, usearch, chromadb, qdrant` has the core of hnswlib, Faiss, Annoy, Voyager, USearch, local ChromaDB and local Qdrant ([what is covered](#trying-it-on-existing-code)), tested against each library itself
 - **Data in and out:** Arrow and Parquet (streamed), and importers from hnswlib files, FAISS indexes and Chroma collections
 - **Reranking:** a cross-encoder (or any model) re-scores the best candidates
@@ -292,7 +292,7 @@ See [Benchmarks](docs/benchmarks.md#nightly-benchmark) for running it yourself.
 | [API reference](docs/api-reference.md) | Every public class and function |
 | [Performance and tuning](docs/performance.md) | Benchmarks and how to choose settings |
 | [Architecture and design](docs/architecture.md) | How it works inside: memory layout, SIMD kernels, the HNSW graph, filters and the query planner |
-| [Testing](docs/testing.md) | The 1,161 tests, code coverage, continuous integration, and bugs found by testing |
+| [Testing](docs/testing.md) | The 1,197 tests, code coverage, continuous integration, and bugs found by testing |
 | [Project notes](docs/project-notes.md) | Limitations, the roadmap, and references |
 | [Core capabilities plan](docs/core-capabilities-plan.md) and [its test plan](docs/core-capabilities-test-plan.md) | The original designs and test scenarios for deletion, updates, saving and loading, and thread safety (all implemented) |
 | [Hardening and performance plan](docs/hardening-and-performance-plan.md) | Edge cases, optimizations and their order, with the status of each phase |

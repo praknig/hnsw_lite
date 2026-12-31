@@ -59,6 +59,11 @@ hnsw_lite_string_free(result);
 hnsw_lite_collection_free(docs);
 ```
 
+- **More functions** are described in the header: `hnsw_lite_index_open()` (durable),
+  `hnsw_lite_index_save()`, `hnsw_lite_index_save_mapped()` and `hnsw_lite_index_load()`,
+  `hnsw_lite_index_add_batch()` and `hnsw_lite_index_search_batch()`, `hnsw_lite_collection_save()`
+  and `hnsw_lite_collection_load()`, and for [metrics](observability.md)
+  `hnsw_lite_index_observe()`, `hnsw_lite_collection_observe()` and `hnsw_lite_metrics()`.
 - **Errors.** Every function that can fail returns a status, `HNSW_LITE_OK` being 0. The
   others are `INVALID_ARGUMENT`, `NOT_POSSIBLE` (not in this state), `BAD_FILE`, `FAILED`
   (files, disk space) and `OUT_OF_MEMORY`; `hnsw_lite_last_error()` says exactly what was
@@ -129,8 +134,8 @@ Of a **collection**:
 
 A durable collection keeps its settings. When it is opened again, `dim`, `metric`, `text`,
 `sparse`, `vectors`, `tenant_field` and the text analysis of `bm25` must be the same; `hnsw`,
-`schema` and the rest come from the directory, whatever is given; `ef`, `maintenance` and
-`durability` are not stored: give them each time. `string_ids` and `ttl` can be switched on
+`schema` and the rest come from the directory, whatever is given; `ef`, `maintenance`,
+`durability` and `colocate_links` in `hnsw` are not stored: give them each time. `string_ids` and `ttl` can be switched on
 this way, but not off.
 
 ## Documents

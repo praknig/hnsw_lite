@@ -129,7 +129,7 @@ Not copyable, movable. Frees its memory in the destructor.
 
 | Name | Description |
 |---|---|
-| `SearchResult { id, distance, score }` | One result for the user: their 64-bit ID, the distance, and with `SearchOptions::modifiers` the modified relevance (higher is better; otherwise 0) |
+| `SearchResult { id, distance, score }` | One result for the user: their 64-bit ID, the distance, and with `SearchOptions::modifiers` or `diversity` the (modified) relevance (higher is better; otherwise 0) |
 | `Candidate { distance, id }` | Internal result with a `NodeId`; ordered by distance, then id |
 | `TopK(k)` | Keeps the k closest candidates (reserves memory for at most 1024 up front, so any k is safe) |
 | `TopK::push(c)` | Adds `c` if there is room or it beats the worst kept; returns whether it was kept |
@@ -219,7 +219,7 @@ Not copyable, movable. Frees its memory in the destructor.
 | `SearchOptions { probes, among, filter, predicate, strategy, planner, stats, range_expand_outside, deadline, cancel, target_recall, modifiers, diversity }` | Optional settings for one search (those not described here are in the sections below) |
 | `Strategy { Auto, ForceExact, ForceGraph, ForceAcorn }` | How a filtered search runs |
 | `PlannerParams { max_exact_matches = 2000, max_exact_fraction = 0.01, sample_size = 256, max_ef_multiplier = 32, acorn_below = 0.2, acorn_ef_multiplier = 4, fallback_factor = 1, correlation_below = 0.25, seeds = 64 }` | Planner settings (`fallback_factor`: a graph or ACORN search past that many times the estimated matches in distances scans them exactly instead, `PlanReason::ExactFallback`; `correlation_below`, `seeds`: where matches are scarce around the query, start among them, `PlanReason::Correlated`); `Strategy` is `Auto`, `ForceExact`, `ForceGraph` or `ForceAcorn` |
-| `SearchStats` | Strategy, reason, selectivity, estimated matches (`exact_count`: counted, not sampled), `ef`, nodes visited, distances computed, `stopped_early` |
+| `SearchStats` | Strategy, reason, selectivity, estimated matches (`exact_count`: counted, not sampled), `ef` (with `stop_ratio`: the widest allowed), `stop_ratio` (with `target_recall`: the ratio at which the search stopped by distance; 0: it did not), nodes visited, distances computed, `stopped_early` |
 | `Eligibility { ids, filter, predicate, exclude, rows, filter_bits, filter_matches, include_pending }` | Which slots a search may return: not removed, not pending (unless `include_pending`, for linking only), not `exclude` (an update's old version), matching the filter and predicate; `rows` restricts it to `SearchOptions::among` |
 
 ## New index methods (`FlatIndex` and `HnswIndex`)
@@ -254,7 +254,7 @@ Not copyable, movable. Frees its memory in the destructor.
 
 | Name | Description |
 |---|---|
-| `index.save(path)` | Writes the whole index to `path`, through a temporary file of its own (`<path>.tmp-` and a unique suffix) and a rename, so an existing file is never damaged and simultaneous saves to one path each produce a complete file. Throws `std::runtime_error` if the file cannot be written |
+| `index.save(path)` | Writes the whole index to `path`, through a temporary file of its own (`<path>.tmp-` and a unique suffix) and a rename, so an existing file is never damaged and simultaneous saves to one path each produce a complete file. Symbolic links are followed, and a replaced file keeps its permissions (except on Windows). Throws `std::runtime_error` if the file cannot be written or `path` names something other than a file, `std::invalid_argument` if it is empty |
 | `index.save(std::ostream&)` | Writes to a stream |
 | `HnswIndex::load(path)`, `FlatIndex::load(path)` | Return a `std::unique_ptr` to the loaded index. Throw `FormatError` for a damaged, truncated, unsupported or wrong-kind file, and `std::runtime_error` if the file cannot be opened |
 | `HnswIndex::load(std::istream&)`, `FlatIndex::load(std::istream&)` | The same from a seekable stream |
@@ -288,6 +288,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `SQ8Codec` | 8-bit scalar quantization: one byte per dimension; `minimum()`, `step()`, `set_range()` |
 | `BinaryCodec` | Binary quantization: one bit per dimension, with a learned threshold and spread per dimension |
 | `PQCodec(dim, metric, parts = 0)` | Product quantization: one byte per part, 256 centroids per part learned by k-means; `parts()`, `centroids()` |
+| `HalfCodec`, `RaBitQCodec`, `PQ4Codec` | float16 and bfloat16; RaBitQ of 1, 2 and 4 bits; product quantization with 16 centroids per part |
 | `CodecKind`, `make_codec(kind, dim, metric, pq_subspaces = 0)` | Codec kinds (`None`, `SQ8`, `Binary`, `PQ`, `F16`, `BF16`, `RaBitQ`, `RaBitQ2`, `RaBitQ4`, `PQ4`) and a factory |
 | `get_code_kernels()`, `get_code_kernels(isa)`, `CodeKernels` | The SIMD kernels behind code distances (`sq8_l2`, `sq8_dot`, `sq8_dot_i8`, `bits_sum`, and those for float16, bfloat16, 2- and 4-bit RaBitQ and PQ4): the fastest for this CPU, or one instruction set (for tests and benchmarks) |
 | `QuantizationParams` | `codec` (`None`, `SQ8`, `Binary`, `PQ`, `F16`, `BF16`, `RaBitQ`, `RaBitQ2`, `RaBitQ4`, `PQ4`), `train_after` (default 1,000; 0: only explicit), `rerank` (default on), `rerank_factor` (default 4), `truncate_to` (Matryoshka truncation; 0: off), `keep_full_vectors` (default on; off drops the copy of each vector as given), `pq_subspaces` (PQ parts; 0: one per 8 dimensions, for `PQ4` one per 2), `originals` (what is kept of each vector as given: `Exact`, `F16` or `None`); in `HnswParams::quantization`, and the fourth `FlatIndex` constructor argument (after the schema) |
@@ -317,6 +318,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `DiskOpenOptions` | `io_threads` (read each round's nodes concurrently; 0: one after another), `simulated_latency` (delays every read, for tests and benchmarks) |
 | `search(query, k, DiskSearchParams{L, beam_width}, options, &stats)` | Searches from disk; filters, predicates, deadlines; exact distances |
 | `search_batch`, `search_by_id`, `contains`, `get_vector`, `get`, `scan` | As for the in-memory indexes, except that vectors read back are the stored ones: normalized for cosine, and rounded with float16 or bfloat16 storage |
+| `verify()` | Reads and checks every node, which `open()` leaves to the searches; throws `FormatError` if one is damaged |
 | `read_node(node)`, `blocks_read()`, `medoid()`, `codec()`, `metadata()` | Inspection: one node as stored, blocks read since opening, the entry point, the PQ codec, the metadata |
 | `DiskIndexParams` | `graph` (`VamanaParams`), `pq_subspaces` (0: one part per 2 dimensions) |
 | `DiskIndexParams::vectors`, `DiskVectorFormat`, `DiskIndex::vector_format()` | Node vectors as `Float32`, `Float16` or `BFloat16` (format version 2): smaller files; half the reads for wide vectors |
@@ -402,7 +404,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `recommend(Recommend{positive, negative}, k, options)` → `std::vector<CollectionHit>` | Documents like some examples and unlike others, by their vectors |
 | `facets`, `facets_for`, `create_payload_index`, `payload_indexes()`, `schema()`, `options()`, `unsynced_log_bytes()` | As for the indexes; `options()` is a copy of the settings |
 | `checkpoint()`, `durable()`, `save`, `load`, `replay` | Durability and files |
-| `dense_index()`, `text_index()`, `sparse_index()` | Read-only access to the sides (null if absent) |
+| `dense_index()`, `text_index()`, `sparse_index()` | Read-only access to the sides (null if absent); with tenants, `dense_index(tenant)` and the like |
 | `CollectionOptions` | `dim` (0: no dense side), `metric` (cosine), `hnsw`, `schema`, `text` (true), `bm25`, `sparse` (false), `store_text` (true), `durability`, `maintenance`, `ef` (default search beam; 0: max(candidates, 64)) |
 | `CollectionOptions::preset(dim, preset, expected_size)`, `Preset` | Ready-made settings: `Balanced`, `HighRecall`, `LowMemory` (see the user guide) |
 | `Document` | `vector`, `vectors`, `text`, `sparse`, `metadata`, `expires_at`, each optional |
@@ -439,6 +441,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `HnswIndex`, `FlatIndex`: `save_mapped(path)`, `open_mmap(path, LoadOptions)`, `is_mapped()` | Files used in place, read-only |
 | `LoadOptions { verify_checksum }` | For `load()` and `open_mmap()` |
 | `SearchOptions::target_recall`; `HnswIndex::tune_ef(k, queries, TuneOptions)` → `EfCurve { k, vectors, queries, exact_truth, points, ratios, ceiling, ef_for(target), ratio_for(target) }` | Asking for a recall instead of an `ef` |
+| `TuneOptions { sample = 100, seed = 1, max_exact_distances = 20,000,000 }` | Queries made up when none are given; the largest exact comparison, beyond which a very wide beam stands in |
 | `HnswIndex::colocate_links(on)` | Links beside vectors in memory |
 
 ## Observability (`observe.h`)

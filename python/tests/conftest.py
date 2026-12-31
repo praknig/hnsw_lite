@@ -4,6 +4,10 @@ import os
 
 import pytest
 
+# ChromaDB sends nothing home from here; and its in-memory clients of one process must agree on
+# this (tests that set it and tests that did not failed when run together).
+os.environ.setdefault("ANONYMIZED_TELEMETRY", "False")
+
 
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):

@@ -282,22 +282,27 @@ Rows rows_of(const Loaded& l, std::size_t limit, std::size_t& left_out) {
     return rows;
 }
 
-void write_ids(const std::string& path, const std::vector<std::uint64_t>& ids) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
-    for (const std::uint64_t id : ids) out << id << '\n';
-    out.flush();
-    if (!out) throw std::runtime_error("cannot write " + path);
+}  // namespace
+
+void refuse_over(const std::string& input, const std::string& output, const char* why) {
+    std::error_code ignored;
+    const fs::path in = fs::weakly_canonical(input, ignored), out = fs::weakly_canonical(output, ignored);
+    bool over = in == out || fs::equivalent(input, output, ignored);  // (the second: other names of one file)
+    if (fs::is_directory(input, ignored))
+        for (fs::path p = out; !over && p != p.parent_path(); p = p.parent_path()) over = p == in;
+    if (over) throw Usage(why);
 }
 
-void write_text(const std::string& path, const std::function<void(std::ostream&)>& f) {
-    std::ofstream out(path, std::ios::binary | std::ios::trunc);
+void write_text(const std::string& path, const std::function<void(std::ostream&)>& write) {
+    std::error_code ignored;
+    const fs::file_status there = fs::status(path, ignored);
+    if (!fs::exists(there) || fs::is_regular_file(there) || fs::is_directory(there)) return format::save_to_file(path, write);
+    std::ofstream out(path, std::ios::binary);
     if (!out) throw std::runtime_error("cannot write " + path);
-    f(out);
+    write(out);
     out.flush();
     if (!out) throw std::runtime_error("writing " + path + " failed");
 }
-
-}  // namespace
 
 int cmd_convert(const std::vector<std::string>& args) {
     std::vector<std::string> paths;
@@ -324,7 +329,11 @@ int cmd_convert(const std::vector<std::string>& args) {
     static const std::set<std::string> kinds{"hnsw", "flat", "disk", "sparse", "multivector", "collection"};
     if (!t.to.empty() && !kinds.count(t.to)) throw Usage("--to must be hnsw, flat, disk, sparse, multivector or collection");
     if (!fs::exists(input)) throw std::runtime_error(input + ": no such file or directory");
-    if (fs::exists(t.output) && fs::equivalent(input, t.output)) throw Usage("INPUT and OUTPUT are the same");
+    refuse_over(input, t.output, "INPUT and OUTPUT are the same, or OUTPUT is inside INPUT");
+    if (!ids_file.empty()) {
+        refuse_over(input, ids_file, "the file of --ids is INPUT, or inside it");
+        refuse_over(ids_file, t.output, "the file of --ids is OUTPUT");
+    }
     if (t.durable && fs::exists(t.output) && !(fs::is_directory(t.output) && fs::is_empty(t.output))) throw std::runtime_error(t.output + " exists already: --durable makes a new directory");
     try {
         if (t.metric) (void)metric_of(t, {});
@@ -463,7 +472,10 @@ int cmd_convert(const std::vector<std::string>& args) {
     if (to_vectors) {
         if (n == 0) throw std::runtime_error("nothing to convert: no vectors");
         into == ".fvecs" ? write_fvecs(t.output, rows.values, rows.dim) : write_vectors_file(t.output, rows.values, rows.dim);
-        if (!ids_file.empty()) write_ids(ids_file, rows.ids);
+        if (!ids_file.empty())
+            write_text(ids_file, [&](std::ostream& out) {
+                for (const std::uint64_t id : rows.ids) out << id << '\n';
+            });
         else if (rows.ids.back() != n - 1) std::fprintf(stderr, "hnsw-lite: %s holds no IDs, and these are not 0 to %zu: --ids FILE writes them\n", into.c_str(), n - 1);
         return finish();
     }
@@ -495,7 +507,7 @@ int cmd_compact(const std::vector<std::string>& args) {
     if (paths.size() != (in_place ? 1u : 2u)) throw Usage("compact needs a PATH, and an OUTPUT or --in-place");
     const std::string &path = paths[0], &output = paths.back();
     if (!fs::exists(path)) throw std::runtime_error(path + ": no such file or directory");
-    if (!in_place && fs::exists(output) && fs::equivalent(path, output)) throw Usage("OUTPUT is PATH: use --in-place");
+    if (!in_place) refuse_over(path, output, "OUTPUT is PATH, or inside it: use --in-place");
     if (!in_place && fs::is_directory(output)) throw std::runtime_error(output + " is a directory: OUTPUT is a file");
     const std::uint64_t before = bytes_at(path);
     std::size_t kept = 0;

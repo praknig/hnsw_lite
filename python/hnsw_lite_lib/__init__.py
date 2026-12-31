@@ -85,7 +85,11 @@ def _choose(value, table: Mapping, what: str):
 def _schema(schema: Optional[Mapping[str, Any]]):
     if schema is None:
         return None
-    return {name: (_FIELD_TYPES[t] if not isinstance(t, FieldType) else t) for name, t in schema.items()}
+    out = {name: _choose(t, _FIELD_TYPES, "field type") if isinstance(t, str) else _FIELD_TYPES.get(t, t) for name, t in schema.items()}
+    for name, t in out.items():
+        if not isinstance(t, FieldType):
+            raise TypeError(f"schema[{name!r}]: expected a FieldType, its name, or int, float, bool, str or list")
+    return out
 
 
 def to_ms(value) -> int:
@@ -701,6 +705,11 @@ class _Documents:
         if expires is not None:  # expiry times with numeric ids: one document at a time
             texts = list(texts) if texts is not None else None
             sparse = list(sparse) if sparse is not None else None
+            if vectors is not None and vectors.ndim == 1:
+                vectors = vectors.reshape(1, -1)
+            for what, given in (("vectors", vectors), ("texts", texts), ("sparse vectors", sparse), ("metadata", metadata), ("expiry times", expires)):
+                if given is not None and len(given) != len(ids):
+                    raise ValueError(f"upsert_many: {len(given)} {what} for {len(ids)} ids")
             added = 0
             for i, id in enumerate(_ids(ids)):
                 added += self._core.upsert(int(id), None if vectors is None else vectors[i], None if texts is None else texts[i],
@@ -721,7 +730,7 @@ class _Documents:
         ids = df[id_column].to_numpy() if id_column is not None else df.index.to_numpy()
         used = {c for c in (id_column, vector_column, vectors_column, text_column, sparse_column, expires_column) if c is not None}
         cols = list(metadata_columns) if metadata_columns is not None else [c for c in df.columns if c not in used]
-        vectors = np.stack([np.asarray(v, dtype=np.float32) for v in df[vector_column]]) if vector_column is not None and len(df) else None
+        vectors = [None if _missing(v) else np.asarray(v, dtype=np.float32) for v in df[vector_column]] if vector_column is not None else None
         texts = [None if _missing(t) else str(t) for t in df[text_column]] if text_column is not None else None
         sparse = list(df[sparse_column]) if sparse_column is not None else None
         metadata = df[cols].to_dict("records") if cols else None
@@ -732,7 +741,21 @@ class _Documents:
         if vectors_column is not None:
             rows = [v if isinstance(v, Mapping) else {} for v in df[vectors_column]]
             named = {f.name: [r.get(f.name) for r in rows] for f in self._fields()}
-        return self.upsert_many(ids, vectors, texts, sparse, metadata, expires, named)
+        return self._upsert_rows(ids, vectors, texts, sparse, metadata, expires, named)
+
+    def _upsert_rows(self, ids, vectors, texts, sparse, metadata, expires, named) -> int:
+        """upsert_many() with None for the vector of a row that has none: those with one
+        together, then the others."""
+        if vectors is None or not len(ids):
+            return self.upsert_many(ids, None, texts, sparse, metadata, expires, named)
+        added = 0
+        for want in (True, False):
+            rows = [i for i, v in enumerate(vectors) if (v is not None) == want]
+            if rows:
+                sub = lambda xs: None if xs is None else [xs[i] for i in rows]
+                added += self.upsert_many(sub(ids), np.stack(sub(vectors)) if want else None, sub(texts), sub(sparse), sub(metadata),
+                                          sub(expires), None if named is None else {n: sub(v) for n, v in named.items()})
+        return added
 
     def remove(self, ids) -> int:
         """Removes one id (or string key) or many; returns how many were stored."""
@@ -907,21 +930,13 @@ class _Documents:
         metadata = [{rename[c]: columns[c][i] for c in metadata_columns if columns[c][i] is not None} for i in range(n)] if metadata_columns else None
         if sparse is not None:
             sparse = [None if s is None else dict(zip(s["indices"], s["values"])) for s in sparse]  # {index: weight}, as documents() gives
-        vectors, has_vector = None, [False] * n
+        vectors = None
         if vector_column:
             col = data.column(vector_column).combine_chunks()
-            has_vector = [v is not None for v in col.to_pylist()] if col.null_count else [True] * n
-            vectors = [None if not has_vector[i] else np.asarray(col[i].values, dtype=np.float32) for i in range(n)]
-        added = 0
-        for want in (True, False):  # rows with a vector together, then those without
-            rows = [i for i in range(n) if has_vector[i] == want]
-            if not rows:
-                continue
-            sub = lambda xs: None if xs is None else [xs[i] for i in rows]
-            columns_of = None if named is None else {f.name: [named[i].get(f.name) for i in rows] for f in options.vectors}
-            added += self.upsert_many([ids[i] for i in rows], np.stack([vectors[i] for i in rows]) if want else None, sub(texts),
-                                      sub(sparse), sub(metadata), sub(expires), columns_of)
-        return added
+            vectors = [np.asarray(v.values, dtype=np.float32) if v.is_valid else None for v in col]
+        if named is not None:
+            named = {f.name: [v.get(f.name) for v in named] for f in options.vectors}
+        return self._upsert_rows(ids, vectors, texts, sparse, metadata, expires, named)
 
     def upsert_parquet(self, path, *, batch: int = 10000, **columns) -> int:
         """Upserts a Parquet file batch by batch (bounded memory); columns as upsert_arrow."""
@@ -1038,7 +1053,7 @@ class _Documents:
                 raise ValueError("search: rerank needs the query as text: pass text=, or rerank_query= for a vector-only search")
             if not (callable(rerank) or callable(getattr(rerank, "predict", None))):
                 raise ValueError("search: rerank must be f(query, texts) -> scores, or have predict(pairs)")
-            if not isinstance(rerank_candidates, int) or isinstance(rerank_candidates, bool) or rerank_candidates < 0:
+            if not isinstance(rerank_candidates, (int, np.integer)) or isinstance(rerank_candidates, bool) or rerank_candidates < 0:
                 raise ValueError("search: rerank_candidates must be a whole number >= 0")
             fetch = rerank_candidates or 4 * k
             if fetch < k:
@@ -1096,13 +1111,13 @@ class _Documents:
                 raise ValueError(f"recommend: {name} must be a list of IDs or keys")
             items = list(items)
             for x in items:
-                if isinstance(x, bool) or not (isinstance(x, str) or (isinstance(x, int) and x >= 0)):
+                if isinstance(x, bool) or not (isinstance(x, str) or (isinstance(x, (int, np.integer)) and x >= 0)):
                     raise ValueError(f"recommend: each {name} example must be an ID (int >= 0) or a key (str)")
-            return items
+            return [x if isinstance(x, str) else int(x) for x in items]
         pos, neg = examples(positive, "positive"), examples(negative, "negative")
         if not pos:
             raise ValueError("recommend: give at least one positive example")
-        if not isinstance(k, int) or isinstance(k, bool) or k < 0:
+        if not isinstance(k, (int, np.integer)) or isinstance(k, bool) or k < 0:
             raise ValueError("recommend: k must be a whole number >= 0")
         hits, stopped = self._core._search(None, None, None, k, as_filter(filter), _choose("rrf", _FUSION, "fusion"), 60.0,
                                            1.0, 1.0, 1.0, 0, ef, with_metadata, with_text, timeout, None, None, None, (pos, neg),
@@ -1385,7 +1400,7 @@ def _hits_dataframe(hits: list):
     except ImportError as e:  # pragma: no cover - depends on the environment
         raise ImportError("as_dataframe=True needs pandas: pip install pandas") from e
     base = [{k: v for k, v in h.items() if k != "metadata"} for h in hits]
-    extra = [c for c in ("key", "base_score", "text") if hits and c in hits[0]]
+    extra = [c for c in ("key", "base_score", "rerank_score", "vectors", "text") if any(c in h for h in hits)]
     df = pd.DataFrame(base, columns=["id", "score", "vector_rank", "text_rank", "sparse_rank", "vector_distance", "text_score",
                                      "sparse_score"] + extra)
     for col in ("vector_rank", "text_rank", "sparse_rank"):  # integers with missing values

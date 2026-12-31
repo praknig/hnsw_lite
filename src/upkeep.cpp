@@ -83,7 +83,7 @@ UpkeepStats HnswIndex::upkeep_unlocked(const UpkeepOptions& upkeep_options, cons
     //    live vectors only) gets an incoming link from a nearby reachable vector,
     //    found by searching for it: preferably into a free slot, otherwise in place
     //    of a link whose target keeps another incoming link from a reachable
-    //    vector. Repeated until all are reachable (at most 16 rounds).
+    //    vector. Repeated until all are reachable or a round changes nothing.
     auto walk = [&](std::vector<bool>& reached) {
         reached.assign(n, false);
         std::vector<NodeId> stack{entry_};

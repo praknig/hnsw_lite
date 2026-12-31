@@ -151,7 +151,7 @@ constexpr const char* kUsage =
     "  hnsw-lite inspect PATH        what it holds: kind, size, settings, metadata fields\n"
     "  hnsw-lite verify PATH         load it with every check (a directory: recover it); exit 1 if damaged\n"
     "  hnsw-lite health PATH [--recall-sample N]\n"
-    "                                the graph's health (HNSW indexes, collections with vectors), flat and disk indexes\n"
+    "                                the health of HNSW, flat, multivector and disk indexes, and of collections with vectors\n"
     "  hnsw-lite export PATH [--format jsonl|csv] [--output FILE] [--no-vectors] [--limit N]\n"
     "                                every record or document, as JSON Lines (default) or CSV\n"
     "\n"
@@ -515,17 +515,14 @@ int cmd_health(const std::string& path, std::size_t recall_sample) {
 
 int cmd_export(const std::string& path, const std::string& format, const std::string& output, bool vectors, std::size_t limit) {
     if (format != "jsonl" && format != "csv") throw Usage("--format must be jsonl or csv");
+    if (!output.empty()) refuse_over(path, output, "--output is PATH, or inside it");
     const Loaded l = load(path);
     std::size_t n = 0;
     if (output.empty()) {
         n = export_all(l, std::cout, format == "csv", vectors, limit);
         std::cout.flush();
     } else {
-        std::ofstream out(output, std::ios::binary | std::ios::trunc);
-        if (!out) throw std::runtime_error("cannot write " + output);
-        n = export_all(l, out, format == "csv", vectors, limit);
-        out.flush();
-        if (!out) throw std::runtime_error("writing " + output + " failed");
+        write_text(output, [&](std::ostream& out) { n = export_all(l, out, format == "csv", vectors, limit); });
         std::fprintf(stderr, "exported %s rows to %s\n", with_commas(n).c_str(), output.c_str());
     }
     return 0;

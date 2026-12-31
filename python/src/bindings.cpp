@@ -19,6 +19,7 @@
 #include <pybind11/pybind11.h>
 #include <pybind11/stl.h>
 
+#include <cctype>
 #include <cmath>
 #include <deque>
 #include <limits>
@@ -94,7 +95,12 @@ std::vector<std::uint64_t> to_ids(const py::handle& obj) {
     if (py::isinstance<py::bool_>(obj)) throw py::type_error("ids: expected integers, got a bool");
     if (py::isinstance<py::int_>(obj)) {
         if (obj.cast<py::int_>() < py::int_(0)) throw py::value_error("ids must be non-negative");
-        return {obj.cast<std::uint64_t>()};
+        const unsigned long long x = PyLong_AsUnsignedLongLong(obj.ptr());
+        if (PyErr_Occurred()) {
+            PyErr_Clear();
+            throw py::value_error("ids must be from 0 to 2^64 - 1");
+        }
+        return {x};
     }
     py::array a = py::array::ensure(obj);
     if (!a) throw py::type_error("ids: expected integers");
@@ -366,10 +372,29 @@ py::dict from_record(const DocumentRecord& r, const std::vector<VectorField>& fi
     return d;
 }
 
+/// FieldType.INT, "int" or int, and so on: the names Collection takes.
+FieldType to_field_type(const py::handle& t) {
+    if (py::isinstance<FieldType>(t)) return t.cast<FieldType>();
+    if (t.is(py::handle(reinterpret_cast<PyObject*>(&PyLong_Type)))) return FieldType::Int;
+    if (t.is(py::handle(reinterpret_cast<PyObject*>(&PyFloat_Type)))) return FieldType::Float;
+    if (t.is(py::handle(reinterpret_cast<PyObject*>(&PyBool_Type)))) return FieldType::Bool;
+    if (t.is(py::handle(reinterpret_cast<PyObject*>(&PyUnicode_Type)))) return FieldType::Keyword;
+    if (t.is(py::handle(reinterpret_cast<PyObject*>(&PyList_Type)))) return FieldType::Tags;
+    if (!py::isinstance<py::str>(t)) throw py::type_error("schema: a field's type must be a FieldType, its name, or int, float, bool, str or list");
+    std::string s = t.cast<std::string>();
+    for (char& c : s) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    if (s == "int") return FieldType::Int;
+    if (s == "float") return FieldType::Float;
+    if (s == "bool") return FieldType::Bool;
+    if (s == "keyword" || s == "str") return FieldType::Keyword;
+    if (s == "tags") return FieldType::Tags;
+    throw py::value_error("unknown field type '" + s + "'; expected int, float, bool, keyword, str or tags");
+}
+
 Schema to_schema(const py::handle& fields, bool strict) {
     std::vector<FieldSpec> specs;
     if (!fields.is_none())
-        for (auto item : py::reinterpret_borrow<py::dict>(fields)) specs.push_back({py::str(item.first), item.second.cast<FieldType>()});
+        for (auto item : py::reinterpret_borrow<py::dict>(fields)) specs.push_back({py::str(item.first), to_field_type(item.second)});
     return strict ? Schema::strict(std::move(specs)) : Schema::dynamic(std::move(specs));
 }
 
@@ -424,7 +449,12 @@ Filter filter_in(const std::string& field, const py::sequence& raw) {
         for (auto v : values) f = f ? (*f || Filter::eq(field, v.cast<bool>())) : Filter::eq(field, v.cast<bool>());
         return *f;
     }
-    return Filter::in(field, values.cast<std::vector<double>>());  // numbers (ints and floats mixed)
+    std::vector<double> numbers;  // ints and floats mixed
+    for (auto v : values) {
+        if (!py::isinstance<py::int_>(v) && !py::isinstance<py::float_>(v)) throw py::type_error("filter values: expected all str, all bool, or all numbers");
+        numbers.push_back(v.cast<double>());
+    }
+    return Filter::in(field, numbers);
 }
 
 /// (ids, distances) as NumPy arrays from one result list.
@@ -1008,6 +1038,14 @@ PYBIND11_MODULE(_core, m) {
 
     py::register_exception<FormatError>(m, "FormatError", PyExc_RuntimeError);
     py::register_exception<Cancelled>(m, "Cancelled", PyExc_RuntimeError);
+    // An argument of a type nothing above names a reason for: pybind11 makes it a RuntimeError.
+    py::register_exception_translator([](std::exception_ptr p) {
+        try {
+            if (p) std::rethrow_exception(p);
+        } catch (const py::cast_error&) {
+            PyErr_SetString(PyExc_TypeError, "a value of a type that does not fit here");
+        }
+    });
 
     py::enum_<Metric>(m, "Metric").value("L2", Metric::L2).value("INNER_PRODUCT", Metric::InnerProduct).value("COSINE", Metric::Cosine)
         .value("L1", Metric::L1).value("HAMMING", Metric::Hamming);

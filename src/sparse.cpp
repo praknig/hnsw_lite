@@ -752,8 +752,8 @@ std::unique_ptr<SparseIndex> SparseIndex::load(const std::string& path) {
 // ---------------------------------------------------------------- BM25
 
 Bm25::Bm25(Bm25Params params) : params_(params) {
-    if (!(params_.k1 >= 0) || !(params_.b >= 0 && params_.b <= 1) || !(params_.avg_doc_length > 0))
-        throw std::invalid_argument("Bm25Params: k1 >= 0, 0 <= b <= 1 and avg_doc_length > 0 required");
+    if (!(params_.k1 >= 0) || !(params_.b >= 0 && params_.b <= 1) || !(params_.avg_doc_length > 0) || !std::isfinite(params_.k1) || !std::isfinite(params_.avg_doc_length))
+        throw std::invalid_argument("Bm25Params: k1 >= 0, 0 <= b <= 1 and avg_doc_length > 0 required, all finite");
 }
 
 std::vector<std::string> Bm25::tokenize(std::string_view text) {

@@ -1,6 +1,6 @@
 /**
  * @file vector_files.cpp
- * @brief Reading and writing .fvecs, .bvecs, .ivecs and .fbin files (vector_files.h).
+ * @brief Reading .fvecs, .bvecs, .ivecs and .fbin files, and writing .fvecs and .ivecs (vector_files.h).
  */
 #include "vector_files.h"
 

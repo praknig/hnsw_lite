@@ -68,7 +68,7 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 |---|---|---|
 | `dim` | `int` | Vector length; 0 for a collection without vectors (text and/or sparse only). |
 | `path` | `str` or `None` | A directory: the collection is **durable** (created, or recovered after a crash). `None`: in memory. |
-| `metric` | `"cosine"`, `"l2"` (or `"euclidean"`), `"ip"` (or `"inner_product"`, `"dot"`), `"l1"`, `"hamming"`, or `hl.Metric` | Distance of the vectors. |
+| `metric` | `"cosine"`, `"l2"` (or `"euclidean"`), `"ip"` (or `"inner_product"`, `"dot"`), `"l1"` (or `"manhattan"`), `"hamming"`, or `hl.Metric` | Distance of the vectors. |
 | `preset` | `"balanced"`, `"high_recall"`, `"low_memory"`, or `hl.Preset` | Graph, compression and search settings (see [presets](developer-reference.md#22-presets)). Presets turn on background maintenance. |
 | `expected_size` | `int` | About how many documents; from a million the presets use more links. |
 | `text`, `sparse` | `bool` | Whether the collection has a BM25 text side and a learned sparse side. |
@@ -106,7 +106,7 @@ Text analysis for the text side (off by default, fixed at creation, saved with t
 | `facets(fields, *, filter=None, ids=None)` → `dict` | How many documents hold each value of metadata fields, over everything, those matching `filter`, or those with these `ids` (such as search hits). Each field is a name, or `{"field", "limit": 10, "ranges": [boundaries], "distinct": bool}`. Returns `{field: {"total", "missing", "values": [(value, count)], "other", "buckets": [{"from", "to", "count"}], "distinct"}}`: with `ranges`, `buckets` instead of `values`. Give `filter` or `ids`, not both. Expired documents never count. `HnswIndex` and `FlatIndex` have it too. |
 | `create_payload_index(field)`, `payload_indexes()`, `schema()` | Exact counts and posting lists for a keyword, bool or tag field (fast facets and selective filters; logged when durable); the indexed fields; the fields and their types (`{name: "int" | "float" | "bool" | "keyword" | "tags"}`). |
 | `search(vector=None, text=None, sparse=None, *, k=10, filter=None, ...)` | Below. |
-| `search_groups(vector=None, text=None, sparse=None, *, group_by, groups=10, per_group=3, max_candidates=0, ...)` → `list` | Group-by: the best values of the metadata field `group_by`, each with its best documents, ranked as `search()` ranks them (the same query and options). Returns `[{"value": ..., "hits": [hit, ...]}, ...]`, hits shaped as `search()` returns them. A group short of `per_group` is filled by a search among its own documents: call `create_payload_index(group_by)` once so that reads only them. |
+| `search_groups(vector=None, text=None, sparse=None, *, group_by, groups=10, per_group=3, max_candidates=0, ...)` → `list` | Group-by: the best values of the metadata field `group_by`, each with its best documents, ranked as `search()` ranks them (the same query and options, except `rerank`, `as_dataframe` and `tenant`: for a tenant use `docs.tenant(name).search_groups(...)`). Returns `[{"value": ..., "hits": [hit, ...]}, ...]`, hits shaped as `search()` returns them. A group short of `per_group` is filled by a search among its own documents: call `create_payload_index(group_by)` once so that reads only them. |
 | `recommend(positive, negative=(), *, k=10, filter=None, ef=0, with_metadata=False, with_text=False, timeout=None, all_tenants=False)` → `list` | Documents like the positive examples and unlike the negative ones (IDs, or keys with `string_ids`), by their vectors; the examples are never returned. Hits shaped as `search()` returns them. |
 | `rebuild(*, retrain=True)` → `dict` | Builds every graph again without what was removed, while searches and changes go on. |
 | `tenant(name)`, `tenants()` | See [tenants](#named-vectors-and-tenants). |
@@ -210,13 +210,13 @@ hits = shop.search(vector=q, vectors={"title": q, "tokens": query_tokens}, vecto
 hits[0]["vectors"]                                     # {"title": (rank, distance), ...}
 ```
 
-All of a query's rankings are fused, as text and vectors are. `get()` and `scan()` return them under `"vectors"`; Arrow, Parquet and pandas carry them in one column of that name.
+All of a query's rankings are fused, as text and vectors are. `get()` and `scan()` return them under `"vectors"`; Arrow, Parquet and pandas carry them in one column of that name. Each field may also have `"hnsw": hl.HnswParams(...)`, and `hl.VectorField(name, dim, metric, multi, hnsw)` objects work too.
 
 **Tenants.** With `tenant_field="customer"`, each customer's documents have indexes of their own inside one collection: a search costs what that customer has, and cannot meet another's documents.
 
 ```python
 docs = hl.Collection(dim=384, path="docs.db", string_ids=True, tenant_field="customer")
-acme = docs.tenant("acme")                             # the collection's methods, on Acme's documents only
+acme = docs.tenant("acme")                             # the methods that read and change documents, on Acme's only
 acme.upsert("readme", vector=v, text="...")            # its keys are its own: others can have a "readme" too
 acme.search(vector=q, text="invoice")
 docs.search(vector=q, tenant="acme")                   # the same; all_tenants=True: everyone's
@@ -224,7 +224,7 @@ docs.tenants()                                         # {"acme": 1}
 acme.clear()                                           # removes them all, at once
 ```
 
-A search that says neither is refused, so a forgotten filter cannot leak documents.
+A search that says neither is refused, so a forgotten filter cannot leak documents. The collection's other methods (`scan`, `documents`, `facets`, `count_where`, `remove_where`, exports) cover every tenant: use the tenant's own.
 
 ## LangChain and LlamaIndex
 
@@ -253,7 +253,7 @@ retriever = index.as_retriever(vector_store_query_mode="hybrid", alpha=0.7)
 | Variety | `max_marginal_relevance_search`, `search_type="mmr"` | query mode `mmr` |
 | Filters | a dict or `Filter`, as [below](#filters) | `MetadataFilters`, nested too; not `text_match` |
 | More | any argument of `Collection.search()` | the same, through `store.query(query, **options)` |
-| One file | `save(path)`, `load(path, embeddings)` | `storage_context.persist()`, `from_persist_path(path)` |
+| One file | `save(path)`, `load(path, embeddings)` | `storage_context.persist()`, `from_persist_path(path)` (a store with `path` is kept without it: `persist()` then writes no file, open the path again) |
 | Python | 3.9 or later | 3.10 or later (LlamaIndex's own requirement in practice) |
 | Async | every method (searches run in threads, without the GIL) | the same |
 
@@ -279,9 +279,9 @@ Upserts every row of a DataFrame:
 results = docs.search(vector=q, text="fox", k=20, filter={"lang": "en"}, as_dataframe=True)
 ```
 
-`as_dataframe=True` returns a DataFrame: `id`, `score`, `vector_rank`, `text_rank`, `sparse_rank` (pandas' nullable `Int64`, so missing ranks show as `<NA>`), `vector_distance`, `text_score`, `sparse_score`, optionally `text`, then **one column per metadata field**. A metadata field whose name collides with a result column (such as `score`) is renamed `metadata_score`.
+`as_dataframe=True` returns a DataFrame: `id`, `score`, `vector_rank`, `text_rank`, `sparse_rank` (pandas' nullable `Int64`, so missing ranks show as `<NA>`), `vector_distance`, `text_score`, `sparse_score`, `key` (string keys), `base_score` (modifiers), `rerank_score` (`rerank`), `vectors` (named vectors: a dict per hit) and `text` when there are any, then **one column per metadata field**. A metadata field whose name collides with a result column (such as `score`) is renamed `metadata_score`.
 
-The other way, `docs.to_pandas()` returns the documents as a DataFrame: an `id` column; `key` and `expires_at` (milliseconds since 1970 UTC) when the collection uses them; `vector` (one NumPy array per cell), `sparse` (a dict per cell) and `vectors` (a dict of named vectors per cell; read it back with `vectors_column="vectors"`) for the sides the collection has; `text`; then one column per metadata field, missing values as `NaN` or `None` (a metadata field named like one of those columns gets a `metadata_` prefix). It is the shape `upsert_dataframe` reads, so a collection can be exported and loaded back:
+The other way, `docs.to_pandas()` returns the documents as a DataFrame: an `id` column; `key` and `expires_at` (milliseconds since 1970 UTC) when the collection uses them; `vector` (one NumPy array per cell), `sparse` (a dict per cell) and `vectors` (a dict of named vectors per cell; read it back with `vectors_column="vectors"`) for the sides the collection has; `text`; then one column per metadata field, missing values as `NaN` or `None` (a metadata field named like one of those columns gets a `metadata_` prefix). It is the shape `upsert_dataframe` reads, so a collection can be exported and loaded back (a row without a vector becomes a document without one):
 
 ```python
 df = docs.to_pandas(filter={"lang": "en"})
@@ -305,11 +305,11 @@ I, D = index.search_batch(queries, k=10, ef=64)                # shape (len(quer
 
 | Method | What it does |
 |---|---|
-| `HnswIndex(dim, metric=Metric.COSINE, params=HnswParams(), schema=None, strict=False)` | `params` has `M`, `ef_construction`, `seed`, `repair_on_remove` and `quantization` (`QuantizationParams`: `codec`, `train_after`, `rerank`, `rerank_factor`, `truncate_to`, `keep_full_vectors`, `originals`, `pq_subspaces`) and `colocate_links`. `schema` is a dict of `hl.FieldType` values. |
+| `HnswIndex(dim, metric=Metric.COSINE, params=HnswParams(), schema=None, strict=False)` | `params` has `M`, `ef_construction`, `seed`, `repair_on_remove` and `quantization` (`QuantizationParams`: `codec`, `train_after`, `rerank`, `rerank_factor`, `truncate_to`, `keep_full_vectors`, `originals`, `pq_subspaces`) and `colocate_links`. `schema` is a dict of field types: `hl.FieldType` values, their names (`"int"`) or Python's types (`int`). |
 | `FlatIndex(dim, metric=Metric.COSINE, schema=None, strict=False, quantization=QuantizationParams(), ivf=IvfParams())` | `ivf` has `lists`, `probes`, `train_after`. |
 | `add(ids, vectors, metadata=None, threads=0)` | One vector (an int ID and a 1-D vector) or many (IDs and a 2-D array). Everything is checked first: on any error nothing is added. Built on `threads` threads (0: all cores). `add(vectors)` alone picks free IDs and returns them. |
 | `search(query, k=10, ef=64, filter=None, strategy=Strategy.AUTO, modifiers=None, diversity=None, target_recall=None, timeout=None)` | `(ids, distances)`: `uint64` and `float32` arrays, closest first. `target_recall` chooses `ef`; `timeout` is in seconds. `FlatIndex` has no `ef`, `strategy` or `target_recall`, but `probes` (inverted lists searched). |
-| `tune_ef(k=10, queries=None, sample=100)` (HnswIndex) | Measures what each `ef` finds, for `target_recall`: `{"points": [(ef, recall), ...], "ratios": [(ratio, recall), ...], ...}`. The first search that asks does this with made-up queries; call it with a few hundred of your own if you can: the recall is then closer to what you ask for, and searches also stop by distance (`ratios`), which takes less time. |
+| `tune_ef(k=10, queries=None, sample=100, seed=1)` (HnswIndex) | Measures what each `ef` finds, for `target_recall`: `{"points": [(ef, recall), ...], "ratios": [(ratio, recall), ...], "k", "queries", "exact_truth"}`. The first search that asks does this with made-up queries; call it with a few hundred of your own if you can: the recall is then closer to what you ask for, and searches also stop by distance (`ratios`), which takes less time. |
 | `colocate_links(on=True)` (HnswIndex) | Opt-in: each vector's links right after it in memory; the same results. Not with a codec. Also `HnswParams.colocate_links`. |
 | `search_batch(queries, k=10, ef=64, filter=None, threads=0, target_recall=None)` | `(ids, distances)` of shape `(n, k)`. Where fewer than `k` results exist, rows are **padded** with `hl.MISSING_ID` (2⁶⁴−1) and `inf`. `FlatIndex` has no `ef` or `target_recall`. |
 | `search_by_id(id, k=10, ef=64, filter=None)` (HnswIndex) | Like `search`, with the stored vector; the record itself is left out; `None` if not stored. |
@@ -334,6 +334,8 @@ index.add([1, 2], [tokens_1, tokens_2])          # arrays (n, 128), of any n eac
 ids, distances = index.search(query_tokens, k=10)
 hl.maxsim(query_tokens, index.get(ids[0]))       # ColBERT's score
 ```
+
+The constructor is `MultiVectorIndex(dim, metric=hl.Metric.COSINE, params=hl.HnswParams())`; `search(query, k=10, per_vector=0, ef=0, rescore=0, timeout=None)` leaves 0 to the index, and `add(ids, vectors, threads=0)` uses every core. `len(index)` counts documents, `index.vectors` their vectors.
 
 Distances are `maxsim_distance()`'s: for cosine, the number of query vectors minus the MaxSim. It also has `upsert`, `remove`, `ids`, `upkeep`, `rebuild`, `health`, `save`, `load` and `observe`. To combine this with text, metadata or filters, use a collection's [named vectors](#named-vectors-and-tenants) with `"multi": True`.
 
@@ -374,7 +376,7 @@ Kept on purpose, so switching changes no numbers: hnswlib's `BFIndex` with "cosi
 | `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document`, `errors` | servers, tenants, a default embedding model (pass an `embedding_function`) |
 | `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
 
-What is not covered and would change the results raises an error rather than being ignored (settings for storage and tuning, such as `qdrant`'s `hnsw_config` or `quantization_config` and `faiss`'s `io_flags`, are accepted and have no effect); so does opening a directory or file written by the library itself. CI runs about 300 unusual cases, and random operations and filters, through each module and the real library side by side (`test_dropin_edges.py`, `test_dropin_fixes.py`).
+What is not covered and would change the results raises an error rather than being ignored (settings for storage and tuning, such as `qdrant`'s `hnsw_config` or `quantization_config` and `faiss`'s `io_flags`, are accepted and have no effect); so does opening a directory or file written by the library itself. CI runs about 340 unusual cases, and random operations and filters, through each module and the real library side by side (`test_dropin_edges.py`, `test_dropin_fixes.py`).
 
 Every module saves to a temporary file that then replaces the old one, so a full disk or a killed process leaves the old file; a damaged file is one clear error (`RuntimeError`; `OSError` for `annoy`, `ValueError` for `chromadb` and `qdrant`); and threads may share an index.
 
@@ -435,7 +437,7 @@ f = F.eq("lang", "en") & (F.ge("year", 2020) | F.has_tag("tags", "featured")) & 
 | `Filter.between(field, low, high)` | low ≤ field ≤ high (numbers) |
 | `Filter.in_(field, values)` | any of the values (strings, integers, numbers or booleans) |
 | `Filter.has_tag(field, tag)`, `has_any_tag(field, tags)`, `has_all_tags(field, tags)` | tag sets |
-| `Filter.exists(field)`, `Filter.all()` | has a value; everything |
+| `Filter.exists(field)`, `Filter.all()` | has a value; everything (`f.is_all()` tells whether a filter is that) |
 | `Filter.geo_radius(lat_field, lon_field, lat, lon, meters)` | within `meters` of a point, by great-circle distance (latitude and longitude in two numeric fields, degrees) |
 | `Filter.geo_box(lat_field, lon_field, south, west, north, east)` | inside a box, edges included; west > east crosses the antimeridian |
 | `a & b`, `a \| b`, `~a` | and, or, not (Python's `and`, `or` and `not` cannot be overloaded: use the operators) |
@@ -460,7 +462,7 @@ Dates in a dict are compared as `to_ms()` stores them. `hl.as_filter(f)` does th
 | IDs: `int`, NumPy integers, arrays of integers | unsigned 64-bit (the full range up to 2⁶⁴−1); negative IDs are refused, never wrapped around (`ValueError`; `TypeError` in the index methods that take one ID, other than `add` and `remove`), non-integers `TypeError` |
 | Metadata `bool` | `Bool` (checked before `int`, since `bool` is a subclass of `int` in Python) |
 | `int`, NumPy integers | `Int` (64-bit) |
-| `float`, NumPy floats | `Float` (infinity is rejected; NaN means no value and is left out, except in an index's `upsert`, `update` and `set_metadata`, which reject it) |
+| `float`, NumPy floats | `Float` (infinity is rejected; NaN means no value and is left out) |
 | `str` | `Keyword` |
 | `list`, `tuple`, `set` | `Tags` (elements that are not `str` are converted with `str()`; an index's `upsert`, `update` and `set_metadata` reject them) |
 | `None` in `set_metadata` | clears the field |
@@ -478,7 +480,7 @@ p.quantization.codec = hl.Codec.SQ8
 index = hl.HnswIndex(dim=384, metric=hl.Metric.COSINE, params=p)
 ```
 
-`hl.CollectionOptions` (for `hl.Collection(options=...)`) also has `bm25` (its BM25 settings, reached as `options.bm25`; the class is not exported as `hl.Bm25Params`), with `stem`, `stop_words` and `unicode` (as the arguments of the same names) and `k1` (1.2: how quickly repeated words stop adding to a score), `b` (0.75: how much long texts are discounted) and `avg_doc_length` (100 tokens); and `set_schema(fields, strict=False)`, which takes a dict of `hl.FieldType` values, `{"year": hl.FieldType.INT}` (not `int` or `"int"`, which only `Collection(schema=...)` understands) (with `strict=True`, fields outside it are refused).
+`hl.CollectionOptions` (for `hl.Collection(options=...)`) also has `bm25` (its BM25 settings, reached as `options.bm25`; the class is not exported as `hl.Bm25Params`), with `stem`, `stop_words` and `unicode` (as the arguments of the same names) and `k1` (1.2: how quickly repeated words stop adding to a score), `b` (0.75: how much long texts are discounted) and `avg_doc_length` (100 tokens); and `set_schema(fields, strict=False)`, which takes a dict of field types as `Collection(schema=...)` does (with `strict=True`, fields outside it are refused).
 
 ## Metrics and the server
 
@@ -490,7 +492,7 @@ metrics.otlp_json({"service.name": "shop"})                  # an OpenTelemetry 
 log.drain()                                                  # slow or failed searches, rebuilds, checkpoints: dicts
 ```
 
-`recall_every` measures the recall of every so many searches against an exact scan. `metrics.add()`, `set()`, `value()` and `quantile()` are for figures of your own. See [observability](observability.md) for what is measured. Python functions are not called from the library's threads: `EventLog` keeps its newest `capacity` lines until you take them.
+`recall_every` measures the recall of every so many searches against an exact scan. `metrics.add()`, `set()`, `value()` and `quantile()` are for figures of your own; `clear()` forgets everything. See [observability](observability.md) for what is measured. Python functions are not called from the library's threads: `EventLog(slow_search_ms=100, slow_change_ms=100, capacity=1000)` keeps its newest `capacity` lines until you take them, and `dropped` counts those it had no room for.
 
 ```python
 with hl.Server("data", port=8080, api_key=key) as server:    # collections made over HTTP live in data/
@@ -498,7 +500,7 @@ with hl.Server("data", port=8080, api_key=key) as server:    # collections made 
     ...
 ```
 
-[The server](server.md) runs on threads of its own, without the GIL, and is the one `hnsw-lite serve` runs.
+[The server](server.md) runs on threads of its own, without the GIL, and is the one `hnsw-lite serve` runs. Its options, all by name: `host` (`"127.0.0.1"`), `port` (8080; 0 takes a free one, see `server.port`), `api_key`, `read_only_api_key`, `read_only`, `allow_open_access`, `cors_origin`, `threads` (0: one per core), `max_connections` (1024) and `max_body_bytes` (64 MiB). Without `with`, call `start()` and `stop()`; `server.url`, `collections` and `metrics` tell where it is and what it holds.
 
 ## Threads, errors and limits
 

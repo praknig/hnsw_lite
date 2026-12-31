@@ -16,7 +16,7 @@ std::string page = metrics->prometheus();  // serve it under /metrics
 | Metric | Kind | Split by (besides `index`, `kind`) |
 | --- | --- | --- |
 | `hnsw_lite_search_seconds` | histogram | `call`: `search`, `search_batch`, `search_range`, `search_groups`, `recommend` |
-| `hnsw_lite_searches_total` | counter | `call`, `strategy` (`graph`, `acorn`, `exact`; `none`: batches, range and group searches, sparse indexes), `outcome` (`ok`, `stopped`: by a deadline or cancel flag, `failed`) |
+| `hnsw_lite_searches_total` | counter | `call`, `strategy` (`graph`, `acorn`, `exact`; `none`: batches, range and group searches, sparse and disk indexes, collection searches by text only, empty indexes), `outcome` (`ok`, `stopped`: by a deadline or cancel flag, `failed`) |
 | `hnsw_lite_search_results_total` | counter | |
 | `hnsw_lite_search_distances` | histogram | (single searches) |
 | `hnsw_lite_search_ef` | histogram | (single searches of a graph) |
