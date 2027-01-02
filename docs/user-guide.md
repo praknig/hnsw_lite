@@ -756,7 +756,7 @@ A `SparseVector` is a set of (term, weight) pairs (`indices`, `values`; any orde
 - **Fusion:** `hybrid_search(dense_index, dense_query, sparse_index, sparse_query, k, options)` takes `max(4k, 20)` candidates from each side (`dense_k`, `sparse_k`) and fuses them by ID. Reciprocal Rank Fusion (default) scores each document `dense_weight / (rrf_k + dense rank) + sparse_weight / (rrf_k + sparse rank)` with `rrf_k = 60`: robust, since it uses ranks only. `Fusion::Weighted` scales each list's scores to [0, 1] and adds them with the weights instead, keeping how much better one result is than the next. `options.filter` applies to both sides. `fuse()` fuses any two result lists you already have.
 - **Limits:** queries of more than 12 terms read their posting lists in full, and very common terms make long lists, so drop stop words for large collections.
 
-**A durable sparse index.** `SparseIndex::open_durable(dir)` keeps a standalone sparse index in a directory, as `HnswIndex::open_durable` does: every change is logged before it is applied, `checkpoint()` writes a snapshot, and reopening recovers the snapshot and the log after it (a crash loses no acknowledged change). From Python, sparse vectors are durable through collections.
+**A durable sparse index.** `SparseIndex::open_durable(dir)` keeps a standalone sparse index in a directory, as `HnswIndex::open_durable` does: every change is logged before it is applied, `checkpoint()` writes a snapshot, and reopening recovers the snapshot and the log after it (a crash of the process loses no acknowledged change). From Python, sparse vectors are durable through collections.
 
 ## Durability
 
@@ -765,7 +765,8 @@ DurableOptions options;                       // Durability::Grouped by default
 auto index = HnswIndex::open_durable("vectors.db", 768, Metric::Cosine, {}, Schema::dynamic(), options);
 index->add(1, vector, metadata);              // logged before it is applied
 index->checkpoint();                          // a snapshot; older log segments are deleted
-// After a crash, open_durable() on the same directory recovers every acknowledged change.
+// After a crash of the process, open_durable() on the same directory recovers every acknowledged change
+// (after a power loss: all of them only with Durability::Synced; see the modes below).
 ```
 
 `open_durable()` (on `HnswIndex` and `FlatIndex`) creates a directory or recovers it. Every change is appended to a write-ahead log under the write lock before it is applied; a change that then fails is followed by an abort record. Recovery loads the newest snapshot that reads cleanly (falling back to an older one), then replays every logged change since, giving back the same index byte for byte where building is deterministic (always, except a parallel `add_batch` or a `rebuild()` running alongside writers, whose records are identical but whose graph or codes can differ slightly).

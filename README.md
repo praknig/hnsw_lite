@@ -96,7 +96,7 @@ The SIFT-1M and concurrent-read figures of hnsw-lite are from an index opened wi
 - **An HTTP server** in one dependency-free program, `hnsw-lite serve`, described by OpenAPI.
 - **From other languages:** a stable C interface, and bindings for Rust, Go and Node.js.
 - **LangChain and LlamaIndex** vector stores, with hybrid search and filters.
-- **Durability:** a write-ahead log with snapshots: `open_durable()` recovers every acknowledged change after a crash, with three flush modes.
+- **Durability:** a write-ahead log with snapshots: `open_durable()` recovers every acknowledged change after a crash of your process. A power loss or a crash of the operating system is different: by default (`Grouped`) it can lose the changes since the last flush, which runs every 10 ms in the background; only `Synced`, which flushes before each change is applied, covers every acknowledged change (slower), and `Buffered` flushes only at checkpoints and on close. See [durability modes](docs/developer-reference.md#81-durableoptions-and-durability).
 - **Health reports and upkeep:** reachability, degrees, estimated recall and drift on every index of dense vectors; incremental `upkeep()` (like a database's vacuum), `rebuild()` retraining compression and IVF lists while the index stays in use, and optional automatic compaction.
 - **Disk-based index (DiskANN-style):** indexes larger than memory, built within a memory budget and searched with a few disk reads per query (concurrently), with filters.
 - **Inverted file (IVF, and IVF-PQ):** scan only the lists nearest to a query, with filters and every codec.

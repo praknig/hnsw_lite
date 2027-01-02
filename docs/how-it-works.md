@@ -93,7 +93,7 @@ Each vector costs its numbers (4 bytes each), its links (about `8 × M` bytes) a
 
 ## Keeping data safe
 
-A **durable** index or collection writes each change to a log before applying it, and periodically saves a full snapshot (a checkpoint). After a crash, opening the directory loads the latest snapshot and replays the log after it, so every acknowledged change is recovered. You choose when changes reach the disk: `Buffered` (fastest), `Grouped` (several changes per disk flush) or `Synced` (every change flushed before it is acknowledged). A lock keeps a second process from opening the same directory.
+A **durable** index or collection writes each change to a log before applying it, and periodically saves a full snapshot (a checkpoint). After a crash, opening the directory loads the latest snapshot and replays the log after it, so every acknowledged change is recovered if your process crashed. After a power loss or a crash of the operating system, only what had been flushed to the disk is there, and you choose when that happens: `Buffered` (at checkpoints and on close; fastest), `Grouped` (the default: every 10 ms, so the last interval can be lost) or `Synced` (before each change is applied, so no acknowledged change is lost). A lock keeps a second process from opening the same directory.
 
 ## Collections and hybrid search
 
