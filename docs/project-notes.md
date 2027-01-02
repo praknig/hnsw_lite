@@ -80,7 +80,7 @@ Every feature that could come next, consolidated and in a suggested order, is in
 - [x] Payload index posting lists; faceted search (top values, numeric ranges, distinct counts)
 - [ ] Filter-aware graph construction. Measured first (30,000 vectors, filters from 0.5% to 30%, correlated with the clusters or not, indexed or ranges): recall was already 0.995 or better everywhere; the gap was cost, for correlated filters past exact search's limits. Built instead: the planner's exact fallback (4.3 to 6.2× faster there). Construction changes stay open for data where recall does fall.
 - [x] Graph reordering for memory locality (`reorder()`), score modifiers (recency decay, confidence, boosts), dates, MMR diversity, document expiry (TTL), string keys
-- [x] Benchmark tools: a comparison with hnswlib, FAISS and USearch, a stress test at a million vectors and more, a nightly job publishing charts
+- [x] Benchmark tools: a comparison with hnswlib, FAISS, USearch, Voyager, LanceDB and Chroma, searches while others write, a stress test at a million vectors and more, nightly and weekly jobs publishing charts
 - [x] Half-precision vectors (float16, bfloat16), a compact ID map, and collection settings (expiry, string keys) saved with the collection
 - [x] Benchmark results on SIFT1M and GloVe, published on the `benchmarks` branch (`real-datasets/`, from 2026-10-28)
 - [x] Collections: scanning every document, and exporting to a DataFrame (`scan()`, `documents()`, `to_pandas()`)

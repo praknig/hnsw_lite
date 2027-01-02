@@ -103,8 +103,8 @@ for (const CollectionHit& h : docs->search(q, 10, so)) { /* h.id, h.score, h.vec
 - **Sides:** a dense side (`dim > 0`, an HNSW index), a text side (`text`, BM25), and a learned sparse side (`sparse`, for SPLADE vectors; kept apart from text because their term numbers mean different things). Each document goes into the sides for the parts it has; a document with no parts at all keeps its metadata and is found by filters only. Giving a part the collection does not have is an error.
 - **Changes** (`add`, `upsert`, `remove`, `set_metadata`, `set_metadata_where`) are all or nothing: everything is checked before anything changes, and if a later side runs out of memory, the earlier ones are restored. `remove_batch` and `remove_where` are so for each document: if memory runs out midway, the documents removed until then stay removed, the others are untouched, and the error is thrown. `upsert` replaces the whole document: a part left out is removed from its side.
 - **Search** takes any combination of a vector, text and a sparse vector. One part gives that side's ranking; several are fused by Reciprocal Rank Fusion (`rrf_k = 60`) or, with `Fusion::Weighted`, by scores scaled to [0, 1], with a weight per side. Filters and predicates run on the collection's metadata and apply to every side. Each hit tells which sides found it, at what rank and distance or score, and can carry its metadata and text.
-- **Durability:** `Collection::open(dir, options)` creates or recovers a durable directory with one write-ahead log for the whole collection, so text and sparse vectors are as safe as the dense side (see [Durability](#durability) for modes and checkpoints). Reopening requires the same dimension, metric, sides, named vectors, tenant field and text analysis (`stem`, `stop_words`, `unicode`). `ef`, `durability`, `maintenance` and `hnsw.colocate_links` (which can only be switched on) come from the options given, `ttl` and `string_ids` can be switched on by them, and the other settings come from the directory. In memory, `save` and `load` write and read one file.
-- **Maintenance:** with `options.maintenance.mode = Maintenance::Background`, a background thread does what is due every `interval` (1 s): upkeep of the dense side when it has churned (vectors replaced or removed: a quick reachability check past 5%, upkeep if it finds damage; upkeep regardless past 20%), a rebuild when a compressed side's codec has drifted (checked past 50% churn; rebuilt when its error exceeds 4 times a retrained one's), and, for durable collections, a checkpoint when the log reaches 64 MiB or 100,000 records, or when 10 minutes have passed since the last checkpoint and the log holds any record. It also removes expired documents, and looks after the graphs of named vectors and of every tenant. Each round has a time budget (250 ms), which a rebuild, once started, may exceed; upkeep stops at it after at least one repair, so work left over continues next round. With the default `Maintenance::Manual`, call `maintain(budget)` when convenient: it does the same, only what is due. `last_maintenance()` reports what the last round did and why (in `notes`), `maintenance_status()` the counters it decides from, and `set_maintenance()` changes the policy while running. Maintenance is not logged: the next snapshot keeps its effect. Loading from a file starts with manual maintenance.
+- **Durability:** `Collection::open(dir, options)` creates or recovers a durable directory with one write-ahead log for the whole collection, so text and sparse vectors are as safe as the dense side (see [Durability](#durability) for modes and checkpoints). Reopening requires the same dimension, metric, sides, named vectors, tenant field and text analysis (`stem`, `stop_words`, `unicode`). `ef`, `durability`, `maintenance` and `hnsw.colocate_links` ([links beside their vectors](performance.md#links-beside-their-vectors); it can only be switched on) come from the options given, `ttl` and `string_ids` can be switched on by them, and the other settings come from the directory. In memory, `save` and `load` write and read one file.
+- **Maintenance:** with `options.maintenance.mode = Maintenance::Background`, a background thread does what is due every `interval` (1 s): upkeep of the dense side when it has churned (vectors replaced or removed: a quick reachability check past 5%, upkeep if it finds damage; upkeep regardless past 20%), a rebuild when a compressed side's codec has drifted (checked past 50% churn; rebuilt when its error exceeds 4 times a retrained one's; not where only codes are kept, as with `LowMemory`, since nothing is left to train on), and, for durable collections, a checkpoint when the log reaches 64 MiB or 100,000 records, or when 10 minutes have passed since the last checkpoint and the log holds any record. It also removes expired documents, and looks after the graphs of named vectors and of every tenant. Each round has a time budget (250 ms), which a rebuild, once started, may exceed; upkeep stops at it after at least one repair, so work left over continues next round. With the default `Maintenance::Manual`, call `maintain(budget)` when convenient: it does the same, only what is due. `last_maintenance()` reports what the last round did and why (in `notes`), `maintenance_status()` the counters it decides from, and `set_maintenance()` changes the policy while running. Maintenance is not logged: the next snapshot keeps its effect. Loading from a file starts with manual maintenance.
 - **Limits:** changes run one at a time; searches run in parallel. A predicate may read the collection (`get`, `contains`, even a nested search) but not change it or any other index. BM25 document weights use `bm25.avg_doc_length` as set at creation: set it near your corpus' mean. `dense_index()`, `text_index()` and `sparse_index()` give read-only access to the sides, for example for `health()`.
 
 ### The best documents, not ten chunks of one (group-by)
@@ -214,7 +214,7 @@ for (const TenantInfo& t : docs.tenants()) std::cout << t.name << ": " << t.docu
 acme.clear();                                      // drops its indexes: 2,000 documents in 0.4 ms
 ```
 
-A search costs what that tenant's documents cost, returns exactly what a separate collection would (BM25 counts its words only), and cannot meet another tenant's documents. `Collection::search` works too, but must say whose documents it wants: `CollectionSearchOptions::tenant`, or `all_tenants`. One that says neither throws, so a forgotten filter cannot leak anything. Each tenant's indexes take some memory of their own: for a great many tenants of a few documents each, a filter on an indexed field is leaner.
+A search costs what that tenant's documents cost, returns exactly what a separate collection would (BM25 counts its words only), and cannot meet another tenant's documents. `Collection::search` works too, but must say whose documents it wants: `CollectionSearchOptions::tenant`, or `all_tenants`. One that says neither throws, so a search that forgets the tenant cannot leak documents. The collection's other methods (`get`, `scan`, `facets`, `count_where`, `set_metadata_where`, `remove_where`) cover every tenant: call the tenant's own, as above. Each tenant's indexes take some memory of their own: for a great many tenants of a few documents each, a filter on an indexed field is leaner.
 
 ## Creating an index
 
@@ -319,7 +319,7 @@ EfCurve curve = index.tune_ef(10, my_queries);     // optional: measured ahead, 
 std::cout << "ef " << curve.ef_for(0.95) << " finds 95%\n";
 ```
 
-The first such search measures what each `ef` finds (100 trial queries, each at up to about 20 beam widths, once per `k`, and again when the index has doubled or halved). It makes up queries about as far from the stored vectors as those are from each other. Still give `tune_ef` a few hundred real ones if you can: where yours are unlike the stored vectors, as questions are unlike the passages that answer them, the recall reached is otherwise lower than asked for; and with real ones searches also learn to stop by distance (`EfCurve::ratios`), going on for hard queries and ending early for easy ones, which finds as much in less time (not with inner product, nor in searches with a filter or predicate, which use the `ef` measured). Call it again when the index has doubled or halved: the automatic measurement then replaces yours. 1.0 is an exact scan. Collections take it too (`CollectionSearchOptions::target_recall`).
+The first such search measures what each `ef` finds (100 trial queries, each at up to about 20 beam widths, once per `k`, and again when the index has doubled or halved). It makes up queries about as far from the stored vectors as those are from each other. Still give `tune_ef` a few hundred real ones if you can: where yours are unlike the stored vectors, as questions are unlike the passages that answer them, the recall reached is otherwise lower than asked for; and with real ones searches also learn to stop by distance (`EfCurve::ratios`), going on for hard queries and ending early for easy ones, which finds as much in less time (not with inner product, nor in searches with a filter or predicate, which use the `ef` measured). Call it again when the index has doubled or halved: the automatic measurement then replaces yours. 1.0 is an exact scan. `DiskIndex`, `MultiVectorIndex` and a `FlatIndex` with an inverted file (set `probes` there) refuse it. Collections take it too (`CollectionSearchOptions::target_recall`).
 
 ## Updating vectors
 
@@ -456,7 +456,7 @@ Measured on 20,000 clustered 32-dimensional vectors, recall@10 against exact sea
 | 10% | 17× fewer, recall 1.000 | 1.6× fewer, recall 0.997 |
 | 20% | 3.8× fewer, recall 1.000 | 1.4× fewer, recall 0.997 |
 
-Where the matches cluster away from the query, ACORN can miss a few (recall 0.98 at 5% above); set `PlannerParams::acorn_below = 0` to turn it off, or `acorn_ef_multiplier` higher for more recall.
+Where the matches cluster away from the query, ACORN can miss a few (recall 0.98 at 5% above); raise `PlannerParams::acorn_ef_multiplier` for more recall, or set both `acorn_below` and `correlation_below` to 0 to turn ACORN off (`acorn_below` alone leaves it for filters whose matches are scarce around the query).
 
 **How much the beam widens.** Between the planner's exact cases and an unfiltered search, a filtered graph search widens its beam by up to 1 / selectivity, capped by `PlannerParams::max_ef_multiplier` (default 32). The search already keeps exploring until it has enough matching results, so the widening matters only on data that is hard to navigate: on data like real embeddings, `max_ef_multiplier = 2` found the same results up to 2.5 times faster, while on uniform random data it lost up to 2.4 points of recall. Measure on your data (see [Performance and tuning](performance.md#filtered-search-the-beam-multiplier)).
 
@@ -492,11 +492,11 @@ o.modifiers = m;
 auto results = index.search(query, 10, 64, o);   // results[i].score, highest first
 ```
 
-Dates are stored as integers (milliseconds since 1970): `Metadata().set_date("published", "2024-05-17")`, and `parse_date`, `format_date`, `now_ms`.
+Dates are stored as integers (milliseconds since 1970): `Metadata().set_date("published", "2024-05-17")`, and `parse_date`, `format_date`, `now_ms`. `DiskIndex` and `MultiVectorIndex` refuse modifiers.
 
 ## Diverse results (MMR)
 
-`SearchOptions::diversity` (and `CollectionSearchOptions::diversity`) re-ranks by **maximal marginal relevance**: 1 keeps the ranking; lower values trade relevance for variety, so near-duplicates do not fill the results. It chooses among the candidates the search found (max(4k, 20) by default). See the [developer reference](developer-reference.md#27-searching).
+`SearchOptions::diversity` (and `CollectionSearchOptions::diversity`) re-ranks by **maximal marginal relevance**: 1 keeps the ranking; lower values trade relevance for variety, so near-duplicates do not fill the results. It chooses among the candidates the search found (max(4k, 20) by default). `SparseIndex`, `DiskIndex` and `MultiVectorIndex` refuse it. See the [developer reference](developer-reference.md#27-searching).
 
 ## Batch search
 
@@ -554,7 +554,7 @@ It reads HNSW, flat, sparse, multivector and disk index files, collection files,
 | INPUT | to an index or collection | to `.fvecs`, `.fbin` | to `.jsonl` | to `.csv` |
 |---|---|---|---|---|
 | `.fvecs`, `.bvecs`, `.ivecs`, `.fbin` | HNSW, flat, disk, collection | yes | yes | |
-| `.jsonl` (one record a line, as `export` writes) | HNSW, flat, disk, sparse, multivector, collection | yes | | |
+| `.jsonl` or `.ndjson` (one record a line, as `export` writes) | HNSW, flat, disk, sparse, multivector, collection | yes | | |
 | HNSW, flat; collections with vectors | HNSW, flat, disk, collection | yes | yes | yes |
 | collections without vectors | collection | | yes | yes |
 | sparse, multivector | the same kind | | yes | yes |
@@ -635,9 +635,9 @@ try {
 } catch (const vecdb::Cancelled&) { /* undone: the index is as before */ }
 ```
 
-- **Searches** (single, batch, range and by ID) take a `deadline` and a `cancel` flag in `SearchOptions`. When either fires, the search stops and returns the best results found so far, sorted and valid but possibly incomplete, and sets `SearchStats::stopped_early`. They are checked every few dozen steps (exact scans every 256 vectors, disk searches once per round of reads), so an in-memory search usually stops within microseconds. A search started inside a predicate has its own deadline, not its caller's.
+- **Searches** (single, batch, range and by ID) take a `deadline` and a `cancel` flag in `SearchOptions`. When either fires, the search stops and returns the best results found so far, sorted and valid but possibly incomplete, and sets `SearchStats::stopped_early`. Collections take both in `CollectionSearchOptions`, where `stopped_early` points to a `bool` of yours. They are checked every few dozen steps (exact scans every 256 vectors, disk searches once per round of reads), so an in-memory search usually stops within microseconds. A search started inside a predicate has its own deadline, not its caller's.
 - **`add_batch`, `compact`, `reorder`, `rebuild`, `save` and `save_mapped`** take `OperationOptions`: a `deadline`, a `cancel` flag, a `progress` callback, and for `compact` a thread count (`threads`, 0 for all cores; the result does not depend on it). A cancelled or late operation is **undone** and throws `vecdb::Cancelled`: a batch is rolled back, a compaction discarded, a save leaves any existing file untouched and no temporary file (a stream may hold an incomplete index). `upkeep` takes them as well, but keeps what it repaired and does not throw.
-- **Progress** is reported as `(done, total)`: from 0, never decreasing, at most about 100 times, ending at `(total, total)` on success. Calls never overlap but may come from worker threads, and the callback must not use the index. If it throws, the operation is undone and its exception passed on.
+- **Progress** is reported as `(done, total)`: from 0, never decreasing, at most about 100 times, ending at `(total, total)` on success. Calls never overlap but may come from worker threads, and the callback may search the index but not change it or any other: that throws `std::logic_error`. `rebuild()` is the exception: it builds without holding the lock, so changes made from its callback go through and are in the result. If the callback throws, the operation is undone and its exception passed on.
 
 ## Changing many vectors by filter
 
@@ -771,7 +771,7 @@ index->checkpoint();                          // a snapshot; older log segments 
 
 `open_durable()` (on `HnswIndex` and `FlatIndex`) creates a directory or recovers it. Every change is appended to a write-ahead log under the write lock before it is applied; a change that then fails is followed by an abort record. Recovery loads the newest snapshot that reads cleanly (falling back to an older one), then replays every logged change since, giving back the same index byte for byte where building is deterministic (always, except a parallel `add_batch` or a `rebuild()` running alongside writers, whose records are identical but whose graph or codes can differ slightly).
 
-- **Modes:** every change reaches the operating system at once, so a process crash never loses an acknowledged change. `Buffered` flushes to the disk itself at checkpoints and on close; `Grouped` (the default) also every `group_interval` (10 ms) from a background thread, so a power loss can lose at most that interval; `Synced` flushes before each change is applied. Measured on a virtual disk, 2,000 additions of 64 dimensions: not durable 10,000 per second, `Buffered` 3% slower, `Grouped` 13%, `Synced` 2.4 times slower. On real disks a flush costs 0.1 to several milliseconds, so `Synced` can be 10 to 50 times slower there; run `bench_durability` on your storage.
+- **Modes:** every change reaches the operating system at once, so a process crash never loses an acknowledged change. `Buffered` flushes to the disk itself at checkpoints and on close; `Grouped` (the default) also every `group_interval` (10 ms) from a background thread, so a power loss can lose at most that interval; `Synced` flushes before each change is applied. Measured on a virtual disk, 2,000 additions of 64 dimensions: not durable 10,000 per second, `Buffered` 3% slower, `Grouped` 11%, `Synced` 2.4 times slower. On real disks a flush costs 0.1 to several milliseconds, so `Synced` can be 10 to 50 times slower there; run `bench_durability` on your storage.
 - **Checkpoints** start a new log segment and write a snapshot as of that point (searches continue; changes wait while it is written), then delete what the kept snapshots (`keep_snapshots`, 2) no longer need. Call them when the log has grown; recovery replays everything since the last one.
 - **Recovery refuses what a crash cannot cause:** damage before the end of the log, a missing segment, a segment of another index. A record cut short at the very end is a crash and is discarded. If the final logged operation fails on replay, it was in progress at the crash (logged, failed, and stopped before its abort record): it is dropped, and a checkpoint taken.
 - **One process per directory** (a lock file); attaching or detaching another log is refused. If a flush fails, or an abort record cannot be written, changes are refused until the next `checkpoint()`, which writes the true state. In `Synced` mode a change reported as failed because its flush failed may still appear after a crash (its record may have reached the disk anyway), as with any database. If the directory is moved, replaced or deleted while the index is open, `checkpoint()` throws `std::runtime_error` and writes nothing there. A directory that lost its `DURABLE` file but holds snapshots or a log is refused with `FormatError`, never started anew.
@@ -788,7 +788,7 @@ index.add(1, token_vectors);                       // 1 to 65,536 vectors, one a
 for (const SearchResult& r : index.search(query_token_vectors, 10)) std::cout << r.id << ' ' << r.distance << '\n';
 ```
 
-Each query vector looks up its nearest stored vectors; the documents these belong to are then compared in full, so the distances returned are exact (for cosine: the number of query vectors minus the MaxSim). Measured on 5,000 texts of 20 to 39 vectors: recall@10 of 0.99 in a tenth of the time of comparing everything. `MaxSimOptions` trades one for the other. For metadata filters, text and durability, use a `multi` [named vector](#named-vectors-collections) of a collection. To re-rank a few candidates by hand, `maxsim()` alone is enough.
+Each query vector looks up its nearest stored vectors; the documents these belong to are then compared in full, so the distances returned are exact (for cosine: the number of query vectors minus the MaxSim). Measured on 5,000 texts of 20 to 39 vectors: recall@10 of 0.99 in a tenth of the time of comparing everything. `MaxSimOptions` trades one for the other: raise `per_vector` (stored vectors looked up for each query vector) and `rescore` (documents compared in full) for recall, lower them for speed. For metadata filters, text and durability, use a `multi` [named vector](#named-vectors-collections) of a collection. To re-rank a few candidates by hand, `maxsim()` alone is enough.
 
 ## Health reports
 
@@ -828,7 +828,7 @@ Updates and removals also repair better as they happen: each removed vector's fo
 
 **Rebuilding** (`rebuild()`, on `HnswIndex` and `FlatIndex`) is the full vacuum, for what upkeep cannot repair in place: compression and IVF lists trained on data that has since moved (see `health()`'s drift figures). It retrains them on the current vectors while the index stays in use: a snapshot is taken under the lock, the new state is built without it (searches and changes continue), and, under the lock again, IDs changed meanwhile are brought up to date and everything is swapped in at once. An HNSW index is rebuilt completely (like `compact()`, which it also replaces), then upkept if the catch-up removed anything; a flat index keeps its rows and gets new codes and list assignments. It needs memory for a second copy of the vectors while it runs; one rebuild runs at a time; a deadline, cancellation or running out of memory leaves the index as it was. Measured: SQ8 trained on narrower data clipped 43% of values, under 1% after a rebuild; IVF lists trained before the data moved fitted it 100 times worse than fresh ones (centroid distance 390 against 4) with the largest list 8.5 times the mean, and after a rebuild 4.0 and 1.5. Drifted lists cost mostly speed, since each probe scans an oversized list: with 2 of 16 probes a query scanned 3,940 vectors before the rebuild and 672 after, about 6 times less work, with recall 0.873 before and 0.874 after. At the same number of probes recall can also dip slightly after retraining, since less is scanned (0.881 to 0.859 on another dataset); raise `probes` to spend some of the saving. With only codes stored, the codec cannot be retrained (nothing to train it on), but IVF lists can, from decoded codes. IDs removed during an HNSW rebuild leave free slots in the new index, which later inserts reuse.
 
-`set_auto_compact(fraction)` runs `compact()` automatically once free slots exceed `fraction` of all slots (off by default; at most 0.9; not saved with the index, so set it again after loading or reopening). The change that crosses the threshold then takes as long as a compaction; a compaction that runs out of memory leaves the index as it was, and the next change tries again.
+`set_auto_compact(fraction)` runs `compact()` automatically once free slots exceed `fraction` of all slots (off by default; at most 0.9; not saved with the index, so set it again after loading or reopening; a durable index keeps it only until the next checkpoint). The change that crosses the threshold then takes as long as a compaction; a compaction that runs out of memory leaves the index as it was, and the next change tries again.
 
 ## Reordering for speed
 
@@ -975,11 +975,11 @@ auto flat = FlatIndex::load("exact.flat");           // the same for FlatIndex
 index.save_mapped("vectors.map");
 LoadOptions trusting;
 trusting.verify_checksum = false;
-auto opened = HnswIndex::open_mmap("vectors.map", trusting);   // microseconds, whatever its size
+auto opened = HnswIndex::open_mmap("vectors.map", trusting);   // microseconds, however many vectors
 auto found = opened->search(query, 10);
 ```
 
-Pages are read as searches touch them, several processes share one copy, and the index may be larger than memory. It is **read-only**: `HnswIndex::load()` reads the same file as an index that can change. `FlatIndex` has the same functions.
+Pages are read as searches touch them, several processes share one copy, and the vectors and links may be larger than memory. Metadata is read into memory on opening, which takes longer the more there is. An index opened so is **read-only**: `HnswIndex::load()` reads the same file as an index that can change. `FlatIndex` has the same functions.
 
 By default `open_mmap()` reads the file once, comparing its checksum and checking every value a search relies on. `verify_checksum = false` skips that: only for files known to be intact, as a damaged one could then give wrong results or crash the program. `load()` takes `LoadOptions` as well and always checks sizes and values. Replace a mapped file by saving over its name (`save_mapped()` does this by renaming); never write into one that is open.
 
@@ -999,15 +999,15 @@ The command-line tool builds indexes from them without any code: see [converting
 
 ## Watching it in production
 
-`observe()` on any index or collection reports every search and change to an `Observer`: Prometheus and OpenTelemetry metrics, a log of what was slow, or your own code. Every Nth search can also have its recall measured.
+`observe()` on any index or collection reports every search and change to an `Observer`: Prometheus and OpenTelemetry metrics, a log of what was slow, or your own code.
 
 ```cpp
 auto metrics = std::make_shared<Metrics>();
-docs.observe(std::make_shared<MetricsObserver>(metrics), {"docs", 1000});   // its name; measure every 1,000th search
-std::string page = metrics->prometheus();                                   // for GET /metrics
+docs.observe(std::make_shared<MetricsObserver>(metrics), {"docs"});   // its name
+std::string page = metrics->prometheus();                             // for GET /metrics
 ```
 
-See [Observability](observability.md) for what is measured. To use collections from other programs, there are [a server](server.md), [a C interface](c-api.md) and [Python](python.md).
+On an `HnswIndex`, `FlatIndex` or `MultiVectorIndex` (not a collection), `{"vectors", 1000}` also measures the recall of every 1,000th search. See [Observability](observability.md) for what is measured. To use collections from other programs, there are [a server](server.md), [a C interface](c-api.md) and [Python](python.md).
 
 ## Threads
 
@@ -1030,8 +1030,8 @@ After `fork()`, the new process has its own copy of an index held in memory and 
 | Exception | When |
 |---|---|
 | `std::invalid_argument` | Wrong dimension; NaN or infinity in a vector, metadata float or radius; an ID already stored; unknown field (strict schema) or wrong type; invalid filter, planner or HNSW settings; an integer above the 64-bit signed range |
-| `std::logic_error` | A change (`add`, `update`, `remove`, `set_metadata`, `compact` and the like) attempted from inside a search on any index, for example from a filter predicate (a change from another thread simply waits); a string-key call on a collection created without `string_ids`; a change to an index opened with `open_mmap()`; `train_codec()` without a codec, or once only codes are kept; `checkpoint()` on an index that is not durable; a second `rebuild()` while one runs |
-| `vecdb::FormatError` (a `std::runtime_error`) | `load` was given a damaged, truncated or unsupported file, or a file of the other index type |
+| `std::logic_error` | A change (`add`, `update`, `remove`, `set_metadata`, `compact` and the like) attempted from inside a search on any index, for example from a filter predicate, or from a progress callback (except `rebuild`'s) (a change from another thread simply waits); a string-key call on a collection created without `string_ids`; a change to an index opened with `open_mmap()`; `train_codec()` without a codec, or once only codes are kept; `checkpoint()` on an index that is not durable; a second `rebuild()` while one runs |
+| `vecdb::FormatError` (a `std::runtime_error`; declared in `serialize.h`) | `load` was given a damaged, truncated or unsupported file, or a file of the other index type |
 | `vecdb::Cancelled` (a `std::runtime_error`) | A deadline or cancel flag stopped `add_batch`, `compact`, `reorder`, `rebuild`, `save` or `save_mapped`; the operation is undone |
 | `std::runtime_error` | `save` or `load` could not open or write a file, or the path to save to is not a file; a durable directory is open already; a durable index is changed in a forked process, or after its log failed (until the next `checkpoint()`); `checkpoint()` when its directory was moved or deleted |
 | `std::bad_alloc` | Out of memory |
@@ -1063,7 +1063,7 @@ Between SQ8's 8 bits and binary's one:
 
 | Codec | Size against floats | Notes |
 |---|---|---|
-| `CodecKind::RaBitQ2`, `RaBitQ4` | 16 and 8 times smaller | Recall@10 of 4-bit codes, re-ranked: 0.98 to 1.00. From the codes alone: 0.93 to 0.95 on vectors like embeddings, 0.66 to 0.90 on synthetic ones with noise in every dimension ([measurements](performance.md)) |
+| `CodecKind::RaBitQ2`, `RaBitQ4` | 16 and 8 times smaller | Recall@10 of 4-bit codes, re-ranked: 0.98 to 1.00. From the codes alone: 0.93 to 0.95 on vectors like embeddings, 0.66 to 0.80 on synthetic ones with noise in every dimension ([measurements](performance.md)) |
 | `CodecKind::PQ4` | 16 times smaller by default | Product quantization with 16 centroids a part. A `FlatIndex` without lists scans 32 codes at once (3 times faster than one at a time, the same results) |
 
 They are used as the [other codecs](#binary-quantization) are: set `quantization.codec`, and keep re-ranking on unless memory matters more than recall.

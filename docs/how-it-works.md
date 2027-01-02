@@ -71,7 +71,7 @@ In measurements on 20,000 clustered vectors, ACORN needed 1.4 to 42 times fewer 
 
 ## Removing and updating vectors
 
-**Removing** a vector hides it from every search at once. With `repair_on_remove` (on by default), its neighbors are relinked to each other, so the graph stays navigable around the gap. The removed vector's slot is reused by the next insertion, so memory stays bounded by the peak number of vectors; `compact()` rebuilds the index from the live vectors and returns memory to the system (it runs on all cores, with the same result whatever their number), when you call it or through automatic maintenance.
+**Removing** a vector hides it from every search at once. With `repair_on_remove` (on by default), its neighbors are relinked to each other, so the graph stays navigable around the gap. The removed vector's slot is reused by the next insertion, so memory stays bounded by the peak number of vectors; `compact()` rebuilds the index from the live vectors and returns memory to the system (it runs on all cores, with the same result whatever their number), when you call it, or by itself once `set_auto_compact(fraction)` is set (off by default).
 
 **Updating** a vector builds the new version in a fresh place, then switches to it in one step: a search sees the old version or the new one, never a half-changed one. Every change is all or nothing, even when memory runs out.
 
@@ -105,4 +105,4 @@ A `Collection` keeps documents with a dense vector, text, a sparse vector, or an
 - [Performance and tuning](performance.md): choosing settings for your data
 - [Benchmarks](benchmarks.md): measuring on your own machine
 - [Architecture and design](architecture.md): the internals
-- [Python](python.md): the same, from Python
+- [Python](python.md): the same from Python, except `DiskIndex` and the standalone `SparseIndex`, which are C++ only

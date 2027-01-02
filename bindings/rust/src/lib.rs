@@ -403,7 +403,8 @@ impl Collection {
             Ok(taken(out).unwrap_or_default())
         }
     }
-    /// As [`Index::observe`].
+    /// As [`Index::observe`], but recall is not measured on collections: `recall_every` has no
+    /// effect.
     pub fn observe(&self, name: Option<&str>, recall_every: usize) -> Result<()> {
         let name = name.map(|n| c_string(n, "name")).transpose()?;
         // SAFETY: as above.

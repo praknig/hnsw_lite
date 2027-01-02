@@ -7,7 +7,7 @@ Most programs need only `FlatIndex` or `HnswIndex` with `SearchOptions`, `Filter
 Invalid input throws `std::invalid_argument`, `std::out_of_range` or `std::length_error`.
 
 
-This is a compact list. The [developer reference](developer-reference.md) explains each method and parameter in detail, with its errors and limits.
+This is a compact list. The [developer reference](developer-reference.md) explains each method and parameter in detail, with its errors and limits. `MultiVectorIndex`, observers and the server are explained in the [user guide](user-guide.md#documents-of-many-vectors-colbert), [Observability](observability.md) and [the server](server.md).
 
 ## `algorithms.h`
 
@@ -121,6 +121,7 @@ Not copyable, movable. Frees its memory in the destructor.
 | `get_distance(metric, isa)` | A specific version, or `nullptr` if this build or CPU cannot run it |
 | `isa_supported(isa)` | True if `isa` is compiled in and this CPU can run it |
 | `active_isa()` | The version `get_distance(metric)` uses |
+| `metric_name(metric)` | `"l2"`, `"inner_product"`, `"cosine"`, `"l1"` or `"hamming"` |
 | `isa_name(isa)` | `"scalar"`, `"avx2"`, `"avx512"`, `"neon"`, `"avx512_vnni"`, `"avx512_fp16"`, `"neon_dotprod"` or `"neon_fp16"` |
 | `pack_bits`, `unpack_bits`, `packed_bits_dim(dim)`, `bits_from_bytes` | For `Metric::Hamming`: vectors of 0s and 1s to and from the packed form indexes store; embeddings that arrive as bytes |
 | `normalize(span<float>)` | Scales a vector to length 1 in place, computing in double so very small vectors work; a zero vector is left unchanged |
@@ -196,6 +197,8 @@ Not copyable, movable. Frees its memory in the destructor.
 | `contains(id)` | Stored and not removed |
 | `search(query, k, ef = 64)` | Up to k approximate closest live vectors; `ef` is raised to at least k and capped at the number of nodes |
 | `size()`, `dim()`, `metric()`, `params()` | Live count and settings |
+| `distances(queries, ids, out)` | The distance of each query to each stored vector named, in `out[q * ids.size() + i]`; throws for an unknown ID |
+| `kept_filter_lists()` | How many lists of a filter's matches are kept for searches that repeat it |
 | `max_level()`, `entry_point()`, `storage()` | Graph inspection, mainly for tests |
 
 ## `metadata.h`
@@ -267,9 +270,9 @@ Not copyable, movable. Frees its memory in the destructor.
 | Name | Description |
 |---|---|
 | `SearchOptions::deadline`, `SearchOptions::cancel` | Stop a search at a moment, or when an `std::atomic<bool>` becomes true; it returns the best results found so far |
-| `SearchOptions::among` | `HnswIndex` (`search`, `search_batch`), `SparseIndex` and `MultiVectorIndex` (`search`): only these IDs, scored exactly, in time proportional to the list (unknown or removed IDs ignored; a filter and predicate still apply). `search_range`, `FlatIndex` and `DiskIndex` refuse it with `std::invalid_argument` |
+| `SearchOptions::among` | `HnswIndex` (`search`, `search_batch`), `SparseIndex` and `MultiVectorIndex` (`search`): only these IDs, scored exactly, in time proportional to the list (unknown or removed IDs ignored; a predicate still applies, and a filter where the index takes one: `MultiVectorIndex` does not). `search_range`, `FlatIndex` and `DiskIndex` refuse it with `std::invalid_argument` |
 | `SearchStats::stopped_early` | Whether a deadline or cancel flag stopped the search |
-| `OperationOptions` (`deadline`, `cancel`, `progress`, `threads`) | Control of `add_batch`, `compact`, `reorder`, `rebuild`, `upkeep`, `save` and `save_mapped`; `progress(done, total)` is called in order, at most about 100 times; `threads`: threads `compact` decides links on (0: one per hardware thread), the result the same whatever the number |
+| `OperationOptions` (`deadline`, `cancel`, `progress`, `threads`) | Control of `add_batch`, `compact`, `reorder`, `rebuild`, `upkeep`, `save` and `save_mapped` of `HnswIndex` and `FlatIndex`, and of `MultiVectorIndex::upkeep` and `rebuild`; `progress(done, total)` is called in order, at most about 100 times, and may search the index but not change any; `threads`: threads `compact` decides links on (0: one per hardware thread), the result the same whatever the number |
 | `Cancelled` (a `std::runtime_error`) | Thrown by a cancelled or late operation, after undoing it |
 
 ## Training and codecs
@@ -316,7 +319,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `write_vectors_file(path, vectors, dim)` | Writes vectors as a `.fbin` file |
 | `DiskIndex::open(path, DiskOpenOptions)` | Opens an index file, verifying everything held in memory |
 | `DiskOpenOptions` | `io_threads` (read each round's nodes concurrently; 0: one after another), `simulated_latency` (delays every read, for tests and benchmarks) |
-| `search(query, k, DiskSearchParams{L, beam_width}, options, &stats)` | Searches from disk; filters, predicates, deadlines; exact distances |
+| `search(query, k, DiskSearchParams{L, beam_width}, options, &stats)` | Searches from disk; filters, predicates, deadlines; exact distances (to the vectors as stored) |
 | `search_batch`, `search_by_id`, `contains`, `get_vector`, `get`, `scan` | As for the in-memory indexes, except that vectors read back are the stored ones: normalized for cosine, and rounded with float16 or bfloat16 storage |
 | `verify()` | Reads and checks every node, which `open()` leaves to the searches; throws `FormatError` if one is damaged |
 | `read_node(node)`, `blocks_read()`, `medoid()`, `codec()`, `metadata()` | Inspection: one node as stored, blocks read since opening, the entry point, the PQ codec, the metadata |
@@ -346,14 +349,14 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `UpkeepStats` | `nodes_repaired`, `links_replaced`, `reconnected`, `unreachable` (afterwards), `complete` (then the churn counters are reset) |
 | `rebuild(RebuildOptions, OperationOptions)` | On `HnswIndex` and `FlatIndex`: retrains the codec (and IVF lists) while the index stays in use, then swaps atomically; returns `RebuildStats`. Cancelled, or out of memory: unchanged. One at a time (`std::logic_error`) |
 | `RebuildOptions`, `RebuildStats` | `retrain` (true); `kept`, `reclaimed`, `caught_up` (IDs changed during the rebuild), `codec_retrained`, `lists_retrained` |
-| `set_auto_compact(fraction)`, `auto_compact()` | Automatic `compact()` once free slots exceed `fraction` of all slots (0: off; at most 0.9); not saved |
+| `set_auto_compact(fraction)`, `auto_compact()` | Automatic `compact()` once free slots exceed `fraction` of all slots (0: off; at most 0.9); not saved in files or snapshots |
 
 ## Durability
 
 | Name | Description |
 |---|---|
 | `open_durable(dir, ...)` | On `HnswIndex` (`dir, dim, metric, params, schema, options, stats`) and `FlatIndex` (`dir, dim, metric, schema, quantization, ivf, options, stats`): creates or recovers a durable directory |
-| `checkpoint()`, `durable()`, `unsynced_log_bytes()` | A snapshot and a new log segment (returns its LSN); whether the index is durable; how much of the log a power failure now would lose |
+| `checkpoint()`, `durable()`, `unsynced_log_bytes()` | A snapshot and a new log segment (returns its LSN); whether the index is durable; how much of the log a power failure now would lose. On every durable class, except that `SparseIndex` has no `durable()` |
 | `DurableOptions` | `keep_snapshots` (2), `durability` (`Buffered`, `Grouped`, `Synced`), `group_interval` (10 ms) |
 | `RecoveryStats` | `created`, `snapshot_lsn`, `fallbacks`, `segments`, `replayed`, `torn_bytes`, `dropped_unfinished` |
 | `attach_log(WalWriter)`, `detach_log()`, `replay(records)` | Lower level: log a non-durable index's changes yourself; replay returns whether an unfinished final operation was dropped |
@@ -412,7 +415,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 | `CollectionHit` | `id`, `key`, `score`, `base_score`, `vector_rank`, `text_rank`, `sparse_rank`, `vector_distance`, `text_score`, `sparse_score`, `vectors`, `metadata`, `text` |
 | `Collection::scan(options)` → `CollectionPage { documents, next }` | Every document, a page at a time in ascending ID order, optionally filtered; `CollectionScanOptions { filter, limit, after, with_vectors, with_text, with_metadata }` |
 | `CollectionOptions::vectors`, `VectorField { name, dim, metric, multi, hnsw }`; `Document::vectors`, `CollectionQuery::vectors`, `CollectionSearchOptions::vector_weights`, `CollectionHit::vectors` | Named vectors |
-| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has most of the collection's operations (not `remove_batch`, `set_metadata_where`, or `set_metadata` by key), on one tenant's documents, and `clear()` |
+| `CollectionOptions::tenant_field`; `Collection::tenant(name)` → `CollectionTenant`; `Collection::tenants()` → `TenantInfo { name, documents }`; `CollectionSearchOptions::tenant`, `all_tenants` | Tenants: `CollectionTenant` has most of the collection's operations (not `remove_batch`, `set_metadata_where`, `remove_expired`, or `set_metadata` by key), on one tenant's documents, and `clear()` |
 | `rebuild(options)` | Every graph built again, text and sparse sides compacted, while searches and changes continue |
 | `vector_index(field, tenant)`, `multivector_index(field, tenant)` | Read-only access to named vectors' indexes |
 
@@ -430,8 +433,8 @@ These are the building blocks of compressed indexes (see the [compression and in
 
 | Name | Description |
 |---|---|
-| `MultiVectorIndex(dim, metric, params)` | Documents of many vectors each, found by MaxSim: `add`, `upsert`, `add_batch(ids, counts, vectors, threads)`, `remove`, `contains`, `size`, `vectors`, `get`, `ids`, `search(query, k, options, maxsim)`, `upkeep`, `rebuild`, `save`, `load`, `index()` |
-| `MaxSimOptions { per_vector, ef, rescore }` | How candidates are looked up (0: chosen from `k`) |
+| `MultiVectorIndex(dim, metric, params)` | Documents of many vectors each, found by MaxSim: `add`, `upsert`, `add_batch(ids, counts, vectors, threads)`, `remove`, `contains`, `size`, `vectors`, `get`, `ids`, `search(query, k, options, maxsim)`, `upkeep`, `rebuild`, `save`, `load`, `index()`. Of `SearchOptions`, `search` takes `predicate`, `among`, `strategy`, `deadline`, `cancel` and `stats`; the others throw `std::invalid_argument` |
+| `MaxSimOptions { per_vector, ef, rescore }` | How candidates are looked up: `per_vector`, the stored vectors looked up for each query vector (0: max(8k, 128)); `ef`, the beam width of those lookups (0, or less than `per_vector`: `per_vector`); `rescore`, the documents then compared in full (0: max(16k, 256)). Higher: better recall, slower |
 | `maxsim(query, document, dim)`, `maxsim_distance(query, document, dim, metric)` | The score and the distance, computed directly |
 
 ## Mapped files and recall targets
@@ -448,7 +451,7 @@ These are the building blocks of compressed indexes (see the [compression and in
 
 | Name | Description |
 |---|---|
-| `observe(observer, ObserveOptions { name, recall_every })` | On every index and collection |
+| `observe(observer, ObserveOptions { name, recall_every })` | On every index and collection (`recall_every`: on `HnswIndex`, `FlatIndex` and `MultiVectorIndex` only) |
 | `Observer { on_search(SearchEvent), on_operation(OperationEvent) }` | Your own; `ObserverList` joins several |
 | `Metrics`: `prometheus()`, `otlp_json(resource)`, `value`, `quantile`, `add`, `set`, `observe`, `describe`, `clear`; `MetricsObserver(metrics)` | Counters and histograms |
 | `LogObserver(function, Options { slow_search, slow_change })` | JSON lines about what was slow or failed |
@@ -467,6 +470,7 @@ See [Observability](observability.md).
 | Name | Description |
 |---|---|
 | `Server(ServerOptions)`: `start`, `run`, `stop`, `add(name, collection)`, `collection(name)`, `collections()`, `metrics()`, `port()`, `url()`, `openapi()` (`server.h`) | HTTP for collections: see [the server](server.md) |
+| `ServerOptions` | `data_dir` (empty: collections in memory), `host` (`127.0.0.1`), `port` (8080; 0: a free one), `api_key`, `read_only_api_key` (a second key, which can only read), `read_only`, `allow_open_access` (listen beyond this machine without a key), `cors_origin`, `threads` (0: one per hardware thread), `max_connections` (1024), `max_body_bytes` (64 MiB), `max_buffered_bytes` (512 MiB, of all requests being read; beyond it, 503), `request_timeout` (30 s), `idle_timeout` (75 s), `log` (called with a line of JSON per request) |
 | `hnsw_lite_c.h` | See [the C interface](c-api.md) |
 
 ## Re-ranking, diversity, dates, expiry and keys

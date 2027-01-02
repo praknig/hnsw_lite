@@ -12,7 +12,13 @@ and distance conventions (squared L2; ``1 - dot`` for "ip"; ``1 - cosine`` for
   builds with different seeds).
 * ``BFIndex.knn_query`` with ``k`` beyond the stored vectors raises ``RuntimeError``,
   as ``Index`` does (hnswlib's ``BFIndex`` reads past its results there: undefined).
-* Not provided: ``index_file_size``, ``get_neighbors``-style internals, and pickling.
+* A label twice in one ``Index.add_items`` call, and ``BFIndex.delete_vector`` of a label
+  that is not there, raise ``RuntimeError`` (hnswlib accepts both).
+* ``Index.set_num_threads`` has no effect: pass ``num_threads`` to ``add_items`` and
+  ``knn_query`` (-1: all cores).
+* NaN and infinity raise ``ValueError``.
+* Not provided: ``index_file_size``, ``BFIndex``'s ``num_threads`` and
+  ``set_num_threads``, ``get_neighbors``-style internals, and pickling.
 
 Kept on purpose, to change no numbers when switching: hnswlib's ``BFIndex`` with
 "cosine" normalizes the stored vectors but not the query, so its distances are

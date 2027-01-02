@@ -23,10 +23,13 @@ docs.call("upsert", &json)?;
 let answer = docs.call("search", r#"{"text": "wireless headphones", "k": 5}"#)?;
 ```
 
-- Building needs CMake 3.20 and a C++20 compiler (GCC 11, Clang 14, Visual Studio 2022 or
+- Building needs CMake 3.20 and a C++20 compiler (GCC 11, Clang 15, Visual Studio 2022 or
   later). `HNSW_LITE_SOURCE_DIR` names other sources than the repository's; with
   `HNSW_LITE_C_LIB_DIR`, an installed shared library (`hnsw_lite_c`) is used instead.
 - Settings, metadata, filters and documents are JSON text (`""`: none), as described in
   [the guide](../../docs/c-api.md): use `serde_json` or any other crate, or write it by hand.
+- Also: `Index::flat`, `open_hnsw` and `open_flat` (durable), `load` and `open_mapped`,
+  `add_batch` and `search_batch`, and `call` for every other operation; `cargo doc --open`
+  describes them.
 - Every type is `Send + Sync`, and every function takes `&self`: share an `Arc<Index>`.
 - `cargo test` runs the tests, `cargo run --example search` an example.

@@ -33,8 +33,11 @@ found, err := docs.Search(hnswlite.M{"vector": query, "text": "headphones", "k":
 - Options, metadata, filters and queries are any values `encoding/json` can write, in the
   forms of [the guide](../../docs/c-api.md). Numbers in metadata come back as `json.Number`,
   so that large integers keep every digit.
-- Errors are `*hnswlite.Error`; `errors.Is(err, hnswlite.ErrBadFile)` and its siblings tell
-  the kinds apart.
+- Errors are `*hnswlite.Error` (after `Close`, plain `ErrClosed`);
+  `errors.Is(err, hnswlite.ErrBadFile)` and its siblings tell the kinds apart.
+- Also: `OpenIndex` (durable), `LoadIndex` and `OpenMapped`, `AddBatch` and `SearchBatch`, a
+  collection's `Get`, `Remove`, `RemoveWhere`, `Count` and `Tenant(name)`, and `Call` for
+  every other operation; `go doc` describes them.
 - Everything may be used from several goroutines. `Close` waits for the calls running; later
   ones return `ErrClosed`.
 - `go test ./...` runs the tests.

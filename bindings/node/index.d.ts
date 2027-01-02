@@ -244,6 +244,7 @@ export class Collection {
   tenants(): Promise<{ name: string; documents: number }[]>;
   save(path: string): Promise<void>;
   checkpoint(): Promise<Id>;
+  /** As Index.observe(), but recall is not measured on collections: `recallEvery` has no effect. */
   observe(name: string | null, options?: { recallEvery?: number }): void;
   close(): Promise<void>;
 }

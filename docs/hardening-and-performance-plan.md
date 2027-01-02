@@ -153,7 +153,7 @@ D1 and D2 were applied in Phase 1; D3 to D5 have been decided and apply when the
 | D2 | May a predicate call back into the index (E2, O3)? | Support re-entrant searches; or forbid it, documented and detected where possible | **Applied: searches allowed, changes refused** with `std::logic_error`. Phase 2's scratch space (O3) must keep searches re-entrant |
 | D3 | Must Flat batch results stay identical to separate searches (O12)? | Identical, using the matrix kernel only to find candidates that are then re-checked exactly; or allow rounding differences | **Decided: the user chooses.** An exact mode (the default) gives results identical to separate searches; a fast mode uses the matrix kernel and accepts tiny rounding differences |
 | D4 | Pursue SQ8 (O6)? | An optional per-index setting; or not until Phase 0 shows memory or bandwidth is the bottleneck | **Decided: offer it as an optional per-index setting** in Phase 4; full-precision floats stay the default |
-| D5 | Must parallel builds be reproducible (O7)? | A reproducible single-threaded mode is enough; or parallel builds reproducible too | **Decided: single-threaded mode is enough.** Parallel builds may differ between runs; a single-threaded mode always gives the identical graph |
+| D5 | Must parallel builds be reproducible (O7)? | A reproducible single-threaded mode is enough; or parallel builds reproducible too | **Decided: single-threaded mode is enough.** Parallel builds may differ between runs; a single-threaded mode always gives the identical graph. (Since 0.4.1 a batch gives the same graph on any number of threads above one.) |
 
 ## Phase 1 results
 
