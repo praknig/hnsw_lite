@@ -808,3 +808,22 @@ TEST(observe, ob13_every_metric_is_described_and_counts_work_of_all_kinds) {
     }
     CHECK(described.count("hnsw_lite_operations_total") == 1);
 }
+
+TEST(observe, ob14_a_range_search_without_a_limit) {
+    // k was the largest 64-bit number, which readers of JSON with double numbers change.
+    struct K : Observer {
+        std::vector<std::size_t> seen;
+        void on_search(const SearchEvent& e) override { seen.push_back(e.k); }
+    };
+    const auto k = std::make_shared<K>();
+    HnswIndex h(2, Metric::L2);
+    FlatIndex f(2, Metric::L2);
+    const std::vector<float> v{1.0f, 0.0f};
+    h.add(1, v);
+    f.add(1, v);
+    h.observe(k);
+    f.observe(k);
+    CHECK(h.search_range(v, 1.0f).size() == 1 && f.search_range(v, 1.0f).size() == 1);
+    CHECK(h.search_range(v, 1.0f, 5).size() == 1 && f.search_range(v, 1.0f, 5).size() == 1);
+    CHECK(k->seen == (std::vector<std::size_t>{0, 0, 5, 5}));
+}

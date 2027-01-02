@@ -3,19 +3,21 @@
 hnsw-lite and other libraries in one process.
 
     pip install hnsw-lite-lib hnswlib faiss-cpu usearch voyager h5py matplotlib numpy
-    python bench/python/concurrent_load.py                       # SIFT: 200,000 vectors, about 20 minutes
+    python bench/python/concurrent_load.py                       # SIFT: 200,000 vectors, about 25 minutes
     python bench/python/concurrent_load.py --synthetic --duration 2 --repeat 1    # a quick look, no download
 
 read scaling   1, 2, 4 and 8 threads search an index that does not change
 mixed load     6 threads search while 2 threads add vectors, one at a time and in
                batches; hnsw-lite in memory and durable (Grouped and Synced)
 
-Every measurement is a process of its own with a freshly built index, and the median
-of --repeat runs is reported with the slowest and the fastest. All libraries use the
+Every library is measured in a process of its own with a freshly built index (one for all
+thread counts of read scaling), and the median of --repeat runs is reported, for the mixed
+load with the slowest and the fastest. All libraries use the
 same M, ef_construction and ef, so recall@10 (measured before the load) is shown beside
 the speed: it should be about equal. hnswlib must not be searched while it is added to,
 so a lock of the caller's goes around every call; USearch, concurrent by design, is
-measured with such a lock and without one. Everything is called from Python,
+measured with such a lock and without one. Durable hnsw-lite is left out with another --M or
+--ef-construction than the defaults: open_durable() takes no graph settings in Python. Everything is called from Python,
 whose own lock (the GIL) limits every library alike.
 
 Results go to --out as concurrent-load.json, .md and two charts, which
@@ -45,6 +47,7 @@ READERS = [1, 2, 4, 8]
 MIXED_READERS, MIXED_WRITERS = 6, 2
 SCALING = ["hnsw-lite", "hnsw-lite-mmap", "hnswlib", "faiss-hnsw", "usearch", "voyager"]
 MIXED = ["hnsw-lite", "hnsw-lite-grouped", "hnsw-lite-synced", "hnswlib-lock", "usearch-lock", "usearch"]
+DURABLE = ("hnsw-lite-grouped", "hnsw-lite-synced")
 LABELS = {"hnsw-lite": "hnsw-lite, in memory", "hnsw-lite-mmap": "hnsw-lite, open_mmap", "hnsw-lite-grouped": "hnsw-lite, durable (Grouped)",
           "hnsw-lite-synced": "hnsw-lite, durable (Synced)", "hnswlib-lock": "hnswlib + lock", "usearch-lock": "USearch + lock",
           "usearch": "USearch, no lock", "faiss-hnsw": "FAISS HNSW", "voyager": "Voyager"}
@@ -60,11 +63,9 @@ def open_index(kind: str, x: np.ndarray, room: int, args, folder: str):
         import hnsw_lite_lib as hl
         p = hl.HnswParams()
         p.M, p.ef_construction = args.M, args.ef_construction
-        if kind in ("hnsw-lite-grouped", "hnsw-lite-synced"):
+        if kind in DURABLE:
             o = hl.DurableOptions()
             o.durability = hl.Durability.GROUPED if kind.endswith("grouped") else hl.Durability.SYNCED
-            if (args.M, args.ef_construction) != (hl.HnswParams().M, hl.HnswParams().ef_construction):
-                raise ValueError("open_durable() takes no graph settings in Python: M and ef_construction must be the defaults")
             index = hl.HnswIndex.open_durable(os.path.join(folder, "durable"), dim, hl.Metric.L2, o)
         else:
             index = hl.HnswIndex(dim, hl.Metric.L2, p)
@@ -328,7 +329,11 @@ def main() -> None:
             "ef_construction": args.ef_construction, "ef": args.ef, "duration": args.duration, "repeat": args.repeat, "threads": os.cpu_count(),
             "cpu": compare.cpu_name(), "python": platform.python_version(), "date": time.strftime("%Y-%m-%d"), "versions": compare.library_versions()}
     failed = []
-    tests = [("scaling", kind, 0) for kind in SCALING] + [("mixed", kind, batch) for batch in args.batches for kind in MIXED]
+    mixed_kinds = MIXED
+    if (args.M, args.ef_construction) != (ap.get_default("M"), ap.get_default("ef_construction")):
+        mixed_kinds = [k for k in MIXED if k not in DURABLE]
+        print("not measured: durable hnsw-lite (open_durable() takes no graph settings in Python, so its M and ef_construction are always the defaults)", flush=True)
+    tests = [("scaling", kind, 0) for kind in SCALING] + [("mixed", kind, batch) for batch in args.batches for kind in mixed_kinds]
     runs: dict = {t: [] for t in tests}
     try:
         for round_ in range(args.repeat):  # round by round, so a slow spell of the machine touches every library

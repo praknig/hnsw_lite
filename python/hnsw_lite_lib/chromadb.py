@@ -395,6 +395,30 @@ class Collection:
         return {**{k: v if k == "ids" or k in chosen else None for k, v in out.items()}, "included": list(include)}
 
 
+# What a configuration may hold (ChromaDB 1.5). Of these, the space, ef_search, ef_construction and
+# max_neighbors are used; the others tune ChromaDB's own storage and threads, which are not here.
+_SETTINGS = {
+    "hnsw": {"space", "ef_construction", "max_neighbors", "ef_search", "num_threads", "batch_size", "sync_threshold", "resize_factor"},
+    "spann": {"space", "ef_construction", "max_neighbors", "ef_search", "search_nprobe", "write_nprobe", "reassign_neighbor_count",
+              "split_threshold", "merge_threshold"},
+}
+
+
+def _index_settings(configuration: Optional[Mapping[str, Any]]) -> dict[str, Any]:
+    """The settings of the index, whichever kind they were written for: every collection is an HNSW graph here."""
+    given = {k: v for k, v in (configuration or {}).items() if v is not None}
+    if "hnsw" in given and "spann" in given:
+        raise ValueError("hnsw and spann cannot both be provided")
+    for kind, known in _SETTINGS.items():
+        if kind in given:
+            settings = {k: v for k, v in dict(given[kind]).items() if v is not None}
+            unknown = sorted(set(settings) - known)
+            if unknown:
+                raise InvalidArgumentError(f"Unknown {kind} configuration: {', '.join(unknown)}")
+            return settings
+    return {}
+
+
 _MEMORY = Catalog(None, "chroma")  # as in ChromaDB, the in-memory clients of a process share their collections
 
 
@@ -427,7 +451,7 @@ class _BaseClient:
                     return self._collection(store, embedding_function)
                 raise InternalError(f"Collection [{name}] already exists")
             md = None if metadata is None else plain(metadata, "metadata")
-            old, new = md or {}, dict((configuration or {}).get("hnsw") or {})  # settings in either of ChromaDB's two places
+            old, new = md or {}, _index_settings(configuration)  # settings in either of ChromaDB's two places
             space = str(new.get("space", old.get("hnsw:space", "l2"))).lower()
             if space not in _SPACES:
                 raise ValueError(f"Unknown space {space!r}; expected one of {sorted(_SPACES)}")

@@ -442,3 +442,34 @@ TEST(json, js11_facets_of_given_documents_of_a_tenant) {
     CHECK(has(ask(c, "facets", R"({"tenant":"nobody","fields":["n"],"ids":[)" + theirs + "]}"), R"("total":0)"));
     CHECK(has(ask(c, "facets", R"({"fields":["n"],"ids":[)" + theirs + "]}"), R"("total":1)"));
 }
+
+TEST(json, js12_dates_in_either_form_and_whose_examples) {
+    CollectionOptions o;
+    o.dim = 2;
+    o.string_ids = true;
+    o.tenant_field = "org";
+    o.ttl.enabled = true;
+    Collection c(o);
+    const auto call = [&](const char* operation, const std::string& arguments) { return json::call(c, operation, J::parse(arguments)); };
+    // expires_at and a decay's origin: a date as text, {"$date": ...} as in metadata, or milliseconds.
+    for (const char* at : {R"("2099-01-01")", R"({"$date":"2099-01-01"})", "4070908800000"})
+        call("upsert", std::string(R"({"tenant":"x","document":{"id":"a","vector":[1,0],"metadata":{"org":"x","seen":{"$date":"2024-05-17"}},"expires_at":)") + at + "}}");
+    CHECK(has(call("get", R"({"id":"a","tenant":"x"})"), R"("expires_at":4070908800000)"));
+    std::string first;
+    for (const char* origin : {R"("2024-05-18")", R"({"$date":"2024-05-18"})", "1715990400000"}) {
+        const std::string hits = call("search", std::string(R"({"vector":[1,0],"tenant":"x","modifiers":{"decay":{"field":"seen","half_life_days":1,"origin":)") + origin + "}}}");
+        if (first.empty()) first = hits;
+        CHECK(has(hits, "base_score") && hits == first);
+    }
+    for (const char* bad : {R"({"$date":5})", R"({"$date":"soon"})", R"({"$day":"2024-05-18"})", "true"})
+        CHECK_THROWS_AS(std::invalid_argument, call("upsert", std::string(R"({"document":{"id":"b","vector":[1,0],"metadata":{"org":"x"},"expires_at":)") + bad + "}}"));
+    // recommend by key, in a collection with tenants, and not said whose: it said "unknown document".
+    try {
+        call("recommend", R"({"positive":["a"]})");
+        CHECK(false);
+    } catch (const std::invalid_argument& e) {
+        CHECK(has(e.what(), "tenant") && !has(e.what(), "unknown"));
+    }
+    CHECK(call("recommend", R"({"positive":["a"],"tenant":"x"})").rfind(R"({"hits":[])", 0) == 0);
+    CHECK_THROWS_AS(std::invalid_argument, call("recommend", R"({"positive":["a"],"tenant":"y"})"));
+}

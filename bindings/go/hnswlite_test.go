@@ -210,6 +210,9 @@ func TestCollections(t *testing.T) {
 	if len(docs) != 3 || docs[1] != nil || docs[2].Text != "grüner <Tee> & mehr" || a.Key != "a" || a.Metadata["n"] != json.Number("1") || a.Sparse.Indices[0] != 3 || a.ExpiresAt == nil || len(a.Vectors["p"].([]any)) != 2 {
 		t.Fatal(docs)
 	}
+	if named := must(c.Search(M{"vectors": M{"p": [][]float32{{1, 0}}}})); len(named) == 0 || named[0].Key != "a" || named[0].Vectors["p"].Rank != 1 {
+		t.Fatal(named)
+	}
 	hits := must(c.Search(M{"text": "tee", "vector": []float32{1, 0}, "with_metadata": true, "with_text": true}))
 	if len(hits) != 2 || hits[0].Score < hits[1].Score {
 		t.Fatal(hits)

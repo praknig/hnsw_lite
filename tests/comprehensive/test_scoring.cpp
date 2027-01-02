@@ -247,3 +247,11 @@ TEST(scoring, sc06_collections) {
     o.modifiers->multipliers[0].min = -1;
     CHECK_THROWS_AS(std::invalid_argument, (void)c.search(q, 10, o));
 }
+
+TEST(scoring, sc07_dates_at_the_ends_of_the_range) {
+    // Any 64-bit number of milliseconds is a date: the smallest was negated, which overflows.
+    constexpr std::int64_t least = std::numeric_limits<std::int64_t>::min(), most = std::numeric_limits<std::int64_t>::max();
+    CHECK(format_date(least) == "-292275055-05-16T16:47:04.192Z" && format_date(most) == "292278994-08-17T07:12:55.807Z");
+    CHECK(format_date(-1) == "1969-12-31T23:59:59.999Z" && format_date(0) == "1970-01-01T00:00:00.000Z");
+    CHECK(format_date(-86400000) == "1969-12-31T00:00:00.000Z" && format_date(-86400001) == "1969-12-30T23:59:59.999Z");
+}

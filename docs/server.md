@@ -21,7 +21,7 @@ curl localhost:8080/collections/articles/search \
 | `GET /collections/{name}` | its settings and sizes |
 | `DELETE /collections/{name}` | delete it, and its files |
 | `PUT /collections/{name}/documents` | store [documents](c-api.md#documents): `{"documents": [...]}`, replacing those stored already |
-| `POST /collections/{name}/documents` | the same, refused if one is stored already |
+| `POST /collections/{name}/documents` | the same, refused (400) if one is stored already; those before it are stored, and the error says how many |
 | `GET /collections/{name}/documents` | a page of them: `?limit=100&after=…&with_vectors=false` (also `with_text`, `with_metadata`); `next` is the `after` of the next page |
 | `GET`, `PUT`, `DELETE /collections/{name}/documents/{id}` | one document; the ID is not repeated in the body. A key with a slash or a space in it is escaped (`a%2Fb`). `DELETE` of one that is not there answers `{"removed": 0}`, not 404 |
 | `PATCH /collections/{name}/documents/{id}` | change metadata: `{"lang": "de", "old": null}` |
@@ -34,7 +34,7 @@ curl localhost:8080/collections/articles/search \
 - **Names** of collections are 1 to 64 of `a-z 0-9 _ -`, beginning with a letter or digit, except `con`, `nul` and the other device names of Windows.
 - **Errors** have a status and say what was wrong: `{"error": {"status": 400, "message": "search: unknown member \"kk\""}}`. 400: the request; 401, 403: the key, a read-only server, or a page of another site; 404: no such thing; 405: another method is meant; 409: not in this state; 413: too large (64 MB unless set otherwise with `--max-body-mb`); 503: too much at once; 408, 421, 431, 501, 505: the request as HTTP; 500: the server failed. A collection made answers 201, a browser's preflight `OPTIONS` 204, everything else that works 200. `HEAD` works wherever `GET` does.
 - **IDs** are 64-bit numbers. JavaScript rounds those above 2^53: use `string_ids` there.
-- **`/metrics`** adds `hnsw_lite_http_requests_total` (by `method`, `route`, `status`), `hnsw_lite_http_request_seconds` (by `method`, `route`) and `hnsw_lite_documents` (by `index`).
+- **`/metrics`** adds `hnsw_lite_http_requests_total` (by `method`, `route`, `status`), `hnsw_lite_http_request_seconds` (by `method`, `route`) and `hnsw_lite_documents` (by `index`). Refused requests count under the route they were for; under `other` are unknown paths, requests that could not be read, and pages of other sites.
 - Clients can be generated from `/openapi.json` (OpenAPI 3.1).
 
 ## Who may use it
@@ -51,7 +51,7 @@ Every collection is a [durable](user-guide.md) one, in a directory of its own un
 
 Clients that are slow, idle or stuck cost a socket, not a thread: one thread reads and writes for all of them, and a pool (`--threads`, one per hardware thread unless given) answers complete requests. A request has 30 seconds to arrive, an idle connection 75 until it is closed; of more than 1024 connections, or more than the process may have open files, the longest idle makes room, once it has been idle for a second (at once when files run out). If all are busy, answers carry `Connection: close` and new clients wait for the places that frees: they take turns, and none loses a request. Reading a request takes up to about 20 times its size in memory, for one made to (many empty values), and far less for vectors.
 
-`--log` prints a line of JSON per request. In a container it must listen on `0.0.0.0`; the repository's image does so, with `--open-access`: without a key, anyone who reaches it may read and delete everything. Give it one (`docker run -e HNSW_LITE_API_KEY=...`) wherever others can reach it.
+`--log` prints a line of JSON per request: `time_ms`, `method`, `path`, `status` and `ms` (`method` and `path` are empty for one refused before it was read whole). In a container it must listen on `0.0.0.0`; the repository's image does so, with `--open-access`: without a key, anyone who reaches it may read and delete everything. Give it one (`docker run -e HNSW_LITE_API_KEY=...`) wherever others can reach it.
 
 ## Inside a program
 
@@ -67,3 +67,18 @@ server.start();                   // on threads of its own; or run(), which retu
 ```
 
 A collection added this way is used by the program and over HTTP at once; it cannot be deleted over HTTP. `server.metrics()` is what `/metrics` reports: [observe](observability.md) with it to add to it. Building with `-DHNSW_LITE_BUILD_SERVER=OFF` leaves the server out of the library.
+
+`ServerOptions` has what the command's options set, and the limits above:
+
+| Option | Default | |
+|---|---|---|
+| `data_dir`, `host`, `port` | none, `"127.0.0.1"`, 8080 | no `data_dir`: in memory. Port 0 takes a free one: see `server.port()` and `server.url()` |
+| `api_key`, `read_only_api_key` | none | the keys |
+| `read_only`, `allow_open_access`, `cors_origin` | false, false, none | as `--read-only`, `--open-access` and `--cors-origin` |
+| `threads` | 0 | that answer requests; 0: one per hardware thread |
+| `max_connections` | 1024 | |
+| `max_body_bytes`, `max_buffered_bytes` | 64 MiB, 512 MiB | of one request, and of all being read at once (beyond it, 503) |
+| `request_timeout`, `idle_timeout` | 30 s, 75 s | |
+| `log` | none | called with each line that `--log` prints |
+
+The command has no option for `max_connections`; neither it nor [Python](python.md#metrics-and-the-server) has one for `max_buffered_bytes` and the timeouts, and Python has no `log`.

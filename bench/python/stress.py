@@ -23,7 +23,7 @@ Phases (each a test with checks, not only a timing):
            every write it reported as done must survive recovery, vector included.
 
 Writes stress-results/stress.json and stress-results/stress.md; exits 1 if any
-check fails. Memory: about (4 x dim + 200) bytes per vector for the index, plus the
+check fails. Memory: about (4 x dim + 290) bytes per vector for the index, plus the
 test's own copy of the data (4 x dim bytes per vector).
 """
 from __future__ import annotations

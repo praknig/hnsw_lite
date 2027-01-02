@@ -319,7 +319,7 @@ std::uint64_t WalWriter::write_record(std::uint8_t type, std::span<const unsigne
     if (type == 0) throw std::invalid_argument("log record type 0 is reserved");
     // A copy made by fork() would write over the records of its parent.
     if (process_ != process_id()) throw std::runtime_error("this process is a copy (fork) of the one that opened the durable index: only that one can change it; open it here instead, once it is closed there");
-    if (payload.size() > wal::kMaxPayload) throw std::invalid_argument("log record payload larger than 1 GiB");  // GCOVR_EXCL_BR_LINE: needs a 1 GiB payload
+    if (payload.size() > wal::kMaxPayload) throw std::invalid_argument("a durable index records each change as one entry of its log, of at most 1 GiB: split this change (add_batch) into smaller ones");  // GCOVR_EXCL_BR_LINE: needs a 1 GiB payload
     std::vector<unsigned char> rec(wal::kRecordHeaderSize + payload.size());
     put<std::uint32_t>(rec.data(), static_cast<std::uint32_t>(payload.size()));
     put<std::uint64_t>(rec.data() + 8, next_lsn_);

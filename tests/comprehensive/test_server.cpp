@@ -876,3 +876,97 @@ TEST(server, sv17_a_relative_data_directory_and_timeouts_of_centuries) {
     std::filesystem::current_path(before);
     CHECK(!elsewhere && std::filesystem::exists(dir.path / "a" / "data" / "x"));
 }
+
+TEST(server, sv18_refused_requests_are_counted_and_logged) {
+    // A refused request was counted under the route "other", so nobody could see which one
+    // fails, and one refused before it was read whole left no line in the log.
+    ServerOptions o;
+    o.api_key = "secret";
+    o.max_body_bytes = 1000;
+    o.port = 0;
+    std::mutex m;
+    std::vector<std::string> lines;
+    o.log = [&](const std::string& l) {
+        const std::lock_guard lock(m);
+        lines.push_back(l);
+    };
+    Server s(o);
+    s.start();
+    const auto metrics = s.metrics();
+    const auto count = [&](const char* method, const char* route, const char* status) {
+        return metrics->value("hnsw_lite_http_requests_total", {{"method", method}, {"route", route}, {"status", status}});
+    };
+    const auto ask = [&](const std::string& method, const std::string& path, const std::string& body = "", const std::string& key = "secret") {
+        Client c(s.port());
+        CHECK(c.send(method + " " + path + " HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer " + key + "\r\nContent-Length: " + std::to_string(body.size()) + "\r\n\r\n" + body));
+        return c.receive();
+    };
+    CHECK(ask("PUT", "/collections/x", R"({"dim":2})") == 201);
+    CHECK(ask("GET", "/collections/nope") == 404 && count("GET", "/collections/{collection}", "404") == 1);
+    CHECK(ask("POST", "/collections/x/search", "{bad") == 400 && count("POST", "/collections/{collection}/search", "400") == 1);
+    CHECK(ask("GET", "/collections/x/documents/7") == 404 && count("GET", "/collections/{collection}/documents/{id}", "404") == 1);
+    CHECK(ask("PATCH", "/collections/x/documents") == 405 && count("PATCH", "/collections/{collection}/documents", "405") == 1);
+    CHECK(ask("POST", "/collections") == 405 && count("POST", "/collections", "405") == 1);
+    CHECK(ask("GET", "/metrics", "", "wrong") == 401 && count("GET", "/metrics", "401") == 1);
+    CHECK(ask("GET", "/nothing") == 404 && ask("GET", "/collections/x/nothing/at/all") == 404 && count("GET", "other", "404") == 2);
+    {
+        const std::lock_guard lock(m);
+        CHECK(lines.size() == 9);
+        lines.clear();
+    }
+    CHECK(ask("PUT", "/collections/x", std::string(2000, ' ')) == 413 && count("other", "other", "413") == 1);
+    const std::lock_guard lock(m);
+    CHECK(lines.size() == 1 && has(lines[0], "\"status\":413") && has(lines[0], "\"method\":\"\"") && has(lines[0], "\"path\":\"\""));
+}
+
+TEST(server, sv20_stopped_from_its_log_function) {
+    // The line of a refused request is written by the thread that reads the connections: the
+    // others are ended by it, so a stop() from there that waited would never return.
+    for (const bool refused : {false, true})
+        for (const bool own_thread : {false, true}) {
+            ServerOptions o = quiet();
+            o.max_body_bytes = 1000;
+            Server* server = nullptr;
+            std::atomic<int> lines{0};
+            o.log = [&](const std::string&) {
+                ++lines;
+                server->stop();
+            };
+            Server s(o);
+            server = &s;
+            std::thread runner;
+            if (own_thread) s.start();
+            else runner = std::thread([&] { s.run(); s.stop(); });  // and after it, from the thread that ran it
+            Client c(s.port());
+            CHECK(c.send("PUT /collections/x HTTP/1.1\r\nHost: localhost\r\nContent-Length: " + std::to_string(refused ? 2000 : 2) + "\r\n\r\n{}"));
+            CHECK(c.receive() == (refused ? 413 : 201));
+            if (runner.joinable()) runner.join();
+            s.stop();
+            CHECK(lines == 1);
+        }
+}
+
+TEST(server, sv19_the_description_of_a_hit_is_complete) {
+    CollectionOptions o;
+    o.dim = 2;
+    o.sparse = true;
+    o.string_ids = true;
+    o.vectors = {VectorField{"title", 2}};
+    Collection c(o);
+    json::call(c, "add", J::parse(R"({"document":{"id":"a","vector":[1,0],"text":"blue shoes","sparse":{"indices":[3],"values":[1]},"vectors":{"title":[1,0]},"metadata":{"n":1}}})"));
+    const J found = J::parse(json::call(c, "search", J::parse(R"({"vector":[1,0],"text":"blue","sparse":{"indices":[3],"values":[1]},"vectors":{"title":[1,0]},"with_metadata":true,"with_text":true,"modifiers":{"multiply":{"field":"n"}}})")));
+    ServerOptions any_port;
+    any_port.port = 0;
+    Server s(any_port);
+    s.start();
+    const std::string answer = once(s, "GET", "/openapi.json");
+    const J described = J::parse(answer.substr(answer.find("\r\n\r\n") + 4));
+    const J& properties = *described.find("components")->find("schemas")->find("Hit")->find("properties");
+    std::size_t members = 0;
+    for (const auto& [name, value] : (*found.find("hits"))[0].object("a hit")) {
+        ++members;
+        if (!properties.find(name)) std::printf("    not described: %s\n", name.c_str());
+        CHECK(properties.find(name) != nullptr);
+    }
+    CHECK(members >= 13);
+}

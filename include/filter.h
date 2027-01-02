@@ -309,8 +309,8 @@ struct PlannerParams {
     /// the graph the ACORN way: only matching vectors are scored, and the search
     /// looks through non-matching neighbors to theirs (two hops) to stay connected.
     /// Measured on 20,000 clustered vectors: 1.4 to 42 times fewer distances than the
-    /// widened graph search below 20% of matches, with recall 0.980 to 1.000. 0
-    /// turns it off (the graph search, as before). See Strategy::ForceAcorn.
+    /// widened graph search below 20% of matches, with recall 0.980 to 1.000. 0: not for
+    /// this reason; set correlation_below to 0 as well for never. See Strategy::ForceAcorn.
     double acorn_below = 0.2;
     /// ACORN's beam: the requested ef times this (at least 1). Matches clustered
     /// away from the query need it (4: recall at least 0.980).
@@ -357,20 +357,6 @@ struct SearchStats {
     bool stopped_early = false;          // a deadline or cancel flag stopped the search: results may be incomplete
 };
 
-/**
- * @brief Optional settings for one search call.
- *
- *  - filter: a metadata condition; only matching vectors are returned.
- *  - predicate: any condition on the user ID, for data outside the index
- *    (permissions, for example). Combined with `filter`, both must pass; the
- *    filter is checked first. It may be called from several threads at once in
- *    batch search, so it must be safe to call concurrently.
- *  - strategy: Auto lets the planner choose; the others override it.
- *  - planner: settings for this query only (otherwise the index's settings).
- *  - stats: if set, filled with what the search did (ignored by batch search).
- *  - range_expand_outside: range search only; how many hops a search may take
- *    through vectors outside the radius to reach more of the region.
- */
 /// How metadata adjusts relevance after a search, evaluated in C++ on the final
 /// candidates (no callback per node). final = (base x every decay x every
 /// multiplier) + every matching bonus. Opt-in: an empty or absent set changes nothing.
@@ -433,6 +419,20 @@ struct ScoreModifiers {
     double apply(double base, const Metadata& md) const;
 };
 
+/**
+ * @brief Optional settings for one search call.
+ *
+ *  - filter: a metadata condition; only matching vectors are returned.
+ *  - predicate: any condition on the user ID, for data outside the index
+ *    (permissions, for example). Combined with `filter`, both must pass; the
+ *    filter is checked first. It may be called from several threads at once in
+ *    batch search, so it must be safe to call concurrently.
+ *  - strategy: Auto lets the planner choose; the others override it.
+ *  - planner: settings for this query only (otherwise the index's settings).
+ *  - stats: if set, filled with what the search did (a batch search sets only stopped_early).
+ *  - range_expand_outside: range search only; how many hops a search may take
+ *    through vectors outside the radius to reach more of the region.
+ */
 struct SearchOptions {
     /// IVF (FlatIndex with IvfParams): lists to probe; 0: the index's default.
     std::size_t probes = 0;
@@ -565,7 +565,8 @@ struct OperationOptions {
     /// Called with (done, total) as work proceeds: starting at (0, total),
     /// never decreasing, at most about 100 times, ending at (total, total) when
     /// the operation succeeds. Calls never overlap, but may come from worker
-    /// threads. It must not use the index (other threads may be changing it).
+    /// threads. It may search, but not change an index: that throws std::logic_error
+    /// (except during rebuild(), whose result then has the change).
     /// If it throws, the operation is undone and the exception passed on.
     std::function<void(std::size_t done, std::size_t total)> progress;
     /// compact(): threads deciding links in parallel (0: one per hardware thread). The

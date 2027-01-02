@@ -612,7 +612,8 @@ def _observe(core, observers, name: str, recall_every: int) -> None:
 
 
 def _index_observe(self, *observers, name: str = "", recall_every: int = 0) -> None:
-    """As Collection.observe()."""
+    """As Collection.observe(); every recall_every-th search also has its recall measured,
+    against an exact scan (0: none)."""
     _observe(self, observers, name, recall_every)
 
 
@@ -1305,8 +1306,8 @@ class Collection(_Documents):
     # -- observability
     def observe(self, *observers, name: str = "", recall_every: int = 0) -> None:
         """Reports searches, changes and maintenance to Metrics and EventLog objects from now
-        on (none: to nobody). `name` tells this collection from others in them; every
-        recall_every-th search of a graph also has its recall measured (0: none)."""
+        on (none: to nobody). `name` tells this collection from others in them. recall_every
+        has no effect here: recall is measured on the index classes only."""
         _observe(self._core, observers, name, recall_every)
 
     def unsynced_log_bytes(self) -> int:
@@ -1423,7 +1424,7 @@ class Server:
 
     data_dir=None keeps those made over HTTP in memory. Without api_key it listens on this
     machine only (allow_open_access=True to insist). The options are those of ServerOptions
-    in server.h."""
+    in server.h; its max_buffered_bytes, timeouts and log are for C++ programs only."""
 
     def __init__(self, data_dir: Optional[str] = None, *, host: str = "127.0.0.1", port: int = 8080, api_key: str = "",
                  read_only_api_key: str = "", read_only: bool = False, allow_open_access: bool = False, cors_origin: str = "",

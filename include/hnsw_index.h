@@ -302,7 +302,7 @@ public:
     ///
     /// **Always complete:** once the filter is accepted, every match is removed;
     /// running out of memory can only leave the graph less repaired around
-    /// them (as remove() would), never a match behind.
+    /// them (unlike remove(), which then keeps the vector), never a match behind.
     std::size_t remove_where(const Filter& filter);
 
     /// Merges `changes` into the metadata of every vector matching `filter`, as
@@ -456,7 +456,8 @@ public:
     const MetadataStore& metadata() const { return metadata_; }
     /// Visited lists kept for reuse by searches (released by compact()).
     std::size_t pooled_visited_lists() const { return visited_pool_.idle_count(); }
-    /// Filters whose match lists are kept for the next searches (dropped by any change).
+    /// Filters whose match lists are kept for the next searches (any change makes
+    /// them outdated: not used again, and freed when the next list is made).
     std::size_t kept_filter_lists() const { return filter_bits_.size(); }
 
     /// Rebuilds the index from the live vectors only, with dense internal

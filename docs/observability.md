@@ -16,12 +16,12 @@ std::string page = metrics->prometheus();  // serve it under /metrics
 | Metric | Kind | Split by (besides `index`, `kind`) |
 | --- | --- | --- |
 | `hnsw_lite_search_seconds` | histogram | `call`: `search`, `search_batch`, `search_range`, `search_groups`, `recommend` |
-| `hnsw_lite_searches_total` | counter | `call`, `strategy` (`graph`, `acorn`, `exact`; `none`: batches, range and group searches, sparse and disk indexes, collection searches by text only, empty indexes), `outcome` (`ok`, `stopped`: by a deadline or cancel flag, `failed`) |
+| `hnsw_lite_searches_total` | counter | `call`, `strategy` (`graph`, `acorn`, `exact`; `none`: batches, range and group searches, sparse and disk indexes, collection searches without a dense vector, empty indexes, failed searches), `outcome` (`ok`, `stopped`: by a deadline or cancel flag, `failed`) |
 | `hnsw_lite_search_results_total` | counter | |
 | `hnsw_lite_search_distances` | histogram | (single searches) |
 | `hnsw_lite_search_ef` | histogram | (single searches of a graph) |
 | `hnsw_lite_search_recall` | histogram | (only with `recall_every`) |
-| `hnsw_lite_operation_seconds` | histogram | `operation`: `add`, `remove_where`, `compact`, `rebuild`, `checkpoint`, `maintain`, `log_sync`, ... |
+| `hnsw_lite_operation_seconds` | histogram | `operation`: `add`, `add_batch`, `update`, `upsert`, `remove`, `remove_batch`, `remove_where`, `set_metadata`, `set_metadata_where`, `train_codec`, `train_lists`, `compact`, `reorder`, `upkeep`, `rebuild`, `checkpoint`, `maintain`, `log_sync` |
 | `hnsw_lite_operations_total` | counter | `operation`, `outcome` |
 | `hnsw_lite_operation_items_total` | counter | `operation` |
 | `hnsw_lite_log_synced_bytes_total` | counter | |
@@ -57,7 +57,9 @@ index.observe(std::make_shared<vecdb::LogObserver>([](const std::string& line) {
 {"time_ms":1766563200000,"event":"search","index":"articles","kind":"hnsw","call":"search","elapsed_us":131072,"outcome":"stopped","k":10,"queries":1,"results":10,"strategy":"graph","ef":64,"distances":18211,"visited":1802}
 ```
 
-`LogObserver::Options` sets what is slow (100 ms by default). `ObserverList` passes events on to several observers, for metrics and logs together.
+`k` is 0 for a range search without `max_results`.
+
+`LogObserver::Options` sets what is slow: `slow_search`, and `slow_change` for changes to one vector and flushes of the log (100 ms each by default). `ObserverList` passes events on to several observers, for metrics and logs together.
 
 ## Your own observer
 

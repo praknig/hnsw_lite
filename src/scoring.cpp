@@ -188,8 +188,9 @@ std::int64_t parse_date(std::string_view s) {
 }
 
 std::string format_date(std::int64_t ms) {
-    std::int64_t days = ms >= 0 ? ms / 86400000 : -((-ms + 86399999) / 86400000);
-    std::int64_t rest = ms - days * 86400000;
+    std::int64_t days = ms / 86400000 - (ms % 86400000 < 0 ? 1 : 0);  // rounded down
+    std::int64_t rest = ms % 86400000;
+    if (rest < 0) rest += 86400000;
     std::int64_t y;
     unsigned m, d;
     civil_from_days(days, y, m, d);

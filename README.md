@@ -40,11 +40,11 @@ from hnsw_lite_lib.qdrant import QdrantClient, models  # replaces: from qdrant_c
 | `faiss` | `IndexFlat*`, `IndexHNSWFlat`, `IndexHNSWSQ`, `IndexIDMap`, `IndexIDMap2`, `index_factory` for these, `write_index`, `read_index`, `serialize_index`, `clone_index`, pickling | IVF, PQ and GPU indexes, `SearchParameters`, clustering |
 | `annoy` | `AnnoyIndex` | |
 | `voyager` | `Index` | its 8-bit storage formats (both become hnsw-lite's SQ8) |
-| `usearch` | `Index` | several vectors a key (`multi=True`), metrics of your own |
+| `usearch` | `Index` | several vectors a key (`multi=True`), metrics other than cosine, L2, inner product, L1 and Hamming |
 | `chromadb` | in memory and `PersistentClient`: collections, `add`, `update`, `upsert`, `get`, `query`, `delete`, `where`, `where_document`, `errors` | servers, tenants, a default embedding model (pass an `embedding_function`) |
-| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion |
+| `qdrant` | `":memory:"` and `path=`: one unnamed vector a point, payloads, filters (values, text, ranges, dates, counts, empty and null fields, ids), `query_points`, `query_batch_points`, `scroll`, `count`, `upload_points` | servers (`url=`), named, sparse and multiple vectors, prefetch and fusion, geo and nested conditions, groups, recommendations |
 
-What is not covered and would change the results raises an error rather than being ignored; settings for storage and tuning are accepted and have no effect. No module reads the files of the library it stands in for: convert those with the commands below. More in [docs/python.md](docs/python.md#coming-from-other-libraries).
+What is not covered and would change the results raises an error rather than being ignored; some settings for storage and tuning (such as `qdrant`'s `hnsw_config`) are accepted and have no effect. No module reads the files of the library it stands in for: convert those with the commands below. More in [docs/python.md](docs/python.md#coming-from-other-libraries).
 
 Convert existing on-disk indexes in one command:
 
@@ -77,7 +77,7 @@ hnsw-lite is compared with other libraries every week, by [scripts in this repos
 
 ## Features
 
-- **Four index types:** `HnswIndex` (approximate graph search: about 14x faster than exact at 99.8% recall on 50,000 vectors), `FlatIndex` (exact, optionally an inverted file), `DiskIndex` (a DiskANN-style graph on disk, for indexes larger than memory) and `SparseIndex` (sparse vectors and BM25, for hybrid search).
+- **Index types:** `HnswIndex` (approximate graph search: about 14x faster than exact at 99.8% recall on 50,000 vectors), `FlatIndex` (exact, optionally an inverted file), `DiskIndex` (a DiskANN-style graph on disk, for indexes larger than memory) and `SparseIndex` (sparse vectors and BM25, for hybrid search). `DiskIndex` and `SparseIndex` are C++ only; collections search text and sparse vectors from every language.
 - **Five distance metrics:** squared Euclidean (L2), inner product, cosine, Manhattan (L1) and Hamming (binary embeddings, a bit per value); inner-product graphs stay connected even when vector lengths vary widely, as in recommendations.
 - **SIMD speed on any CPU:** AVX2, AVX-512 or ARM NEON versions are chosen automatically at runtime.
 - **Updates and real deletion:** `update` and `upsert` replace a vector without ever losing the old one on failure; removed IDs can be reused immediately, and `compact()` rebuilds a heavily changed index in parallel, with the same result whatever the number of threads.
@@ -90,10 +90,10 @@ hnsw-lite is compared with other libraries every week, by [scripts in this repos
 - **Python bindings:** `pip install .`, with NumPy arrays in and out, pandas DataFrames for loading and results, and searches that release the GIL.
 - **Collections:** one object for documents with any of a dense vector, text (BM25) and a learned sparse vector, plus metadata, searched together, durable as a whole, and maintained automatically (upkeep, rebuilds, checkpoints); presets choose the settings.
 - **Named vectors and tenants:** several vectors per document, each with its own graph; and customers kept apart inside one collection, each with indexes of its own.
-- **ColBERT (late interaction):** documents of a vector per token, found by MaxSim.
+- **ColBERT (late interaction), `MultiVectorIndex`:** documents of a vector per token, found by MaxSim.
 - **Hybrid search:** sparse vectors (BM25, SPLADE) in an exact inverted index, fused with dense results by Reciprocal Rank Fusion.
 - **Ask for a recall:** `target_recall = 0.95` instead of a beam width: the index measures itself and chooses.
-- **Files used in place:** `open_mmap()` opens a saved index in microseconds, shared between processes, larger than memory.
+- **Files used in place:** `open_mmap()` uses a file written by `save_mapped()` where it is, shared between processes and larger than memory. By default it reads the file once to check it; without that check it opens in microseconds.
 - **Observability:** Prometheus and OpenTelemetry metrics, a log of slow searches, recall measured on live queries.
 - **An HTTP server** in one dependency-free program, `hnsw-lite serve`, described by OpenAPI.
 - **From other languages:** a stable C interface, and bindings for Rust, Go and Node.js.
@@ -103,7 +103,7 @@ hnsw-lite is compared with other libraries every week, by [scripts in this repos
 - **Disk-based index (DiskANN-style):** indexes larger than memory, built within a memory budget and searched with a few disk reads per query (concurrently), with filters.
 - **Inverted file (IVF, and IVF-PQ):** scan only the lists nearest to a query, with filters and every codec.
 - **Compression (SQ8, binary, PQ, half precision) and Matryoshka truncation:** one byte, four, two or one bits per dimension, one byte per part of the vector (PQ), or two bytes per dimension (float16 and bfloat16, which halve vector memory with almost no recall lost), searched with codes and re-ranked at full precision; or index only the first dimensions of embeddings trained for it; optionally keep only the codes (about a quarter of the memory) (more codecs and index types are [planned](docs/compression-and-index-types-plan.md)).
-- **Faceted search:** counts by field ("120 in English, 40 in French") over everything, a filter's matches or a search's top hits: top values, numeric range buckets, distinct counts. Payload indexes keep posting lists, so selective filters and facets read only matching documents (measured: up to 1,532× faster on 300,000 documents)
+- **Faceted search:** counts by field ("120 in English, 40 in French") over everything, a filter's matches or a search's top hits: top values, numeric range buckets, distinct counts. Payload indexes keep posting lists, so selective filters and facets read only matching documents (measured on 300,000 documents with a filter matching 0.1%: searches 158× faster, facets 65×)
 - **The `hnsw-lite` command-line tool:** `inspect`, `verify`, `health` and `export` (JSON Lines or CSV) for any file or durable directory, without changing it (`health` needs dense vectors, so not for a sparse index or a collection of text only; `export` not for a disk index); `compact`, `convert` (also from `.fvecs` and JSON Lines) and `serve`
 - **The API of 7 Python libraries:** `from hnsw_lite_lib import hnswlib, faiss, annoy, voyager, usearch, chromadb, qdrant` has the core of hnswlib, Faiss, Annoy, Voyager, USearch, local ChromaDB and local Qdrant ([what is covered](#trying-it-on-existing-code)), tested against each library itself
 - **Data in and out:** Arrow and Parquet (streamed), and importers from hnswlib files, FAISS indexes and Chroma collections
@@ -117,7 +117,7 @@ hnsw-lite is compared with other libraries every week, by [scripts in this repos
 
 ### 1. Build and run the tests
 
-You need a C++20 compiler (GCC 11, Clang 14 or Visual Studio 2022 or newer) and CMake 3.20 or newer.
+You need a C++20 compiler (GCC 11, Clang 15 or Visual Studio 2022 or newer) and CMake 3.20 or newer.
 
 ```bash
 git clone https://github.com/praknig/hnsw_lite.git
@@ -290,11 +290,11 @@ See [Benchmarks](docs/benchmarks.md#nightly-benchmark) for running it yourself.
 | [Observability](docs/observability.md) | Metrics for Prometheus and OpenTelemetry, a log of slow searches, measured recall |
 | [Server](docs/server.md) | Collections over HTTP: `hnsw-lite serve`, or inside your program |
 | [C interface](docs/c-api.md) | The stable C interface, and the [Rust](bindings/rust), [Go](bindings/go) and [Node.js](bindings/node) bindings on it |
-| [Benchmarks](docs/benchmarks.md) | Comparing hnsw-lite with hnswlib, FAISS and USearch on your machine: running the script, fairness, reading results |
+| [Benchmarks](docs/benchmarks.md) | Comparing hnsw-lite with hnswlib, FAISS, USearch, Voyager, LanceDB and Chroma on your machine: running the script, fairness, reading results |
 | [API reference](docs/api-reference.md) | Every public class and function |
 | [Performance and tuning](docs/performance.md) | Benchmarks and how to choose settings |
 | [Architecture and design](docs/architecture.md) | How it works inside: memory layout, SIMD kernels, the HNSW graph, filters and the query planner |
-| [Testing](docs/testing.md) | The 1,197 tests, code coverage, continuous integration, and bugs found by testing |
+| [Testing](docs/testing.md) | The 1,206 tests, code coverage, continuous integration, and bugs found by testing |
 | [Project notes](docs/project-notes.md) | Limitations, the roadmap, and references |
 | [Core capabilities plan](docs/core-capabilities-plan.md) and [its test plan](docs/core-capabilities-test-plan.md) | The original designs and test scenarios for deletion, updates, saving and loading, and thread safety (all implemented) |
 | [Hardening and performance plan](docs/hardening-and-performance-plan.md) | Edge cases, optimizations and their order, with the status of each phase |

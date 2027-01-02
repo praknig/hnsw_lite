@@ -229,7 +229,7 @@ hnsw-lite/
 ├── bindings/                   # Rust, Go and Node.js, on the C interface
 ├── tests/
 │   ├── data/                   # Golden files of format versions 1 to 3 (flat, HNSW, IVF, codecs), for compatibility; the vocabulary the English stemmer is checked against
-│   ├── comprehensive/          # All 1,197 tests, one file per group, with a built-in runner (test_main.cpp)
+│   ├── comprehensive/          # All 1,206 tests, one file per group, with a built-in runner (test_main.cpp)
 │   ├── test_adversarial.cpp    # Tries to break it: absurd sizes, leaks, unbounded growth
 │   ├── test_races.cpp          # Threads deliberately colliding on every kind of operation
 │   ├── test_c_abi.c            # The C interface, used from C
@@ -358,13 +358,13 @@ Cosine normally needs both vectors' lengths on every call. Instead, vectors are 
 | AVX2 + FMA | 8 | 32 per step | Most x86 CPUs since about 2013 |
 | AVX-512 (F and BW) | 16 | 64 per step | Newer Intel server CPUs, AMD Zen 4 and later (a CPU with F but not BW uses AVX2) |
 
-Each SIMD kernel works in three stages:
+Each SIMD kernel for L2, inner product, cosine and L1 works in three stages (Hamming counts differing bits, one register at a time):
 
 1. **Main loop** with **4 independent running sums**. A single running sum forces every addition to wait for the previous one; four sums let the CPU work on four additions at once. FMA (fused multiply-add) does each multiply and add in one instruction.
 2. **Leftover loop**, one register at a time, for lengths that are not a multiple of the main-loop size.
 3. **Final reduction**: the running sums are combined and the values inside the register are added into one number.
 
-Because Layer 1 pads every row to a multiple of 16 floats, no kernel ever needs a scalar tail loop. Kernels use unaligned load instructions, which are as fast as aligned loads on aligned data and never crash on unaligned input.
+Because Layer 1 pads every row to a multiple of 16 floats, no kernel for float vectors needs a scalar tail loop. (Codes are not padded, so most kernels for them have one.) Kernels use unaligned load instructions, which are as fast as aligned loads on aligned data and never crash on unaligned input.
 
 ### Runtime dispatch
 
@@ -445,9 +445,9 @@ Cost: one distance per stored vector. Exact without a codec or an inverted file;
 
 **Neighbor heuristic.** Candidates are considered closest first; one is kept only if it is closer to the base node than to every neighbor already kept. This keeps links pointing in different directions instead of into one cluster, which keeps the graph navigable. When a neighbor's list is full, the heuristic re-selects that list from its old links plus the new node. These choices match hnswlib.
 
-One addition beyond hnswlib: a candidate that is a **bit-identical copy** of an already-kept neighbor is skipped. Identical vectors are all at distance 0 from each other, a tie, so the plain rule keeps every copy, and lists near a cluster of duplicates fill up with copies of one point. In testing with 200 identical vectors among 200 random ones, this cut links to the rest of the graph and made 44 of the random vectors unreachable; with the copy check, every random vector stays reachable. The check uses `memcmp`, which stops at the first differing byte, so it costs almost nothing, and on data without duplicates the graph is unchanged.
+One addition beyond hnswlib: a candidate that is a **bit-identical copy** of an already-kept neighbor is skipped. Identical vectors are all at distance 0 from each other, a tie, so the plain rule keeps every copy, and lists near a cluster of duplicates fill up with copies of one point. In testing with 200 identical vectors among 200 random ones, this cut links to the rest of the graph and made 44 of the random vectors unreachable; with the copy check, every random vector stays reachable. Vectors are compared only when their distance allows a copy (see "Copies, checked only when possible" under [Compressed indexes](#compressed-indexes)), so the check costs almost nothing, and on data without duplicates the graph is unchanged.
 
-**Threading.** Each search borrows its own `VisitedList` from a mutex-protected pool and returns it automatically through an RAII handle, so any number of searches run at once. How searches and changes share an index is described in [Thread safety](#thread-safety).
+**Threading.** Each search borrows its own `VisitedList` from a mutex-protected pool and returns it automatically through an RAII handle, so any number of searches run at once. A list marks nodes with one byte each up to 262,144 nodes and with one bit each beyond: a change to it must be tested at both sizes. How searches and changes share an index is described in [Thread safety](#thread-safety).
 
 ### Updating vectors
 
@@ -468,12 +468,20 @@ A failure in steps 1 to 3 abandons the new version like a failed insert, restori
 
 | Section | Flat | HNSW |
 |---|---|---|
-| `CONF` | Dimension, metric; version 3: truncation, keep-full-vectors and vector-values flags | Dimension, metric, `M`, `ef_construction`, seed, graph repair, the planner's `max_exact_matches`, `max_exact_fraction`, `sample_size` and `max_ef_multiplier`; version 3: the same three, then the planner's other five settings if one of them differs from its default |
+| `CONF` | Dimension, metric; version 3: truncation, what is kept of the vectors as given, and the vector-values flag | Dimension, metric, `M`, `ef_construction`, seed, graph repair, the planner's `max_exact_matches`, `max_exact_fraction`, `sample_size` and `max_ef_multiplier`; version 3: the same three, then the planner's other five settings if one of them differs from its default |
 | `NODE` | Each vector with its user ID; the vector as given when kept (cosine since version 2, truncation in version 3); no vector values with codes only (version 3) | Each slot, live or removed: user ID, removed flag, level, vector (none with codes only), the vector as given when kept, then the links on each level |
 | `CODC` (version 3) | Quantization settings; when trained, the codec's state and every slot's code; the number of PQ parts last | The same |
 | `IVFL` (version 3) | Inverted-file settings; when trained, the centroids and each row's list | |
 | `STAT` | | Entry point, top level, free slots in reuse order, the random generator's state |
 | `META` | Metadata | Metadata: schema mode, fields (name, type, indexed), string dictionary, then each field's rows in slot order |
+
+The other kinds of file have the same frame. The header's index kind is 1 for Flat, 2 HNSW, 3 sparse, 4 collection, 5 multivector:
+
+| Kind | Sections |
+|---|---|
+| Sparse | `SDOC` (documents), `SMET` (metadata) |
+| Multivector | `MROW` (each document's ID and number of vectors, free rows), `MTOK` (the HNSW file of all the vectors, whole) |
+| Collection | `CCFG` (settings), `CDOC` (each slot's ID and text, free slots), `CMET` (metadata), `CSID` (the files of all sides, whole, one after another; with tenants, a set of empty ones for their settings, then one set per tenant) |
 
 **Design choices:**
 - **The graph is saved logically** (levels and link lists) and rebuilt on load, so files do not depend on memory addresses. The arena's raw pointers are never written.
@@ -503,7 +511,7 @@ Each index holds an `IndexLock`: searches, saves and lookups take it shared, cha
 
 **Nesting and deadlock freedom.** Predicates may search indexes, including the one being filtered, and batch tasks run on pool threads on behalf of a caller that already holds the lock. Each thread therefore records which indexes it is inside (a small fixed array, no allocation; nesting deeper than 64 throws `std::logic_error`), and two rules apply:
 
-1. **No change from inside any index operation.** It throws `std::logic_error`. A change nested in a read is what creates lock cycles: thread 1 inside a search of A changes B while thread 2 inside a search of B searches A.
+1. **No change from inside any index operation**, a progress callback included. It throws `std::logic_error`. A change nested in a read is what creates lock cycles: thread 1 inside a search of A changes B while thread 2 inside a search of B searches A.
 2. **Nested reads skip the writer queue.** A search started from inside an index operation waits only for a change that is running, not for queued ones. A read of the same index does not lock again at all, and batch tasks inherit their caller's read (`IndexLock::Hold`).
 
 Together these make a cycle impossible: a thread holding a lock waits only for a running change, and a running change, which by rule 1 holds no other lock and starts no nested operation, always finishes. An early version without rule 2 deadlocked in exactly the crossed-predicate pattern; test `c18` now checks it under a watchdog.
@@ -524,7 +532,7 @@ The former path, one change holding the lock alone, is kept for the tests, which
 
 **Searches** do not pass a deadline through every internal function. The public search installs a `detail::SearchStopScope` for its duration: a thread-local pointer to the search's deadline and cancel flag, restoring the previous one afterwards, so a search inside a predicate has its own. The inner loops (graph search, exact scans, range searches, Flat's tiles) call `detail::search_should_stop()` every 32 graph steps or 256 rows; with no deadline it costs one thread-local read. On stopping, a loop simply ends, so the results are the best found so far. When the scope ends, after the search has written its statistics, it sets `SearchStats::stopped_early`. Batch searches install one scope per worker task. Inserts use the same search code but never install a scope, so they are unaffected.
 
-**Long operations** use `detail::OperationControl`: it checks the cancel flag and deadline, throwing `Cancelled`, and reports progress under a mutex (monotonic, about once per percent). Each operation is built so that a throw at any check undoes it: `add_batch` rolls back, `compact` discards the replacement it was building, and a save to a path removes its temporary file. The final progress report happens before the work becomes permanent (inside `add_batch`'s rollback scope, before `compact`'s commit, before a save's rename), so a callback that throws then still undoes the operation.
+**Long operations** use `detail::OperationControl`: it checks the cancel flag and deadline, throwing `Cancelled`, and reports progress under a mutex (monotonic, about once per percent). Each operation is built so that a throw at any check undoes it: `add_batch` rolls back, `compact` discards the replacement it was building, and a save to a path removes its temporary file. The final progress report happens before the work becomes permanent (inside `add_batch`'s rollback scope, before `compact`'s commit, before a save's rename), so a callback that throws then still undoes the operation. `add_batch` calls it between its steps too, when no lock is held: the thread is then marked as inside the index (`IndexLock::Hold`), so that a change from the callback is refused as elsewhere. `rebuild` does not do this: it builds without the lock, and catches up with changes from its callback as with any others.
 
 ### Training and codecs
 
@@ -592,7 +600,7 @@ An index with a codec keeps, besides its full-precision vectors, one code per sl
 
 **Keeping only codes.** With a trained codec (SQ8, binary, PQ, RaBitQ) and `keep_full_vectors = false`, training ends by dropping the float vectors: `VectorStore::drop_values()` frees them but keeps counting rows, so slot numbers, removal, reuse and swap-with-last work unchanged, and reading a value afterwards throws `std::logic_error` (a safety net for any missed read). Every read of a stored vector goes through `stored_padded` / `stored_copy` (the floats, or decoded from the code); `distance_to` decodes when no code table is installed, and `distance_between` first installs a full-precision marker so it never compares with an outer search's table; encoding uses the freshly prepared input; `same_vector` compares codes; re-ranking is off; `compact` rebuilds a codes-only index's graph from decoded vectors and copies the codes. Training again is refused: it could only learn from decoded vectors.
 
-**File format version 3** adds the truncation setting, the keep-full-vectors flag and the vector-values flag at the end of `CONF` (with codes only, `NODE` records hold no vector values, and loading checks that `CODC` then holds a trained codec) (the vector records that follow need it to know their size) and a `CODC` section after the vectors: the quantization settings, a flag for whether the codec is trained, and if so the codec's state (for SQ8, each dimension's minimum and step) and every slot's code. Versions 1 and 2 load without a codec. A golden file with an SQ8-trained index (`golden_hnsw_sq8_v3.bin`) must be reproduced byte for byte on every platform, which checks that every CPU encodes identically.
+**File format version 3** adds the truncation setting, a byte for what is kept of the vectors as given (0 nothing, 1 exact copies, 2 no copies, only the stored vectors, 3 float16 copies; versions of the library from before `originals` refuse 2 and 3) and the vector-values flag at the end of `CONF` (with codes only, `NODE` records hold no vector values, and loading checks that `CODC` then holds a trained codec) (the vector records that follow need it to know their size) and a `CODC` section after the vectors: the quantization settings, a flag for whether the codec is trained, and if so the codec's state (for SQ8, each dimension's minimum and step) and every slot's code. Versions 1 and 2 load without a codec. A golden file with an SQ8-trained index (`golden_hnsw_sq8_v3.bin`) must be reproduced byte for byte on every platform, which checks that every CPU encodes identically.
 
 ## Search features design
 
@@ -635,7 +643,7 @@ Filters are checked against each index's schema when used (type errors throw `st
 
 ### Reordering for locality
 
-`reorder()` renumbers the nodes of the existing graph without changing it. The order: breadth-first over level 0 from the entry point (unreachable live nodes after it), then grouped by each node's nearest of n/1,024 k-means centroids (trained on 10,000 sampled vectors, more above 2.5 million, seed fixed, assignment on all cores), breadth-first within a group. A node's neighbors are near it in space, so mostly in its group, so near it in memory: on 4,000 clustered vectors the share of level-0 neighbors stored within 128 positions rose from 8% to 17%, within 1,024 from 52% to 69%. (Breadth-first order alone barely helps at this degree: its frontier grows about 2M-fold per step. An average gap misleads, being dominated by HNSW's deliberately long links.) The copy is built completely before the commit; codes are copied byte for byte. Small (under 1,024 vectors), Hamming and codes-only indexes keep the breadth-first order.
+`reorder()` renumbers the nodes of the existing graph and keeps its links; only removed slots, and the links to them, are dropped. The order: breadth-first over level 0 from the entry point (unreachable live nodes after it), then grouped by each node's nearest of n/1,024 (at most 4,096) k-means centroids (trained on 10,000 sampled vectors, more above 2.5 million, seed fixed, assignment on all cores), breadth-first within a group. A node's neighbors are near it in space, so mostly in its group, so near it in memory: on 4,000 clustered vectors the share of level-0 neighbors stored within 128 positions rose from 8% to 17%, within 1,024 from 52% to 69%. (Breadth-first order alone barely helps at this degree: its frontier grows about 2M-fold per step. An average gap misleads, being dominated by HNSW's deliberately long links.) The copy is built completely before the commit; codes are copied byte for byte. Small (under 1,024 vectors), Hamming and codes-only indexes keep the breadth-first order.
 
 ### Re-ranking, diversity, expiry and keys
 
@@ -652,16 +660,16 @@ A search computes thousands of distances, and each one has four possible paths: 
 A filtered HNSW search can either scan the matching vectors exactly, or search the graph while treating non-matching vectors like removed ones (traveled through, never returned). The planner chooses per query:
 
 1. **Estimate the number of matches:** exactly from the payload index when the filter allows it (and there is no predicate), exactly by checking every slot when the index is no larger than the sample size, otherwise from a deterministic sample of 256 live vectors.
-2. **Choose:** exact search if the expected matches are at most `max_exact_matches` (default 2,000) **or** their fraction is at most `max_exact_fraction` (default 1%), or if the matches, **counted**, are at most 3 and 25 times these limits (3%, 50,000); otherwise **ACORN** below `acorn_below` (20%), with the beam multiplied by `acorn_ef_multiplier` (4); otherwise graph search, with `ef` widened by 1 / selectivity, up to `max_ef_multiplier` (32) times.
+2. **Choose:** exact search if the expected matches are at most `max_exact_matches` (default 2,000) **or** their fraction is at most `max_exact_fraction` (default 1%), or if the matches, **counted**, are at most 25 times that number (50,000) and at most 3 times that fraction (3%); otherwise **ACORN** below `acorn_below` (20%), with the beam multiplied by `acorn_ef_multiplier` (4); otherwise graph search, with `ef` widened by 1 / selectivity, up to `max_ef_multiplier` (32) times.
 3. **Count when it matters:** if the sample says ACORN or exact search, `search_impl` makes the filter's match list (`CompiledFilter::fill_bitset`, one bit per slot, from posting lists or the columns) and plans again with the exact count. Both strategies need the list anyway. Not for predicates, which may be slow.
 
 **Kept match lists.** `FilterBitsCache` holds the lists of the last 8 filters, by the compiled filter's bytes (`CompiledFilter::key()`) and by `IndexLock::writes()`, a number every change of the index raises: a list made before any change is never used after it. Searches hold the lock while they read, so the number cannot move under them.
 
 **`target_recall`.** Instead of an `ef`, a search may ask for a share of the true neighbors: the index measures, per `k`, what each `ef` finds on its own vectors (`EfCurve`), and takes the smallest that is enough. The trial queries are stored vectors, each moved by the difference between two others that are neighbors. Given real queries (`tune_ef`), it also measures stopping once everything left to visit is more than some ratio times as far as the best max(k, 10)-th found, and takes that where it computes fewer distances; not learned from made-up queries, whose distances mislead it, nor for inner products, whose distances can be below 0, nor used with a filter, which is planned around an `ef`.
 
-**Correlated filters.** Before searching the graph, the planner looks at the nodes around where the search arrives. If fewer than `correlation_below` (a quarter) of the matches to be expected there match, the search starts from `seeds` (64) of the matching vectors instead, spread over the index (`PlanReason::Correlated`).
+**Correlated filters.** Before searching the graph, the planner looks at up to 256 neighbors, within two hops, of the node where the search arrives. It concludes nothing unless at least 4 matches were to be expected among them. If fewer than `correlation_below` (a quarter) of the matches to be expected there match, the search starts from `seeds` (64) of the matching vectors instead, spread over the index (`PlanReason::Correlated`): an ACORN search with twice ACORN's usual beam.
 
-**The exact fallback.** The estimate cannot see correlation between a filter and the vectors: a filter matching whole clusters looks like any other of its size, but a graph search finds its matches only after crossing much of the graph (measured on 30,000 clustered vectors, a filter matching 3 of 30 clusters and queries far from them: 24,040 distances per query for about 3,000 matches, 5,280 with the fallback). So a graph or ACORN search the planner chose carries a budget of distances (`fallback_factor` times the estimated matches, at least 4 × ef), checked as `search_level` and `acorn_level0` expand nodes; past it, `search_impl` runs the exact scan instead, whose results it returns. The cost is at most (fallback_factor + 1) times the exact scan's, recall never lower.
+**The exact fallback.** The estimate cannot see correlation between a filter and the vectors: a filter matching whole clusters looks like any other of its size, but a graph search finds its matches only after crossing much of the graph (measured with `correlation_below = 0`, since most such searches now start among the matches; on 30,000 clustered vectors, a filter matching 3 of 30 clusters and queries far from them: 24,040 distances per query for about 3,000 matches, 5,280 with the fallback). So a graph or ACORN search the planner chose carries a budget of distances (`fallback_factor` times the estimated matches, at least 4 × ef), checked as `search_level` and `acorn_level0` expand nodes; past it, `search_impl` runs the exact scan instead, whose results it returns. The cost is at most (fallback_factor + 1) times the exact scan's, recall never lower.
 
 **ACORN** (`acorn_level0`, after Patel et al., SIGMOD 2024, the variant needing no extra links): the upper levels are descended greedily, ignoring the filter; on level 0 only eligible nodes are scored and enter the beam, and an ineligible neighbor is looked through once (its own neighbors are considered, unscored). The starting node is only traversed if it is ineligible. If fewer than k eligible nodes are found (the matches lie beyond two hops of where the search went), the search falls back to the ordinary filtered search with the beam widened by `max_ef_multiplier`, so results are never worse than without ACORN.
 
@@ -673,7 +681,7 @@ Settings live in `PlannerParams`, per index (`set_planner_params`) or per query 
 
 ### Batch search
 
-`search_batch(queries, k, ...)` takes the queries back to back in one buffer and returns one result list per query. Every query is validated before any work. HNSW spreads queries over a reusable thread pool. Flat uses **tiling**: a block of 256 stored vectors is compared with a chunk of 16 queries, so each vector loaded into the cache serves 16 queries instead of one. Results are identical to separate `search` calls, whatever the thread count.
+`search_batch(queries, k, ...)` takes the queries back to back in one buffer and returns one result list per query. Every query is validated before any work. HNSW spreads queries over a reusable thread pool. Flat, when it scans full vectors, uses **tiling**: a block of 256 stored vectors is compared with a chunk of 16 queries, so each vector loaded into the cache serves 16 queries instead of one; with a trained codec or inverted file, each query scans on its own. Results are identical to separate `search` calls, whatever the thread count.
 
 ### Range search
 

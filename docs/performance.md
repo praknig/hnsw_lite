@@ -47,7 +47,7 @@ Every workload was profiled with Callgrind (instruction counts: deterministic, u
 | Writes to collections and sparse indexes | `v.reserve(v.size() + 1)` before each insertion allocates exactly one more slot, so every insertion copied the whole array, including every posting list a document touches: quadratic | Geometric growth (`reserve_one_more`) | 1.28x fewer instructions at 3,000 documents, growing with size |
 | Bulk removals with payload indexes (`remove_where`, `remove_batch`) | Each removed row shifted whole posting lists: quadratic | Posting lists left alone during the batch, then rebuilt in one pass (O(rows + entries)); nothing allocates, since lists only shrink; batches under 32 rows keep the per-row path | 61x at 200,000 rows; a million rows in 0.23 s (about 30 s before) |
 | Filters in exact scans | The filter tree walked once per row (about 145 instructions for two conditions) | Evaluated a column at a time into a bitmap, with the column's arrays held in locals and the operator as a branch-free mask; ranges, lists, tags and geo filters keep the row evaluator | Filtered searches 2.65x fewer instructions; about 29 per row |
-| Hybrid fusion | Every candidate built as a full hit (metadata, text, key) in a hash map, then sorted | Candidates ranked as 48-byte records; full hits built only for those returned | Group-by 1.23x faster; results bit-identical |
+| Hybrid fusion | Every candidate built as a full hit (metadata, text, key) in a hash map, then sorted | Candidates ranked as small records; full hits built only for those returned | Group-by 1.23x faster; results bit-identical |
 | Checksums (every file) | CRC-32 one byte at a time, with a guard checked per call | Slicing-by-8 over tables built at compile time: the same CRC | Reading 3.07x fewer instructions |
 | `in(...)` and tag filters, `has_all_tags`, tags on writing and loading | Repeats found by linear search: quadratic in the number of values (and on loading, in what a damaged file claims) | Sorting, or a sorted copy for lists over 16 values (shorter lists unchanged, without allocating) | `in` with 40,000 values 5.7x faster |
 
@@ -320,7 +320,7 @@ Measured on the same laptop (20 threads) after removing 39% of the vectors, befo
 
 ### Filtered search: the beam multiplier
 
-Between the planner's exact cases (few matches) and unfiltered search, a filtered graph search widens its beam by up to `1 / selectivity`, capped by `PlannerParams::max_ef_multiplier` (default 32). The search already explores until it has enough *matching* results, so widening matters only where the graph is hard to navigate. Measured, recall@10 and time per query at 30% selectivity (50,000 vectors; 30,000 for 384 dimensions):
+Above ACORN's range (from 20% of matches up, `PlannerParams::acorn_below`), a filtered graph search widens its beam by `1 / selectivity`, capped by `max_ef_multiplier` (default 32). That is at most 5 times, so the cap matters only if set below 5, if `acorn_below` is lowered, or for the graph search that takes over when ACORN finds too few matches. The search already explores until it has enough *matching* results, so widening matters only where the graph is hard to navigate. Measured, recall@10 and time per query at 30% selectivity (50,000 vectors; 30,000 for 384 dimensions):
 
 | Data | Multiplier 1 | 2 | default |
 |---|---|---|---|
@@ -328,7 +328,7 @@ Between the planner's exact cases (few matches) and unfiltered search, a filtere
 | harder 384-d cosine, filter correlated with clusters | 0.996, 0.33 ms | 0.998, 0.40 ms | 0.999, 0.56 ms |
 | uniform random 32-d (the hardest case) | 0.976, 0.21 ms | 0.997, 0.36 ms | 1.000, 0.59 ms |
 
-At 1%, 3% and 10% the multiplier changed nothing measurable (the planner scans exactly, or the cap is not reached). The default favors recall; on data like real embeddings, `max_ef_multiplier = 2` (per search through `SearchOptions::planner`, or per index) is up to 2.5 times faster for the same recall: measure on yours. A filter correlated with the data, whose matches lie away from the query, can exhaust the graph search's budget; the search then scans the matches exactly (correct, and bounded at about twice the cost of scanning them directly), which is what makes such filters slow on large indexes.
+At 1%, 3% and 10% the multiplier changed nothing measurable (there the planner scans exactly or searches with ACORN, whose beam is widened by `acorn_ef_multiplier` instead). The default favors recall; on data like real embeddings, `max_ef_multiplier = 2` (per search through `SearchOptions::planner`, or per index) is about 1.5 times faster for the same recall, and 1 (no widening) 2.4 times: measure on yours. Where a filter is correlated with the data and its matches lie away from the query, the search usually starts among the matches (`correlation_below`). One that still exhausts its budget scans the matches exactly (correct, and bounded at about twice the cost of scanning them directly), which can be slow on large indexes.
 
 ### Build type
 

@@ -114,7 +114,7 @@ def load_dataset(args) -> Path:
         name = f"synthetic-{n}-{dim}-{args.metric}"
     else:
         name = args.dataset
-    npz = cache / f"{name}-q{args.queries}.npz"
+    npz = cache / f"{name}-q{args.queries}-f{args.filtered_queries}.npz"  # all that decides what is in it
     if npz.exists():
         return npz
     if args.synthetic:

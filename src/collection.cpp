@@ -852,17 +852,18 @@ std::vector<CollectionHit> Collection::search_unlocked(const CollectionQuery& q,
                                                        const std::vector<std::uint64_t>* among, SearchStats* work) const {
     const bool use_vector = !q.vector.empty(), use_text = !q.text.empty(), use_sparse = !q.sparse.empty() || !q.sparse.values.empty();
     if (o.stopped_early) *o.stopped_early = false;
-    if (k == 0 || slot_of_.empty()) return {};
-    std::vector<std::pair<std::string, std::shared_ptr<Sides>>> scope;  // whose indexes to search
-    if (!o.tenant) scope = all_sides();
-    else if (const auto s = find_sides(*o.tenant)) scope.push_back({*o.tenant, s});
-    else return {};  // no documents
-    // The filter runs on the collection's metadata, for every side, as a predicate.
+    // The filter runs on the collection's metadata, for every side, as a predicate. Compiled even if there
+    // is nothing to search: a field or type the schema does not have is refused all the same.
     std::optional<CompiledFilter> compiled;
     const std::optional<Filter> alive = alive_filter();  // expiry: expired documents are never found
     if (o.filter && alive) compiled.emplace(*o.filter && *alive, metadata_);
     else if (o.filter) compiled.emplace(*o.filter, metadata_);
     else if (alive) compiled.emplace(*alive, metadata_);
+    if (k == 0 || slot_of_.empty()) return {};
+    std::vector<std::pair<std::string, std::shared_ptr<Sides>>> scope;  // whose indexes to search
+    if (!o.tenant) scope = all_sides();
+    else if (const auto s = find_sides(*o.tenant)) scope.push_back({*o.tenant, s});
+    else return {};  // no documents
     SearchOptions side;
     if (compiled || o.predicate) {
         side.predicate = [&](std::uint64_t id) {
@@ -1073,7 +1074,7 @@ std::vector<CollectionGroup> Collection::search_groups(const CollectionQuery& q,
     check_query(q, o);
     const auto lock = read_lock(mutex_, this);
     const Searching guard(this);
-    if (g.groups == 0 || g.per_group == 0 || slot_of_.empty()) return {};
+    if (o.filter) (void)CompiledFilter(*o.filter, metadata_);  // refused even if nothing is searched below
     const auto f = metadata_.find_field(g.field);
     if (!f) {
         if (metadata_.current_schema().mode() == SchemaMode::Strict) throw std::invalid_argument("search_groups: unknown field " + g.field);
@@ -1082,6 +1083,7 @@ std::vector<CollectionGroup> Collection::search_groups(const CollectionQuery& q,
     const FieldType type = metadata_.field_type(*f);
     if (type != FieldType::Keyword && type != FieldType::Int && type != FieldType::Bool)
         throw std::invalid_argument("search_groups: group by a keyword, integer or boolean field (" + g.field + " is not)");
+    if (g.groups == 0 || g.per_group == 0 || slot_of_.empty()) return {};
     const std::size_t cap = g.max_candidates ? std::min(g.max_candidates, slot_of_.size()) : slot_of_.size();
     std::size_t fetch = std::min(cap, std::max<std::size_t>(16, saturating_mul(saturating_mul(g.groups, g.per_group), 2)));
     // Without a cap, the search widens only until the groups are found; each group not yet
@@ -1811,7 +1813,7 @@ MaintenanceReport Collection::maintain(std::chrono::milliseconds budget) {
                         r.rebuild.codec_retrained = r.rebuild.codec_retrained || done.codec_retrained;
                         r.rebuilt = true;
                     } else {
-                        note("codec drift check: within the limit");
+                        note(h.codec_error && h.codec_error_retrained ? "codec drift check: within the limit" : "codec drift check: nothing to measure");
                     }
                     changed.rebuild -= seen_r;
                 }

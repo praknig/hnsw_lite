@@ -1,6 +1,6 @@
 /**
  * @file persistence.cpp
- * @brief Saving and loading indexes (file format version 1; see serialize.h).
+ * @brief Saving and loading indexes (file format versions 1 to 3; see serialize.h).
  *
  * Sections, in order:
  *   Flat: CONF (dimension, metric; version 3: truncation, keep-full-vectors and

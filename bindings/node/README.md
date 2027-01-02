@@ -11,6 +11,10 @@ Node.js 22 or later:
 cd bindings/node && npm install     # or: node build.js
 ```
 
+It needs `node_api.h`, which some distributions have in a package of its own (`libnode-dev`);
+`NODE_INCLUDE_DIR` names its directory if it is not found, and `HNSW_LITE_SOURCE_DIR` other
+sources than the repository's.
+
 ```js
 const { Index, Collection } = require('hnsw-lite');
 
@@ -26,7 +30,8 @@ const found = await docs.search({ vector: query, text: 'headphones', filter: { p
 - What returns a promise runs on Node's thread pool (`UV_THREADPOOL_SIZE`, 4 by default) and
   does not block the event loop. `searchBatch` and `addBatch` use threads of their own as well.
 - Vectors are `Float32Array`s or arrays of numbers. IDs are numbers, or BigInts above
-  `Number.MAX_SAFE_INTEGER`; large integers in metadata likewise. A `Date` is a date.
+  `Number.MAX_SAFE_INTEGER`; large integers in metadata likewise. A `Date` is
+  stored as a date, and comes back as milliseconds since 1970.
 - Options, filters and documents have the forms of [the guide](../../docs/c-api.md);
   `index.d.ts` lists them all.
 - Errors have a `code`, such as `ERR_HNSW_LITE_BAD_FILE`.

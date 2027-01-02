@@ -3,7 +3,8 @@
 [`include/hnsw_lite_c.h`](../include/hnsw_lite_c.h) is a small, stable C interface to the
 library: any language that can call a C function can use hnsw-lite. The bindings for
 [Rust](../bindings/rust), [Go](../bindings/go) and [Node.js](../bindings/node) are built on
-it. ([Python](python.md) has its own, which is more complete.)
+it. ([Python](python.md) has its own, which is more complete.) The C interface has HNSW and flat
+indexes and collections; `DiskIndex`, and `SparseIndex` and `MultiVectorIndex` on their own, are not in it.
 
 - [Building it](#building-it)
 - [In C](#in-c)
@@ -61,8 +62,10 @@ hnsw_lite_collection_free(docs);
 
 - **More functions** are described in the header: `hnsw_lite_index_open()` (durable),
   `hnsw_lite_index_save()`, `hnsw_lite_index_save_mapped()` and `hnsw_lite_index_load()`,
-  `hnsw_lite_index_add_batch()` and `hnsw_lite_index_search_batch()`, `hnsw_lite_collection_save()`
-  and `hnsw_lite_collection_load()`, and for [metrics](observability.md)
+  `hnsw_lite_index_add_batch()` and `hnsw_lite_index_search_batch()`; for one vector
+  `hnsw_lite_index_upsert()`, `_remove()`, `_contains()`, `_get_vector()`, `_get_metadata()` and
+  `_set_metadata()`; `hnsw_lite_index_size()` and `_dim()`; `hnsw_lite_collection_save()`
+  and `hnsw_lite_collection_load()`; and for [metrics](observability.md)
   `hnsw_lite_index_observe()`, `hnsw_lite_collection_observe()` and `hnsw_lite_metrics()`.
 - **Errors.** Every function that can fail returns a status, `HNSW_LITE_OK` being 0. The
   others are `INVALID_ARGUMENT`, `NOT_POSSIBLE` (not in this state), `BAD_FILE`, `FAILED`
@@ -128,7 +131,7 @@ Of a **collection**:
 | `vectors` | none | named vectors: `[{"name": "title", "dim": 384, "metric": "cosine", "multi": false, "hnsw": {…}}]` |
 | `string_ids` | false | documents are named by strings (keys) |
 | `tenant_field` | none | the metadata field that says whose a document is |
-| `ttl` | off | `{"default_ms": 86400000}`: documents expire |
+| `ttl` | off | `{"default_ms": 86400000}`: documents expire after that time; `{}`: only those with an `expires_at` |
 | `schema`, `durability` | | as for an index |
 | `maintenance` | `"background"` | or `"manual"`: only when `maintain` is called |
 
@@ -154,8 +157,9 @@ Only `id` (or `key`, below) is required. With `string_ids`, it is a string; a nu
 too, as the number of a document (a new one then has no key); documents and results then have both, `"id"` and `"key"`, and a document may be
 named by its `key`, so that what `get` and `scan` return can be stored again as it is. Metadata values are
 numbers, booleans, strings, arrays of strings (tags) or dates; a whole number given for a
-field of floats becomes one. `null` means the field has no value. `expires_at` is a date or
-milliseconds since 1970, and needs the setting `ttl`.
+field of floats becomes one. `null` means the field has no value. `expires_at` is a date
+(`"2030-01-01"`, or `{"$date": …}` as in metadata) or milliseconds since 1970, and needs the
+setting `ttl`. Dates, `expires_at` too, are stored and returned as milliseconds since 1970.
 
 ## Filters
 
@@ -175,7 +179,8 @@ milliseconds since 1970, and needs the setting `ttl`.
 
 ## Searches
 
-The `options` of index searches: `filter`, `strategy` (`"auto"`, `"exact"`, `"graph"`,
+Index searches take the beam width `ef` as an argument of its own (0: 64; a flat index does
+not use it). Their `options`: `filter`, `strategy` (`"auto"`, `"exact"`, `"graph"`,
 `"acorn"`), `target_recall` (0 to 1: chooses `ef` itself), `probes`, `timeout_ms` (best
 results so far when it runs out), and for single searches `diversity` (0 to 1) and
 `modifiers`.
@@ -188,20 +193,21 @@ A collection's `search` takes one or more of `vector`, `text`, `sparse` and `vec
 | `k` | 10 | results |
 | `filter`, `ef`, `target_recall`, `timeout_ms`, `diversity` | | as above |
 | `fusion` | `"rrf"` | how several rankings become one; or `"weighted"` |
-| `rrf_k`, `vector_weight`, `text_weight`, `sparse_weight`, `vector_weights` | | their parameters; `vector_weights` is `{"title": 2}` |
-| `candidates` | | results taken from each ranking before they are joined |
+| `rrf_k`, `vector_weight`, `text_weight`, `sparse_weight`, `vector_weights` | 60, then 1 each | their parameters; `vector_weights` is `{"title": 2}` |
+| `candidates` | 4 × `k`, at least 20 | results taken from each ranking before they are joined |
 | `modifiers` | | `{"decay": {"field": "seen", "half_life_days": 30}, "multiply": "popularity", "boost": {"when": {"lang": "en"}, "bonus": 0.1}, "pool": 100}`; each also an array of several |
 | `with_metadata`, `with_text` | false | in the results |
 | `tenant`, `all_tenants` | | in a collection with a tenant field, one of them is required |
 
-`decay` also takes `origin` (a date or milliseconds; now), `shape` (`"exponential"` or
+`decay` also takes `origin` (a date, in either form, or milliseconds; now), `shape` (`"exponential"` or
 `"linear"`), `missing` and `floor`, and its half-life as `half_life` (milliseconds),
 `half_life_seconds`, `half_life_minutes` or `half_life_hours`; `multiply` can be
 `{"field": "popularity", "missing": 1, "min": 0, "max": 10}`.
 
 It answers `{"hits": [{"id", "key", "score", "vector_rank", "vector_distance", "text_rank",
-"text_score", …, "metadata", "text"}], "stopped_early": false}`, best first; members that do
-not apply are left out.
+"text_score", "sparse_rank", "sparse_score", "vectors", "base_score", "metadata", "text"}],
+"stopped_early": false}`, best first; members that do not apply are left out. `vectors` holds the
+`rank` and `distance` by each named vector; `base_score` is the score before `modifiers`.
 
 ## Collection operations
 
@@ -213,13 +219,13 @@ with ¹.
 | `add`, `upsert` | `document` or `documents` | `added` (and `replaced`) |
 | `remove` | `id`, `ids` or `filter` | `removed` |
 | `set_metadata` | `id`, `ids` or `filter`; `metadata` | `changed` |
-| `get` | `id` or `ids`; `with_vectors` | `documents`, `null` for those there are not |
-| `scan` | `filter`, `limit`, `after`, `with_vectors`, `with_text`, `with_metadata` | `documents` by ascending ID, and `next`: the `after` of the next page, or `null` |
+| `get` | `id` or `ids`; `with_vectors` (true) | `documents`, `null` for those there are not |
+| `scan` | `filter`, `limit` (100), `after`; `with_vectors`, `with_text`, `with_metadata` (all true) | `documents` by ascending ID, and `next`: the `after` of the next page, or `null` |
 | `count` | `filter` | `count` |
 | `search` | above | `hits`, `stopped_early` |
 | `search_groups` | as `search`, without `k`; also `group_by`, `groups` (10), `per_group` (3), `max_candidates` (all) | `groups` of `value` and `hits`, `stopped_early` |
 | `recommend` | `positive`, `negative` (ids), `k`, `filter`, `ef`, `target_recall`, `timeout_ms`, `with_metadata`, `with_text` | `hits`, `stopped_early` |
-| `facets` | `fields` (names, or `{"field", "limit", "ranges", "distinct"}`); `filter` or `ids` | per field: `total`, `missing`, and `values` with `other` (the count of the values beyond `limit`), or `buckets`; `distinct` if asked for |
+| `facets` | `fields` (names, or `{"field", "limit", "ranges", "distinct"}`, `limit` being 10 unless given, 0 for all); `filter` or `ids` | per field: `total`, `missing`, and `values` with `other` (the count of the values beyond `limit`), or `buckets`; `distinct` if asked for |
 | `info`¹, `tenants`¹ | | settings, sizes; tenants and their sizes |
 | `clear_tenant` | `tenant` | `removed` |
 | `create_payload_index`¹ | `field` | |
@@ -236,6 +242,11 @@ For `hnsw_lite_index_call()`: `info`, `count_where`, `remove_where`, `set_metada
 and `scan` answers `records`), `create_payload_index`, `train_codec`, `rebuild`
 (`retrain`), `health` (`recall_sample`, `retrain_sample`), `checkpoint`; HNSW: `compact`,
 `reorder`, `upkeep` (`max_nodes`); flat: `train_lists`.
+
+They answer `count`, `removed` or `changed`; `kept` and `reclaimed` (`compact`, `reorder`,
+`rebuild`); `lsn` (`checkpoint`); `nodes_repaired`, `reconnected` and `complete` (`upkeep`);
+`recall`, `unreachable`, `churn` and more (`health`); `create_payload_index`, `train_codec` and
+`train_lists` answer `{}`.
 
 ## What stays the same
 

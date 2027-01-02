@@ -30,17 +30,17 @@ python bench/python/compare.py --synthetic 100000,96 --metric cosine   # no down
 
 In `--out`, per dataset:
 
-- **`<dataset>.md`:** a summary table: queries per second at a recall@10 of at least 0.90, 0.95 and 0.99 (one query per call, one thread), batch queries per second at 0.95, build time, memory and index file size; then filtered search at 1%, 10% and 30% of vectors matching; with the machine, settings and library versions.
+- **`<dataset>.md`:** a summary table: queries per second at a recall@10 of at least 0.90, 0.95 and 0.99 (one query per call, one thread; LanceDB uses every core for a query), batch queries per second at 0.95, build time, memory and index file size; then filtered search at 1%, 10% and 30% of vectors matching; with the machine, settings and library versions.
 - **`<dataset>-recall-qps.png`:** recall against queries per second, one curve per library, for single queries and batches.
 - **`<dataset>-filtered.png`:** the same for each filter selectivity.
 - **`<dataset>.json`:** every measured point, for your own analysis.
 
 ## How it keeps the comparison fair
 
-- **Equal recall, not equal settings.** Each library's search beam (`ef`, or `nprobe` for IVF-PQ) is swept, and libraries are compared at the same recall: the same `ef` means different amounts of work in different libraries.
+- **Equal recall, not equal settings.** Each library's search beam (`ef`, or `nprobe` for IVF-PQ) is swept, and libraries are compared at the same recall: the same `ef` means different amounts of work in different libraries. Chroma is measured at its default `ef_search` (100) only.
 - **The same graph settings** (`M`, `ef_construction`) for every graph library.
 - **One process per library,** so memory is measured cleanly and libraries cannot affect each other.
-- **Like-for-like indexes.** Every library's speed, memory and size are measured on a plain index. For the filtered searches, hnsw-lite builds a second index carrying the filter field as metadata (outside the measurements), since the other libraries filter through an array outside their index.
+- **Like-for-like indexes.** Every library's speed, memory and size are measured on a plain index. For the filtered searches, hnsw-lite builds a second index carrying the filter field as metadata (outside the measurements), since the other libraries filter through an array outside their index. LanceDB and Chroma are the exception: they filter by a stored field, which is part of the index measured.
 - **The same Python calling pattern** for every library: one call per query, or one call per batch.
 - **Cosine done right for each library:** FAISS has no cosine metric, so its vectors are normalized and searched by inner product, which ranks identically.
 - **Medians of repeated runs,** after a warm-up.
@@ -63,13 +63,26 @@ python bench/python/concurrent_load.py --synthetic --duration 1 --repeat 1   # a
 - **Read scaling:** 1, 2, 4 and 8 threads search an index that does not change: hnsw-lite (in memory and with `open_mmap`), hnswlib, FAISS HNSW, USearch and Voyager.
 - **Mixed load:** 6 threads search while 2 threads add vectors, one at a time and 100 at a time. hnsw-lite is measured in memory and durable, in the `Grouped` and `Synced` [modes](developer-reference.md#81-durableoptions-and-durability); hnswlib with a lock of the caller's around every call, which it needs when it is added to and searched at once; USearch with such a lock and without.
 
-Every measurement is a process of its own with a fresh index; the libraries take turns, and the median of 3 runs is reported with its range. The settings are the same (`M` 16, `ef_construction` 200, `ef` 64), and the recall they give is shown beside the speed. Results go to `concurrent-load.md`, `.json` and two charts in `--out`.
+Every run is a process of its own with a fresh index (the thread counts of the read scaling share one); the libraries take turns, and the median of 3 runs is reported, for the mixed load with its range. The settings are the same (`M` 16, `ef_construction` 200, `ef` 64), and the recall they give is shown beside the speed. Results go to `concurrent-load.md`, `.json` and two charts in `--out`. The script exits with 1 if a measurement failed.
+
+| Option | Default | What it does |
+|---|---|---|
+| `--dataset` | `sift-128-euclidean` | The data, as for `compare.py`; only the euclidean ones. |
+| `--synthetic` | | Clustered random data of 128 dimensions instead (a switch: it takes no size). |
+| `--vectors` | 200,000 | Vectors indexed before the load. |
+| `--spare` | 600,000 | Vectors kept for the writers to add. The dataset must hold these and `--vectors`; a measurement fails if the writers run out. |
+| `--queries` | 1000 | Different queries, asked over and over. |
+| `--duration` | 5 | Seconds per measurement. |
+| `--repeat` | 3 | Runs of each measurement. |
+| `--batches` | `1 100` | Vectors per write in the mixed load; each value is a measurement of its own. |
+| `--M`, `--ef-construction`, `--ef` | 16, 200, 64 | Graph settings and beam width, the same for every library. With another `--M` or `--ef-construction` the durable indexes are skipped with a note: from Python they take only the defaults. |
+| `--cache`, `--dataset-url`, `--out` | | As for `compare.py`. |
 
 **Reading it:** the threads share the processor, so a library that adds fewer vectors has more time left for searches: look at both numbers (this is why `Synced`, which waits for the disk at every change, can search faster than an index in memory). How the writes come matters most for a library behind a lock: a batch holds the lock until it is done, and every search waits for it. It is one process called from Python; the GIL limits every library, and those that hold it during a call do not speed up with threads.
 
 ## Native comparison and profiling
 
-`bench/native_compare.cpp` compares hnsw-lite and hnswlib in C++ on identical data, without Python, and measures changes to the search: its first lines say how to build it (hnswlib is header-only; its headers are fetched once). Run without arguments, it reports both libraries' time per query and how far their results agree. To measure a change: build the program before it and keep that binary (the library is linked in statically), run `native_compare save` once, then alternate `native_compare time` between the old and new binaries; `native_compare profile` searches repeatedly for `perf record`, and prints a checksum of the results, which must not change when only speed should.
+`bench/native_compare.cpp` compares hnsw-lite and hnswlib in C++ on identical data, without Python, and measures changes to the search: its first lines say how to build it (hnswlib is header-only; its headers are fetched once). Run without arguments, it reports both libraries' time per query and how far their results agree; environment variables, listed in the same lines, set the data (`N`, `DIM`, `QUERIES`, `CLUSTERS`), `EF`, `REORDER` and the folder for files (`DIR`). To measure a change: build the program before it and keep that binary (the library is linked in statically), run `native_compare save` once, then alternate `native_compare time` between the old and new binaries; `native_compare profile` searches repeatedly for `perf record`, and prints a checksum of the results, which must not change when only speed should.
 
 ## Stress and load testing at scale
 
@@ -87,10 +100,10 @@ python bench/python/stress.py --phases build,recall,load        # some phases on
 | `build` | Inserts the vectors in batches on every core | Every vector stored; insert speed holding up as the index grows |
 | `recall` | Exact ground truth by brute force, then searches at `ef` 32 to 256 | Recall@10 at least 0.9 at `ef` 256, and growing with `ef` (the generated clusters hold thousands of nearly equidistant points at millions of vectors, so `ef` 128 is not enough there for hnsw-lite or hnswlib) |
 | `load` | 1, 2, 4… up to `--clients` concurrent search clients, `--duration` seconds each | No errors; queries per second and latency percentiles; throughput growing with clients (on several cores) |
-| `mixed` | Searchers and writers at once (inserts, updates, removes) | The exact final count; sampled ids present or absent as expected; sampled vectors identical to their last write; recall against a fresh brute force; upkeep leaving no vector unreachable |
+| `mixed` | Searchers and writers at once (inserts, updates, removes) | The exact final count; sampled ids present or absent as expected; sampled vectors identical to their last write; recall of at least 0.85 against a fresh brute force; upkeep leaving no vector unreachable |
 | `durable` | A child process writes to a durable collection and is killed mid-write (`SIGKILL`; on Windows, `TerminateProcess`) | Every write it acknowledged survives recovery, with the right vector (one more may appear: written, but killed before acknowledging) |
 
-Other options: `--dim` (128), `--clusters` (1,000: real embeddings are clustered), `--M`, `--ef-construction`, `--ef` (128, for the load and mixed phases), `--batch`, `--threads`, `--queries` (200), `--writers` (2), `--crash-after` (10 s), `--seed`, `--out`. Memory: about (4 × dim + 200) bytes per vector for the index plus the test's own copy of the data (4 × dim bytes per vector): about 1.3 GB at a million 128-dimensional vectors.
+Other options: `--dim` (128), `--clusters` (1,000: real embeddings are clustered), `--M` (16), `--ef-construction` (200), `--ef` (128, for the load and mixed phases), `--batch` (20,000 vectors per insert), `--threads` (for inserts; every core), `--queries` (200), `--clients` (one per core, at least 2), `--duration` (30 s), `--writers` (2), `--crash-after` (10 s), `--seed` (42), `--out` (`stress-results`). Memory: about (4 × dim + 290) bytes per vector for the index plus the test's own copy of the data (4 × dim bytes per vector): about 1.3 GB at a million 128-dimensional vectors.
 
 Results go to `stress-results/stress.md` (a summary with every check) and `stress.json`. Measured on one shared virtual core (so the load phase cannot scale with clients):
 
@@ -118,7 +131,7 @@ On the branch: `README.md` (the latest run, the charts, a table of the last 30 r
 
 ## Real-dataset benchmark
 
-`.github/workflows/real-benchmarks.yml` runs the complete comparison **every week**, in the night to Sunday (03:17 UTC; GitHub often starts it some hours later), and on demand (*Actions > Real-dataset benchmark > Run workflow*, with the datasets, the number of queries, and whether to measure the load as inputs):
+`.github/workflows/real-benchmarks.yml` runs the complete comparison **every week**, in the night to Sunday (03:17 UTC; GitHub often starts it some hours later), and on demand (*Actions > Real-dataset benchmark > Run workflow*, with the datasets, the number of queries (Fashion-MNIST always has 1,000), and whether to measure the load as inputs):
 
 | Part | Data | Compared |
 |---|---|---|
@@ -127,7 +140,7 @@ On the branch: `README.md` (the latest run, the charts, a table of the last 30 r
 | `compare.py` | **Fashion-MNIST** (`fashion-mnist-784-euclidean`: 60,000 images, 784 dimensions, L2), 1,000 queries | hnsw-lite, hnswlib, FAISS HNSW, LanceDB, Chroma |
 | `concurrent_load.py` | the first 200,000 vectors of SIFT1M | [searches from several threads, alone and while others write](#searching-while-others-write) |
 
-A part that fails does not stop the others: what was measured is published, the rest keeps its last published results, and the job fails so that it is seen. The datasets are downloaded once from ann-benchmarks and cached between runs. If that host refuses or is down, set the repository variable `BENCHMARK_DATASET_URL` to a mirror, with `{name}` where the dataset's name goes (for example `https://example.org/ann/{name}.hdf5`); locally, `compare.py --dataset-url` (or the environment variable `HNSW_BENCH_DATASET_URL`) does the same, and a file already in the cache folder is never downloaded again.
+A part that fails does not stop the others: what was measured is published, the rest keeps its last published results, and the job fails so that it is seen. A dataset that cannot be downloaded fails only the parts that use it. The datasets are downloaded once from ann-benchmarks and cached between runs. If that host refuses or is down, set the repository variable `BENCHMARK_DATASET_URL` to a mirror, with `{name}` where the dataset's name goes (for example `https://example.org/ann/{name}.hdf5`); locally, `compare.py --dataset-url` (or the environment variable `HNSW_BENCH_DATASET_URL`) does the same, and a file already in the cache folder is never downloaded again.
 
 `bench/python/publish_comparison.py` publishes each run to the same **`benchmarks` branch** as the nightly benchmark, under `real-datasets/`: the [latest results](https://github.com/praknig/hnsw_lite/blob/benchmarks/real-datasets/README.md) (each part's summary table, charts and raw JSON, with the commit and the workflow run that produced them) and every earlier run in `real-datasets/history/`. A dataset rerun on its own keeps the others' latest results. The two workflows share a concurrency group, so they never push to the branch at the same time. Like the nightly benchmark, it uses `BENCHMARK_RUNNER` when set, and never commits to `master`: the README's charts are loaded from the `benchmarks` branch, so they change with every run.
 

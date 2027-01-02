@@ -82,8 +82,8 @@ jobs:
               rm -f "$file.part"
             done
             if [ ! -s "$file" ]; then
+              # Its own part fails below, and the job at the end; the other datasets are measured.
               echo "::error::Could not download $dataset from: $urls. Set the repository variable BENCHMARK_DATASET_URL to a mirror ({name} for the dataset's name)."
-              exit 1
             fi
           done
         env:

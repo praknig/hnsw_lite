@@ -17,13 +17,15 @@ namespace vecdb {
  *
  * Data:
  *  - to_external_: position N holds the user ID of vector N.
- *  - to_internal_: hash map from user ID to N.
- *  - deleted_: one byte per vector, 1 if the vector is deleted.
+ *  - buckets_: open-addressing hash table from user ID to N (the IDs are in to_external_).
+ *  - deleted_: one byte per vector: 0 live, 1 removed (free to use again), 2 pending (part of
+ *    a batch not yet complete).
  *
  * Rules:
  *  - Internal numbers are given out in order: 0, 1, 2, ...
  *  - A user ID can be added only once.
- *  - Deleting only sets a flag ("tombstone"); nothing is freed or renumbered.
+ *  - Deleting an ID renumbers nothing. Its slot can be used again for another ID
+ *    (HnswIndex), or be filled with the last row (FlatIndex).
  *  - Used on insert, delete and lookup only, never inside the search loop.
  */
 class IdMap {

@@ -68,7 +68,7 @@ func name(id uint64, key string) any {
 	return id
 }
 
-// Stored is a document as Get and Scan return it. The numbers in Metadata are json.Number.
+// Stored is a document as Get returns it. The numbers in Metadata are json.Number.
 type Stored struct {
 	ID        uint64    `json:"id"`
 	Key       string    `json:"key"`
@@ -80,20 +80,27 @@ type Stored struct {
 	ExpiresAt *int64    `json:"expires_at"` // milliseconds since 1970
 }
 
+// FoundVector is a document's place among the nearest to one named vector.
+type FoundVector struct {
+	Rank     int     `json:"rank"`
+	Distance float32 `json:"distance"`
+}
+
 // Found is one result of a search in a collection. A rank of 0: not found by that part of the query.
 type Found struct {
-	ID             uint64   `json:"id"`
-	Key            string   `json:"key"`
-	Score          float64  `json:"score"` // larger is better
-	BaseScore      *float64 `json:"base_score"`
-	VectorRank     int      `json:"vector_rank"`
-	VectorDistance float32  `json:"vector_distance"`
-	TextRank       int      `json:"text_rank"`
-	TextScore      float32  `json:"text_score"`
-	SparseRank     int      `json:"sparse_rank"`
-	SparseScore    float32  `json:"sparse_score"`
-	Metadata       M        `json:"metadata"` // with "with_metadata"
-	Text           string   `json:"text"`     // with "with_text"
+	ID             uint64                 `json:"id"`
+	Key            string                 `json:"key"`
+	Score          float64                `json:"score"` // larger is better
+	BaseScore      *float64               `json:"base_score"`
+	VectorRank     int                    `json:"vector_rank"`
+	VectorDistance float32                `json:"vector_distance"`
+	TextRank       int                    `json:"text_rank"`
+	TextScore      float32                `json:"text_score"`
+	SparseRank     int                    `json:"sparse_rank"`
+	SparseScore    float32                `json:"sparse_score"`
+	Vectors        map[string]FoundVector `json:"vectors"`  // by name of the vector, where it was found
+	Metadata       M                      `json:"metadata"` // with "with_metadata"
+	Text           string                 `json:"text"`     // with "with_text"
 }
 
 func newCollection(make func(**C.hnsw_lite_collection) C.hnsw_lite_status) (*Collection, error) {
@@ -289,7 +296,8 @@ func (t Tenant) Search(query M) ([]Found, error) {
 	return out.Hits, err
 }
 
-// Observe is Index.Observe for a collection.
+// Observe is Index.Observe for a collection, but recall is not measured on collections:
+// recallEvery has no effect.
 func (c *Collection) Observe(name string, recallEvery int) error {
 	n, err := observedName(name)
 	if err != nil {

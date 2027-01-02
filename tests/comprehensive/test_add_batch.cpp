@@ -541,3 +541,50 @@ TEST(add_batch, b20_alongside_searches_equals_direct) {
         }
     }
 }
+
+TEST(add_batch, b21_changes_from_its_own_progress_function_are_refused) {
+    // add_batch calls the progress function between its steps, with no lock held. Another
+    // add_batch from it waited for ever (for the change its own thread was making), and the
+    // other changes went through in the middle of the batch.
+    auto data = clustered(1500, 8, 4, 2301);
+    const std::vector<float> rows = flatten(data), one(rows.begin(), rows.begin() + 8);
+    for (const std::size_t threads : {std::size_t(1), std::size_t(4)})
+        for (const bool reuse : {false, true}) {
+            HnswIndex h(8, Metric::L2), other(8, Metric::L2);
+            if (reuse) {  // slots to use again: linked one at a time, by other code
+                h.add_batch(id_range(5000, 300), std::span<const float>(rows).first(300 * 8), 1);
+                h.remove_batch(id_range(5000, 300));
+            }
+            const std::vector<std::uint64_t> more{9000};
+            std::size_t calls = 0, refused = 0, found = 0;
+            OperationOptions o;
+            o.progress = [&](std::size_t, std::size_t) {
+                ++calls;
+                const auto is_refused = [&](const auto& change) {
+                    try {
+                        change();
+                    } catch (const std::logic_error&) {
+                        ++refused;
+                    }
+                };
+                is_refused([&] { h.add_batch(more, one, 1); });
+                is_refused([&] { h.add(9001, one); });
+                is_refused([&] { (void)h.compact(); });
+                is_refused([&] { (void)h.remove(0); });
+                is_refused([&] { other.add(1, one); });  // any index: two could otherwise wait for each other
+                found += h.search(one, 1).size() + (h.size() == 0 ? 1 : 0);  // reading is allowed: none of the batch yet
+            };
+            h.add_batch(id_range(0, 1500), rows, threads, o);
+            CHECK(calls > 50 && refused == 5 * calls && found == calls);
+            CHECK(h.size() == 1500 && other.size() == 0 && !h.contains(9000) && !h.contains(9001));
+            check_graph(h, 0.99);
+            h.add_batch(more, one, 1);  // and afterwards changes work as ever, from this thread and others
+            std::thread([&] { h.add(9001, one); }).join();
+            CHECK(h.size() == 1502);
+            // An exception of the function's own undoes the batch, and leaves nothing marked.
+            o.progress = [](std::size_t done, std::size_t) { if (done > 100) throw std::runtime_error("enough"); };
+            CHECK_THROWS_AS(std::runtime_error, h.add_batch(id_range(20000, 1500), rows, threads, o));
+            h.add(9002, one);
+            CHECK(h.size() == 1503);
+        }
+}
