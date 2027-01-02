@@ -144,7 +144,7 @@ int CompiledFilter::build(const Filter::Node& n) {
                 return add(c);
             }
             if (n.op != CompareOp::Eq && n.op != CompareOp::Ne)
-                type_error(n.field, std::string(field_type_name(ft)) + " fields support only eq and ne");
+                type_error(n.field, std::string(field_type_name(ft)) + " fields support only eq, ne and in");
             if (ft == FieldType::Keyword) {
                 if (v.type != FieldType::Keyword) type_error(n.field, "keyword field compared with a non-string");
                 c.kind = K::Key;

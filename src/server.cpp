@@ -589,10 +589,10 @@ struct Server::Impl {
 
     [[noreturn]] static void method_not_allowed(const std::string& allowed) { throw Refused(405, "allowed here: " + allowed, {{"Allow", allowed}}); }  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
 
-    Response answer(const http::Request& r) {
+    /// Fills `out`, its route first: a request refused (thrown) is counted under it too.
+    void answer(const http::Request& r, Response& out) {
         const std::vector<std::string>& p = r.path;
         const std::string method = r.method == "HEAD" ? "GET" : r.method;  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-        Response out;
         check_origin(r, out);
         if (method == "OPTIONS") {
             out.status = 204;
@@ -600,7 +600,7 @@ struct Server::Impl {
             out.headers.emplace_back("Access-Control-Allow-Methods", "GET, HEAD, POST, PUT, PATCH, DELETE");
             out.headers.emplace_back("Access-Control-Allow-Headers", "authorization, content-type, x-api-key");
             out.headers.emplace_back("Access-Control-Max-Age", "600");
-            return out;
+            return;
         }
         const auto only = [&](const char* m) {
             if (method != m) method_not_allowed(std::string(m) == "GET" ? "GET, HEAD" : m);
@@ -608,10 +608,11 @@ struct Server::Impl {
         if (p.empty() || (p.size() == 1 && p[0] != "collections")) {
             const std::string at = p.empty() ? "" : p[0];  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
             const bool open = at == "health" || at == "openapi.json";
+            const bool known = at.empty() || open || at == "metrics";
+            if (known) out.route = "/" + at;
             authorize(r, false, open);
-            if (at.empty() || open || at == "metrics") {
+            if (known) {
                 only("GET");
-                out.route = "/" + at;
                 (void)arguments(r, {});
             }
             if (at.empty()) out.body = "{\"name\":\"hnsw-lite\",\"version\":" + json::quote(HNSW_LITE_VERSION) + ",\"openapi\":\"/openapi.json\"}";
@@ -628,7 +629,7 @@ struct Server::Impl {
             } else {
                 throw Refused(404, "nothing here: /openapi.json lists what there is");
             }
-            return out;
+            return;
         }
         if (p[0] != "collections" || p.size() > 4) {
             authorize(r, false, false);
@@ -646,7 +647,7 @@ struct Server::Impl {
                     if (e->c) out.body += (out.body.back() == '[' ? "" : ",") + ("{\"name\":" + json::quote(name) + ",\"documents\":" + std::to_string(e->c->size()) + "}");  // GCOVR_EXCL_BR_LINE: only if it is deleted meanwhile
                 }
             out.body += "]}";
-            return out;
+            return;
         }
         const std::string& name = p[1];
         if (p.size() == 2) {
@@ -679,7 +680,7 @@ struct Server::Impl {
             } else {
                 method_not_allowed("GET, HEAD, PUT, DELETE");
             }
-            return out;
+            return;
         }
         if (p[2] == "documents") {
             if (p.size() == 3) {
@@ -694,7 +695,7 @@ struct Server::Impl {
                 } else {
                     method_not_allowed("GET, HEAD, POST, PUT");
                 }
-                return out;
+                return;
             }
             out.route = "/collections/{collection}/documents/{id}";
             authorize(r, method != "GET", false);
@@ -719,7 +720,7 @@ struct Server::Impl {
                 if (method == "DELETE") return call("remove", "{" + id + more + "}");
                 method_not_allowed("GET, HEAD, PUT, PATCH, DELETE");
             });
-            return out;
+            return;
         }
         // Everything else a collection can do: POST /collections/{collection}/{operation}.
         const std::string& operation = p[2];
@@ -734,7 +735,6 @@ struct Server::Impl {
         (void)arguments(r, {});
         const json::Value body = r.body.empty() ? json::Value() : json::Value::parse(r.body);
         out.body = with(name, [&](Collection& c) { return json::call(c, operation, body); });
-        return out;
     }
 
     std::vector<std::string> names() const {
@@ -748,23 +748,28 @@ struct Server::Impl {
     std::string respond(const http::Request& r, bool keep) {
         const auto start = Clock::now();
         Response out;
+        const auto failed = [&](int status, const std::string& why) {
+            Response e = error(status, why);
+            e.route = std::move(out.route);
+            out = std::move(e);
+        };
         try {
-            out = answer(r);
+            answer(r, out);
         } catch (const Refused& e) {  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
-            out = error(e.status, e.what());
+            failed(e.status, e.what());
             out.headers = e.headers;
         } catch (const std::invalid_argument& e) {
-            out = error(400, e.what());
+            failed(400, e.what());
         } catch (const std::out_of_range& e) {
-            out = error(400, e.what());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+            failed(400, e.what());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         } catch (const std::bad_alloc&) {
-            out = error(503, "out of memory");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+            failed(503, "out of memory");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         } catch (const std::length_error&) {
-            out = error(503, "out of memory");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+            failed(503, "out of memory");  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         } catch (const std::logic_error& e) {
-            out = error(409, e.what());
+            failed(409, e.what());
         } catch (const std::exception& e) {
-            out = error(500, e.what());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
+            failed(500, e.what());  // GCOVR_EXCL_BR_LINE: cleanup of temporaries
         }
         if (o.cors_origin.size() && out.status >= 400 && out.status != 403)  // a page may read why
             if (const std::string* origin = r.header("origin"); origin && (o.cors_origin == "*" || *origin == o.cors_origin)) out.headers.emplace_back("Access-Control-Allow-Origin", o.cors_origin);
@@ -845,6 +850,7 @@ struct Server::Impl {
         c.last = true;
         c.since = Clock::now();
         metrics->add("hnsw_lite_http_requests_total", {{"method", "other"}, {"route", "other"}, {"status", std::to_string(status)}});  // GCOVR_EXCL_BR_LINE: cleanup of an initializer list
+        write_log("", "", status, 0);  // what was asked is not known
     }
 
     /// What the bytes so far amount to.
@@ -1101,6 +1107,11 @@ struct Server::Impl {
         try {
             pool.reserve(workers);
             for (std::size_t i = 0; i < workers; ++i) pool.emplace_back([this] { work(); });
+            // This thread answers too (requests it refuses): stop() from the log function returns at once.
+            struct Answering {
+                const Impl* before;
+                ~Answering() { inside = before; }
+            } const answering{std::exchange(inside, this)};
             loop();
         } catch (...) {
             end();  // GCOVR_EXCL_BR_LINE: cleanup of temporaries

@@ -24,7 +24,7 @@ GROUPS = [
     ("HnswIndex (hnsw_index.h, codec.h)", ["CodecKind", "OriginalsKind", "QuantizationParams", "HnswParams", "HnswIndex"]),
     ("Multivectors (multivector.h)", ["MaxSimOptions", "MultiVectorIndex"]),
     ("FlatIndex (flat_index.h)", ["IvfParams", "FlatIndex"]),
-    ("DiskIndex (disk_index.h, vamana.h)", ["VamanaParams", "DiskVectorFormat", "DiskIndexParams", "LargeBuildParams", "LargeBuildStats", "DiskOpenOptions",
+    ("DiskIndex (disk_index.h, vamana.h)", ["VamanaParams", "VamanaGraph", "DiskVectorFormat", "DiskIndexParams", "LargeBuildParams", "LargeBuildStats", "DiskOpenOptions",
                                             "DiskSearchParams", "DiskSearchStats", "DiskIndex", "BlockFile"]),
     ("Sparse vectors, BM25 and hybrid search (sparse.h)", ["SparseVector", "SparseRecord", "SparseIndex", "Bm25Params", "Bm25", "Fusion",
                                                            "HybridOptions", "HybridResult"]),

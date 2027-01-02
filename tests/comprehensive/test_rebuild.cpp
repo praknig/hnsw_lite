@@ -467,3 +467,29 @@ TEST(rebuild, rb14_a_codec_keeps_its_number_of_parts) {
             CHECK(f.codec()->code_size() == flat_bytes && h.codec()->code_size() == hnsw_bytes);
         }
 }
+
+TEST(rebuild, rb15_a_plain_flat_index_starts_its_count_again) {
+    // Without a codec or lists there is nothing to build anew: the changes stayed counted for
+    // ever (health().churn()), and a cancelled rebuild reported success.
+    auto data = random_vectors(200, 8, 2115);
+    for (const bool compact : {false, true}) {
+        FlatIndex f(8, Metric::L2);
+        for (std::uint64_t i = 0; i < 200; ++i) f.add(i, data[i]);
+        for (std::uint64_t i = 0; i < 50; ++i) f.remove(i);
+        f.update(60, data[1]);
+        CHECK(f.health().removals == 50 && f.health().updates == 1 && f.health().churn() > 0);
+        std::atomic<bool> cancel{true};
+        OperationOptions o;
+        o.cancel = &cancel;
+        if (compact) CHECK_THROWS_AS(Cancelled, f.compact(o));
+        else CHECK_THROWS_AS(Cancelled, f.rebuild({}, o));
+        CHECK(f.health().removals == 50);
+        cancel = false;
+        std::vector<std::size_t> seen;
+        o.progress = [&](std::size_t done, std::size_t) { seen.push_back(done); };
+        if (compact) CHECK(f.compact(o).kept == 150);
+        else CHECK(f.rebuild({}, o).kept == 150);
+        CHECK(f.health().removals == 0 && f.health().updates == 0 && f.health().churn() == 0);
+        CHECK(seen == (std::vector<std::size_t>{0, 1}) && f.size() == 150 && f.search(data[70], 1)[0].id == 70);
+    }
+}

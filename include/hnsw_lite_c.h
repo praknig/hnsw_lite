@@ -140,7 +140,8 @@ HNSW_LITE_C_API hnsw_lite_status hnsw_lite_collection_call(hnsw_lite_collection*
 /* ---------------------------------------------------------------- metrics */
 
 /* From now on, counts what it does under `name` (null: stops). recall_every: measures the
- * recall of every Nth search (0: never). See docs/observability.md. */
+ * recall of every Nth search of an index (0: never); it has no effect on a collection. See
+ * docs/observability.md. */
 HNSW_LITE_C_API hnsw_lite_status hnsw_lite_index_observe(hnsw_lite_index* index, const char* name, size_t recall_every);
 HNSW_LITE_C_API hnsw_lite_status hnsw_lite_collection_observe(hnsw_lite_collection* collection, const char* name, size_t recall_every);
 /* What everything observed has counted, in Prometheus' text format; to be freed. */

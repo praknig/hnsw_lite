@@ -66,6 +66,7 @@ target_include_directories(hnsw_lite PUBLIC
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/hnsw_lite>
         $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>)
 target_link_libraries(hnsw_lite PUBLIC Threads::Threads)
+target_compile_features(hnsw_lite PUBLIC cxx_std_20)  # its headers need C++20: so do the programs that use it
 if(HNSW_LITE_BUILD_SERVER)
   target_sources(hnsw_lite PRIVATE src/server.cpp src/http.cpp src/openapi.cpp)
   if(WIN32)

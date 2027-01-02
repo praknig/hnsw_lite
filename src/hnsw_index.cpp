@@ -969,7 +969,7 @@ std::vector<NodeId> HnswIndex::select_neighbors(NodeId base, const std::vector<C
             const bool closer = angular ? -between * base_norm > -c.distance * kept_norms[i] : between < c.distance;
             // An exact copy of k gives the kernel the very inputs of c with itself, so the
             // same float: only then can the vectors be the same, and only then are they
-            // compared (comparing every pair was 18% of an update's work). The same decision.
+            // compared (comparing every pair was 15% of an update's work). The same decision.
             float self_d = 0.0f;
             if (!closer) {
                 if (fast_code_build || fast_direct_build) {
@@ -1209,7 +1209,17 @@ void HnswIndex::add_batch_alongside(std::span<const std::uint64_t> ids, std::spa
     std::vector<NodeId> nodes;
     std::vector<int> levels;
     std::size_t reuse = 0;
-    detail::OperationControl control(options, n);  // progress counts linked vectors; may throw Cancelled
+    // The caller's progress function runs between the steps, with no lock held: marked as inside
+    // the index, so that a change from it is refused (std::logic_error) as from any other
+    // operation's. Otherwise another batch would wait for this one's change token, held by its
+    // own thread, for ever, and compact() would renumber the nodes being linked.
+    OperationOptions between = options;
+    if (options.progress)
+        between.progress = [&](std::size_t done, std::size_t total) {
+            const IndexLock::Hold inside(lock_);
+            options.progress(done, total);
+        };
+    detail::OperationControl control(between, n);  // progress counts linked vectors; may throw Cancelled
     {   // 1. Validate everything and reserve what publishing and undoing need (one step).
         const auto step = lock_.write("add_batch");
         for (std::uint64_t id : ids) note_change(id);  // for a running rebuild(), before anything changes
@@ -2809,7 +2819,7 @@ std::vector<SearchResult> HnswIndex::search_range(std::span<const float> query, 
                                                   std::size_t max_results, const SearchOptions& options) const {
     refuse_unused(options, "HnswIndex::search_range", true, true);
     detail::Timed timed(observed_, "search_range");
-    timed.event.k = max_results;
+    timed.event.k = max_results == kNoLimit ? 0 : max_results;  // 0: no limit
     const auto guard = lock_.read();
     // Full precision: shadows the code marker of a search this one may be nested in
     // (from its predicate), which would otherwise compare codes with that search's query.

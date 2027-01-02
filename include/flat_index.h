@@ -270,7 +270,7 @@ public:
     std::optional<Metadata> get_metadata(std::uint64_t id) const;
 
     /// Keeps exact value counts for a keyword, boolean or tag-set field (used by
-    /// filtered searches' statistics). Throws std::invalid_argument otherwise.
+    /// selective filters, facets and counts). Throws std::invalid_argument otherwise.
     void create_payload_index(std::string_view field) {
         const auto guard = lock_.write("create_payload_index");
         const ChangeLog::Scope logged(log_, log_.begin(walop::kCreatePayloadIndex, [&] { return walop::encode_field(field); }));
@@ -307,6 +307,7 @@ public:
         detail::OperationControl control(options, 1);  // nothing to rebuild: one step
         metadata_.compact_dictionary();
         control.finish();
+        removals_since_upkeep_ = updates_since_upkeep_ = 0;  // rows are packed: no change leaves a trace
         return {live_, 0};
     }
 

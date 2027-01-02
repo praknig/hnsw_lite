@@ -1550,3 +1550,57 @@ TEST(collection, co29_a_document_changed_while_it_is_being_removed_stays) {
     CHECK(lost == 0 && strangers == 0);
     CHECK(c.size() == 2991);
 }
+
+TEST(collection, co30_a_wrong_filter_is_refused_even_if_nothing_is_searched) {
+    // An empty collection, k = 0 and a tenant without documents answered before the filter
+    // was looked at: a misspelt field was reported only once there was a document.
+    for (const bool tenants : {false, true}) {
+        CollectionOptions o;
+        o.dim = 2;
+        o.schema = Schema::strict({{"year", FieldType::Int}, {"org", FieldType::Keyword}, {"price", FieldType::Float}});
+        if (tenants) o.tenant_field = "org";
+        Collection c(o);
+        CollectionQuery q;
+        q.vector = {1.0f, 0.0f};
+        for (int documents = 0; documents < 2; ++documents) {
+            if (documents) {
+                Document d;
+                d.vector = {1.0f, 0.0f};
+                d.metadata.set("year", 2024);
+                d.metadata.set("org", "a");
+                c.add(1, d);
+            }
+            for (const std::size_t k : {std::size_t(0), std::size_t(3)})
+                for (const char* org : {"a", "nobody"}) {
+                    CollectionSearchOptions s;
+                    if (tenants) s.tenant = org;
+                    s.filter = Filter::eq("yaer", 2024);
+                    CHECK_THROWS_AS(std::invalid_argument, c.search(q, k, s));
+                    GroupBy g;
+                    g.field = "year";
+                    g.groups = k;
+                    CHECK_THROWS_AS(std::invalid_argument, c.search_groups(q, g, s));
+                    s.filter = Filter::eq("year", "text");
+                    CHECK_THROWS_AS(std::invalid_argument, c.search(q, k, s));
+                    CHECK_THROWS_AS(std::invalid_argument, c.search_groups(q, g, s));
+                    s.filter = Filter::eq("year", 2024);
+                    const std::size_t expected = k > 0 && documents && (!tenants || org == std::string("a")) ? 1 : 0;
+                    CHECK(c.search(q, k, s).size() == expected && c.search_groups(q, g, s).size() == expected);
+                    g.field = "yaer";
+                    CHECK_THROWS_AS(std::invalid_argument, c.search_groups(q, g, s));
+                    g.field = "price";  // not a field to group by
+                    CHECK_THROWS_AS(std::invalid_argument, c.search_groups(q, g, s));
+                }
+        }
+    }
+    CollectionOptions o;  // a dynamic schema: a field nothing holds yet is no error
+    o.dim = 2;
+    Collection c(o);
+    CollectionQuery q;
+    q.vector = {1.0f, 0.0f};
+    CollectionSearchOptions s;
+    s.filter = Filter::eq("yaer", 2024);
+    GroupBy g;
+    g.field = "yaer";
+    CHECK(c.search(q, 3, s).empty() && c.search_groups(q, g, s).empty());
+}

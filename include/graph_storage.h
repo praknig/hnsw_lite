@@ -22,7 +22,7 @@ namespace vecdb {
  * Levels 1 and above (only some nodes):
  *  - A node at level L gets one Arena allocation of L * M slots:
  *    one list of M slots for each level from 1 to L.
- *  - upper_[N] points to that allocation, or is nullptr for level-0 nodes.
+ *  - upper_ finds that allocation by N: a hash table with an entry only for these nodes.
  *
  * Empty slots:
  *  - Unused slots hold kEmpty; count() returns the slots before the first kEmpty.

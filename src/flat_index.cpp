@@ -899,7 +899,7 @@ std::vector<SearchResult> FlatIndex::search_range(std::span<const float> query, 
                                                   std::size_t max_results, const SearchOptions& options) const {
     refuse_unused(options, "FlatIndex::search_range", true, true);
     detail::Timed timed(observed_, "search_range");
-    timed.event.k = max_results;
+    timed.event.k = max_results == kNoLimit ? 0 : max_results;  // 0: no limit
     const auto guard = lock_.read();
     const detail::SearchStopScope stop(options, options.stats);
     PreparedVector q(indexed_dim());

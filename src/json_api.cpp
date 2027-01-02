@@ -213,7 +213,10 @@ std::map<std::string, std::vector<float>> named_vectors(const Value& v, const st
     return out;
 }
 
-std::int64_t date_or_ms(const Value& v, const std::string& what) { return v.is_string() ? parse_date(v.string(what)) : v.integer(what); }
+std::int64_t date_or_ms(const Value& v, const std::string& what) {  // as text, {"$date": text} or milliseconds
+    if (const Value* d = date_of(v)) return parse_date(d->string(what + ".$date"));
+    return v.is_string() ? parse_date(v.string(what)) : v.integer(what);
+}
 
 Given read_document(const Value& v, const std::string& what, const Schema& schema) {
     Members m(v, what);
@@ -249,8 +252,7 @@ ScoreModifiers modifiers(const Value& v) {
         r.origin = double(now_ms());
         if (const Value* o = d.take("origin")) {
             const std::string at = d.at("origin");
-            if (o->is_string()) r.origin = double(parse_date(o->string(at)));
-            else r.origin = o->number(at);
+            r.origin = o->is_string() || date_of(*o) ? double(date_or_ms(*o, at)) : o->number(at);
         }
         std::size_t units = 0;
         for (const auto& [unit, ms] : std::initializer_list<std::pair<const char*, double>>{
@@ -779,6 +781,9 @@ const Entry kOperations[] = {
          std::size_t k = 10;
          m.get("k", k);
          read_options(m, a);
+         // Before the keys below: each tenant has its own, so without one they would seem unknown.
+         if (!c.options().tenant_field.empty() && a.options.tenant.has_value() == a.options.all_tenants)
+             throw std::invalid_argument("CollectionSearchOptions: say whose documents to search: either tenant or all_tenants");
          Recommend r;
          const auto examples = [&](const char* name, std::vector<std::uint64_t>& out) {
              const Value* v = m.take(name);

@@ -169,7 +169,13 @@ RebuildStats FlatIndex::rebuild(const RebuildOptions& rebuild_options, const Ope
         retrain_lists = rebuild_options.retrain && ivf_trained();
         if (live_ == 0) retrain_codec = retrain_lists = false;  // nothing to train on (k-means needs points)
         st.kept = live_;
-        if (!retrain_codec && !retrain_lists) return st;  // rows stay packed: nothing else to rebuild
+        if (!retrain_codec && !retrain_lists) {  // rows stay packed: nothing else to rebuild
+            detail::OperationControl control(options, 1);
+            control.finish();
+            removals_since_upkeep_ = updates_since_upkeep_ = 0;  // no change leaves a trace in packed rows
+            timed.items = st.kept;
+            return st;
+        }
         if (retrain_codec) kind = codec_->kind();
         lists = lists_.size();
         snapshot_ids.reserve(live_);

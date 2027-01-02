@@ -6,7 +6,7 @@
  *
  *   header:   magic "HNSWLITE" (8 bytes), format version (u32: this library writes
  *             3 and reads 1 to 3), byte-order mark
- *             (u32 0x01020304), index kind (u32: 1 Flat, 2 HNSW), reserved (u32, 0)
+ *             (u32 0x01020304), index kind (u32: see IndexKind), reserved (u32, 0)
  *   sections: tag (4 ASCII bytes), payload length (u64), payload, CRC-32 of the payload (u32)
  *   last:     an "END " section with an empty payload; nothing may follow it
  *

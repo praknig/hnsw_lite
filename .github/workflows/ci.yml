@@ -27,7 +27,7 @@ env:
 
 jobs:
   # Which kinds of files changed? Builds and tests run only when code changed;
-  # the documentation check runs only when documentation changed. A job skipped
+  # the documentation check runs when documentation or code changed. A job skipped
   # this way counts as passed, so documentation-only pull requests can merge.
   # Manual runs, first pushes of a branch and unknown bases run everything.
   changes:

@@ -18,7 +18,7 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   the vectors free ones and returns them.
 - `hnsw-lite-migrate` converts hnswlib and Faiss files and Chroma collections, keeping a Chroma
   collection's metric wherever it was set. Metadata fields of mixed types are refused by name, or
-  stored as text with `--mixed-as-text`.
+  stored as text with `--mixed-as-text` (`mixed=` in `importers.from_chroma`).
 - A `Dockerfile` for `hnsw-lite serve`, and an image for each release.
 - **The complete comparison with other libraries runs every week** (it was monthly), and the README shows its newest charts. `bench/python/concurrent_load.py` measures searches from several threads, alone and while others write, for indexes in memory and durable; `compare.py` can also measure `open_mmap`, Voyager, LanceDB and Chroma.
 - The README's benchmark table has only figures that scripts in the repository reproduce. The one for searching while writing did not say that the index was in memory, and had no script.
@@ -26,6 +26,16 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
 
 ### Fixed
 
+- **`HnswIndex::add_batch` from the progress function of an `add_batch` on the same index waited for ever**, and other changes from there went through in the middle of the batch. Every change of an index from there now throws `std::logic_error`, as the documentation said; searching works.
+- **CMake: programs using the library are compiled as C++20 without asking for it.** The README's `FetchContent` example failed with compilers whose default is older, such as GCC.
+- Python: the `chromadb` module takes the space and the settings of a `spann` configuration, which it ignored (the space became `l2`), and refuses unknown settings of `hnsw` and `spann`, as ChromaDB does.
+- A filter with a field the schema does not have, or of the wrong type, is refused by `Collection::search`, `search_groups` and `recommend` also while the collection is empty, with `k = 0`, and for a tenant without documents.
+- `FlatIndex`: `compact()`, and `rebuild()` without a codec or lists, start the count of changes in `health()` again; such a `rebuild()` honors `cancel`, `deadline` and `progress`.
+- Server: a refused request is counted in `/metrics` under its route, not under `other`, and `--log` has a line for those refused before they were read whole. `/openapi.json` describes every member of a hit.
+- The JSON interface takes `expires_at` and a decay's `origin` as `{"$date": ...}` too, and `recommend` by key in a collection with tenants says that a tenant is needed, not that the document is unknown.
+- Observers get `k` = 0 for a range search without a limit, not the largest 64-bit number. `format_date()` of the smallest 64-bit number overflowed. A change too large for the log of a durable index (1 GiB) is refused with advice to split it.
+- Benchmarks: a dataset that cannot be downloaded no longer ends the whole weekly run; `compare.py` no longer uses a cached file made for another `--filtered-queries`; `concurrent_load.py` skips the durable measurements with another `--M` or `--ef-construction`, which could only fail.
+- The documentation was compared with the code line by line, and about 130 statements corrected or added.
 - **Command line: `hnsw-lite export` could write over the index it reads** (`export X --output X`, or into the durable directory `X`), and `convert ... --ids` over its input or output: the index was gone, and the command reported success. Both are refused, under any name of the file (links included). A text file is now written whole or not at all, as indexes are, so a failed export leaves the old one.
 - An infinite `k1` or `avg_doc_length` in `Bm25Params` is refused; it was accepted, and then no text could be stored or scored.
 - **Python: values of a wrong kind raise `TypeError` or `ValueError`,** not `RuntimeError` with a message about C++ types: an ID beyond 64 bits, lists of several kinds of values in a filter, a field type that does not exist (`KeyError` in `Collection`). `HnswIndex`, `FlatIndex` and `CollectionOptions.set_schema` take field types by name (`"int"`, `int`), as `Collection` does.
