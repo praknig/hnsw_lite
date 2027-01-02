@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Publishes real-dataset comparisons (bench/python/compare.py) to the benchmarks branch.
+"""Publishes comparisons with other libraries (bench/python/compare.py and
+concurrent_load.py) to the benchmarks branch.
 
     python bench/python/publish_comparison.py --results real-results --site site --commit SHA \\
         [--commit-url URL] [--run-url URL] [--repo-url URL]
 
---results is a folder written by compare.py --out (one or more datasets: NAME.json,
-NAME.md and NAME-*.png each). Under SITE/real-datasets/ this writes:
+--results is the folder the two scripts wrote to with --out (NAME.json, NAME.md and
+NAME-*.png for each dataset, and for concurrent-load). Under SITE/real-datasets/ this writes:
 
   NAME/                   the latest run of each dataset: summary, charts, raw numbers
   history/DATE-SHA/NAME/  every run, kept
@@ -23,7 +24,7 @@ import re
 import shutil
 from pathlib import Path
 
-LINK = "Comparisons on real datasets (SIFT1M, GloVe) against hnswlib, FAISS and USearch: [real-datasets](real-datasets/README.md)."
+LINK = "Comparisons with other libraries on real datasets, every week: [real-datasets](real-datasets/README.md)."
 
 
 def publish(results: Path, site: Path, meta: dict) -> list[str]:
@@ -48,11 +49,11 @@ def publish(results: Path, site: Path, meta: dict) -> list[str]:
 def index_page(root: Path, repo_url: str | None) -> str:
     method = f"[methodology]({repo_url}/blob/master/docs/benchmarks.md)" if repo_url else "methodology: `docs/benchmarks.md`"
     lines = ["# Real-dataset comparisons", "",
-             "hnsw-lite against hnswlib, FAISS (HNSW and IVF-PQ) and USearch on standard ann-benchmarks datasets, "
-             "whose files include the exact neighbors of every query. Published by `.github/workflows/real-benchmarks.yml` "
-             f"from `bench/python/compare.py` ({method}). Graph libraries share M and ef_construction; each library's "
-             "search beam is swept, so curves compare at equal recall, never at equal settings. Every run is kept in "
-             "`history/`.", "", "[Nightly benchmark](../README.md)", ""]
+             "hnsw-lite against other vector search libraries on standard ann-benchmarks datasets, whose files include the "
+             "exact neighbors of every query. Published every week by `.github/workflows/real-benchmarks.yml` from "
+             f"`bench/python/compare.py` and `bench/python/concurrent_load.py` ({method}). Graph libraries share M and "
+             "ef_construction; each library's search beam is swept, so curves compare at equal recall, never at equal "
+             "settings (`concurrent-load` uses one beam, and shows the recall). Every run is kept in `history/`.", "", "[Nightly benchmark](../README.md)", ""]
     for folder in sorted(p for p in root.iterdir() if p.is_dir() and p.name != "history"):
         name = folder.name
         meta = json.loads((folder / "published.json").read_text()) if (folder / "published.json").exists() else {}
