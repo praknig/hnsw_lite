@@ -588,7 +588,7 @@ It does not run on pushes to a branch without a pull request; that would run eve
 
 Each job fails on its own, so one broken platform never hides the results of the others.
 
-Four more workflows run beside it: `wheels.yml` builds and tests the Python wheels and `docker.yml` the server's image (both when files they depend on change, and on version tags, which publish them); `benchmark.yml` measures speed at scale every night, and `real-benchmarks.yml` compares with other libraries on real datasets every month, both publishing to the `benchmarks` branch.
+Four more workflows run beside it: `wheels.yml` builds and tests the Python wheels and `docker.yml` the server's image (both when files they depend on change, and on version tags, which publish them); `benchmark.yml` measures speed at scale every night, and `real-benchmarks.yml` compares with other libraries on real datasets every week, both publishing to the `benchmarks` branch.
 
 **Protecting `master`.** To make passing CI a requirement for merging: on GitHub, open **Settings → Branches → Add branch protection rule** for `master`, enable **Require status checks to pass before merging**, and select **CI passed**, the one check that sums up the others. Together with **Require a pull request before merging**, nothing reaches `master` without passing every platform.
 

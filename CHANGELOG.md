@@ -20,6 +20,9 @@ Notable changes in each release, newest first. While the version is 0.x, a new m
   collection's metric wherever it was set. Metadata fields of mixed types are refused by name, or
   stored as text with `--mixed-as-text`.
 - A `Dockerfile` for `hnsw-lite serve`, and an image for each release.
+- **The complete comparison with other libraries runs every week** (it was monthly), and the README shows its newest charts. `bench/python/concurrent_load.py` measures searches from several threads, alone and while others write, for indexes in memory and durable; `compare.py` can also measure `open_mmap`, Voyager, LanceDB and Chroma.
+- The README's benchmark table has only figures that scripts in the repository reproduce. The one for searching while writing did not say that the index was in memory, and had no script.
+- The documentation says what each durability mode keeps: every acknowledged change survives a crash of the process, but a power loss only with `Synced`; the default, `Grouped`, can lose the last 10 ms.
 
 ### Fixed
 

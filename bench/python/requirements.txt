@@ -7,3 +7,7 @@ h5py
 matplotlib
 psutil
 numpy
+# Only for compare.py --libraries voyager lancedb chroma, and concurrent_load.py (voyager):
+voyager
+lancedb
+chromadb

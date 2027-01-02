@@ -54,24 +54,26 @@ hnsw-lite-migrate faiss   old.idx out.hnsw  --M 16 --ef-construction 200
 hnsw-lite-migrate chroma  ./chroma_db my_collection ./out_durable_dir
 ```
 
-### Verified Benchmarks (`master`, 4 vCPU Intel Xeon AVX-512)
+### Benchmarks
 
-| Workload | `hnsw-lite` | Closest Competitors |
-|---|---:|---|
-| **SIFT-1M** (1M × 128d, L2, `R@10=0.952`) | **94.6s build · 0.25 ms `open_mmap` · 4,559 1T / 18,712 4T QPS** | `faiss HNSWFlat`: 164.3s / 2,807 1T · `hnswlib`: 139.7s / 2,595 1T · `voyager`: 186.0s / 1,809 1T · `usearch`: 236.4s / 1,194 1T |
-| **GloVe-1.18M** (1.18M × 100d, Cosine, Lean) | **692 MB RAM · 566 MB disk · 2,158 1T / 9,107 4T QPS** | `hnswlib`: 735 MB / 1,781 1T · `faiss`: 1,108 MB / 1,460 1T · `voyager`: 754 MB / 774 1T · `usearch`: 775 MB / 564 1T |
-| **Fashion-MNIST-784 Filtered** (10% / 1%) | **701 QPS (`R@10=0.999`) / 3,263 QPS (`R@10=1.000`)** | `LanceDB`: 198 / 202 QPS · `ChromaDB`: 18 / 23 QPS · `qdrant-client` in its local mode (Python, brute force; not the Qdrant server): 0.31 / 0.34 QPS |
-| **Concurrent Read Scaling** (200K × 128d, 4T) | **18,360 QPS (`p99 = 0.50 ms`, 0 errors)** | `hnswlib`: 15,582 · `faiss`: 11,458 · `annoy`: 6,138 · `voyager`: 1,976 · `usearch`: 1,206 |
-| **Mixed Read/Write Load** (6R + 2W, 5s) | **4,464 R-QPS (`p99 = 7.5 ms`) · 789 W/s** (native RW lock) | `hnswlib + Lock`: 603 R-QPS (`p99 = 291 ms`) · `usearch + Lock`: 543 R-QPS (`p99 = 430 ms`) |
-| **Live HTTP (`hnsw-lite serve`)** (50K × 128d) | **15,926 req/s @ 32c (`p99 = 4.2 ms`, 0.0 MB RSS drift)** | Zero-dependency C++20 binary (64.1 MB RSS steady across 160K requests) |
-| **Corruption & Durability Red-Team** | **2,184/2,184** bitflips/truncations & **9/9** forged-CRC attacks rejected; **80/80** WAL crash recoveries clean | Verified under ASan + UBSan + LSan with 0 crashes, 0 UB, 0 leaks (≥99% line / ≥97% branch coverage in CI) |
+hnsw-lite is compared with other libraries every week, by [scripts in this repository](docs/benchmarks.md) that you can run yourself. The charts below are loaded from the [`benchmarks` branch](https://github.com/praknig/hnsw_lite/tree/benchmarks/real-datasets), so they always show the newest run, and [its page](https://github.com/praknig/hnsw_lite/blob/benchmarks/real-datasets/README.md) has every number behind them. The table is a snapshot from January 2027; each row was measured on one machine with 4 threads, every library called from Python.
 
-Not in this table, and faster in some of these workloads: in a separate run at 95% recall on 4 cores, Intel's SVS (Vamana) answered 10% more single queries on SIFT-1M (8,561 against 7,769 per second; in batches hnsw-lite led, 27,287 to 23,406), and on GloVe ScaNN led clearly (888 against 616 single, 8,349 against 1,707 in batches).
+| Workload | `hnsw-lite` | Others |
+|---|---|---|
+| **SIFT1M**: 1,000,000 × 128, L2, searches/s on one thread at 95% recall ¹ | **9,573**, built in 91 s, 641 MB | hnswlib 7,317 (126 s, 732 MB) · FAISS HNSW 6,680 (136 s, 668 MB) · USearch 3,321 (227 s, 732 MB) |
+| **GloVe**: 1,183,514 × 100, cosine, at 90% recall ¹ | **1,748**, built in 141 s, 1,188 MB (about 700 MB without the exact copies it keeps by default, [`originals`](docs/developer-reference.md#42-quantizationparams)) | hnswlib 1,477 (175 s, 735 MB) · FAISS HNSW 1,180 (176 s, 662 MB) · USearch 558 (398 s, 771 MB) |
+| **Filtered search**: Fashion-MNIST, 60,000 × 784, a filter that 1% / 10% / 30% match, at 95% recall ² | 13,143 / 4,634 / 2,402 | hnswlib 342 / 1,571 / 3,439 · FAISS HNSW — / 3,942 / 6,410 · LanceDB 216 / 146 / 177 · Chroma 39 / 31 / 14 |
+| **4 threads searching** 200,000 SIFT vectors ² | **26,947** | hnswlib 21,126 · FAISS HNSW 19,075 · Voyager 3,482 · USearch 2,787 |
+| **6 threads searching while 2 add** one vector at a time ² | in memory **12,093** (p99 2.7 ms) · durable, `Grouped` 10,898 (3.1 ms) · durable, `Synced` 13,919 (2.4 ms) | with a lock around every call: hnswlib 2,170 (4.5 ms) · USearch 1,224 (7.7 ms) |
+| The same, **adding 100 at a time** ² | in memory **14,111** (3.1 ms) · `Grouped` 13,736 (3.6 ms) · `Synced` 14,183 (3.3 ms) | hnswlib 56 (151.0 ms) · USearch 33 (261.7 ms) |
 
-The SIFT-1M and concurrent-read figures of hnsw-lite are from an index opened with `open_mmap`; the charts show the in-memory index beside it (at 1M × 128d and the same recall, about 3,000 queries per second on one thread and 11,500 on four).
+¹ The automatic run of 1 January 2027 (Xeon 6973P-C). ² The same scripts on another 4-thread Xeon (2.30 GHz), 2 January 2027; compare within a row, not between the two machines. —: it did not reach 95% recall.
 
-![SIFT-1M Search Pareto Frontier](docs/images/sift1m_pareto.png)
-![Concurrent Read Scaling, Mixed Read/Write Contention & HTTP Server Load](docs/images/load_testing.png)
+**Where others are ahead:** with a filter that 30% of the vectors match, FAISS and hnswlib search Fashion-MNIST faster, and on SIFT1M hnswlib leads at 10% (2,277 against 1,933) and FAISS at 30% (3,813 against 3,507). At 90% recall on SIFT1M hnswlib is a little faster (12,973 against 12,171). While vectors are added in batches, hnswlib adds more of them a second (1,840 against 1,507): its searches wait meanwhile. LanceDB and Chroma are databases, and do more per query. In a separate run in December 2026, not part of the weekly one, Intel's SVS (Vamana) answered 10% more single queries on SIFT1M (8,561 against 7,769 per second; in batches hnsw-lite led, 27,287 to 23,406), and on GloVe ScaNN led clearly (888 against 616 single, 8,349 against 1,707 in batches).
+
+![SIFT1M: recall against searches per second](https://raw.githubusercontent.com/praknig/hnsw_lite/benchmarks/real-datasets/sift-128-euclidean/sift-128-euclidean-recall-qps.png)
+![Searches from several threads at once](https://raw.githubusercontent.com/praknig/hnsw_lite/benchmarks/real-datasets/concurrent-load/concurrent-load-read-scaling.png)
+![Searches while other threads add vectors](https://raw.githubusercontent.com/praknig/hnsw_lite/benchmarks/real-datasets/concurrent-load/concurrent-load-mixed.png)
 
 ## Features
 
@@ -96,7 +98,7 @@ The SIFT-1M and concurrent-read figures of hnsw-lite are from an index opened wi
 - **An HTTP server** in one dependency-free program, `hnsw-lite serve`, described by OpenAPI.
 - **From other languages:** a stable C interface, and bindings for Rust, Go and Node.js.
 - **LangChain and LlamaIndex** vector stores, with hybrid search and filters.
-- **Durability:** a write-ahead log with snapshots: `open_durable()` recovers every acknowledged change after a crash, with three flush modes.
+- **Durability:** a write-ahead log with snapshots: `open_durable()` recovers every acknowledged change after a crash of your process. A power loss or a crash of the operating system is different: by default (`Grouped`) it can lose the changes since the last flush, which runs every 10 ms in the background; only `Synced`, which flushes before each change is applied, covers every acknowledged change (slower), and `Buffered` flushes only at checkpoints and on close. See [durability modes](docs/developer-reference.md#81-durableoptions-and-durability).
 - **Health reports and upkeep:** reachability, degrees, estimated recall and drift on every index of dense vectors; incremental `upkeep()` (like a database's vacuum), `rebuild()` retraining compression and IVF lists while the index stays in use, and optional automatic compaction.
 - **Disk-based index (DiskANN-style):** indexes larger than memory, built within a memory budget and searched with a few disk reads per query (concurrently), with filters.
 - **Inverted file (IVF, and IVF-PQ):** scan only the lists nearest to a query, with filters and every codec.

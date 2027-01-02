@@ -86,7 +86,7 @@ hnsw-lite/
 │   │   ├── docker.yml          # The server's Docker image: built, tested and published
 │   │   ├── nightly.yml         # Nightly long-running checks
 │   │   ├── rerun-unstarted.yml # Runs jobs again that never got a machine
-│   │   └── real-benchmarks.yml # Comparison with other libraries on real datasets
+│   │   └── real-benchmarks.yml # Weekly comparison with other libraries on real datasets, charts on the benchmarks branch
 │   └── scripts/
 │       ├── check_links.py      # CI: every link and anchor in the documentation resolves
 │       ├── classify_changes.sh # CI: documentation-only changes skip the builds

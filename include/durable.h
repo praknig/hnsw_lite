@@ -1,7 +1,8 @@
 /**
  * @file durable.h
  * @brief Durable index directories: snapshots plus a write-ahead log, so that
- *        acknowledged changes survive a crash (durability, phase D3).
+ *        acknowledged changes survive a process crash, and a power loss as far as the
+ *        Durability mode flushed them (durability, phase D3).
  *
  * A directory holds:
  *   DURABLE                  magic, index kind and a random identity (created once)

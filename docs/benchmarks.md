@@ -1,6 +1,6 @@
 # Benchmarks
 
-`bench/python/compare.py` compares hnsw-lite with other vector search libraries on your machine: hnswlib, FAISS (HNSW, and IVF-PQ as the memory-saving reference) and USearch.
+`bench/python/compare.py` compares hnsw-lite with other vector search libraries on your machine: hnswlib, FAISS (HNSW, and IVF-PQ as the memory-saving reference) and USearch, and on request Voyager, LanceDB and Chroma. `bench/python/concurrent_load.py` measures [searches from several threads, alone and while others write](#searching-while-others-write).
 
 ## Running it
 
@@ -15,7 +15,8 @@ python bench/python/compare.py --synthetic 100000,96 --metric cosine   # no down
 |---|---|---|
 | `--dataset` | `glove-100-angular` | A standard [ann-benchmarks](https://github.com/erikbern/ann-benchmarks) dataset, with exact neighbors: `glove-100-angular`, `sift-128-euclidean`, `fashion-mnist-784-euclidean`, `nytimes-256-angular`, `gist-960-euclidean`, `deep-image-96-angular`, `glove-25-angular`, `mnist-784-euclidean`. Downloaded once into `--cache`. |
 | `--synthetic N,DIM` | | Clustered random data instead, with `--metric cosine` or `l2`; exact neighbors are computed. |
-| `--libraries` | all five | Any of `hnsw-lite`, `hnswlib`, `faiss-hnsw`, `usearch`, `faiss-ivfpq`. A library that is not installed is skipped with a note. |
+| `--libraries` | the first five | Any of `hnsw-lite`, `hnswlib`, `faiss-hnsw`, `usearch`, `faiss-ivfpq`; and `hnsw-lite-mmap` (a saved index searched in place, with `open_mmap`), `hnsw-lite-lean` (without the exact copies kept for cosine), `voyager`, `lancedb`, `chroma`. A library that is not installed is skipped with a note. |
+| `--require-all` | | Exit with 1 if a library was skipped. |
 | `--queries`, `--filtered-queries` | 1000, 200 | Queries measured, unfiltered and filtered. |
 | `--M`, `--ef-construction` | 16, 200 | Graph settings, the same for every graph library. |
 | `--threads` | every core | For building and batch searches. |
@@ -50,6 +51,21 @@ In `--out`, per dataset:
 - **Python overhead counts.** Per-query numbers include each library's Python call overhead, which matters most for small, fast queries; batch numbers show the libraries' own speed better.
 - **Expect others to win somewhere.** FAISS IVF-PQ uses far less memory than any full-precision graph (at much lower recall without re-ranking); hnswlib is very fast on plain unfiltered search. hnsw-lite's differences show most in filtered search, updates and deletions, hybrid search and durability, which this script measures only in part.
 - **Filtered search depends on scale.** hnsw-lite's query planner scans exactly when few vectors match (at most 2,000 or 1% of them; up to 3%, and 50,000, once it has counted them) and uses ACORN above that, up to 20% matching: on small datasets most filtered queries are exact scans. Run filtered comparisons on datasets of a million vectors or more to see ACORN.
+
+## Searching while others write
+
+```bash
+pip install -r bench/python/requirements.txt
+python bench/python/concurrent_load.py                                       # 200,000 SIFT vectors, about 25 minutes
+python bench/python/concurrent_load.py --synthetic --duration 1 --repeat 1   # a quick look, no download
+```
+
+- **Read scaling:** 1, 2, 4 and 8 threads search an index that does not change: hnsw-lite (in memory and with `open_mmap`), hnswlib, FAISS HNSW, USearch and Voyager.
+- **Mixed load:** 6 threads search while 2 threads add vectors, one at a time and 100 at a time. hnsw-lite is measured in memory and durable, in the `Grouped` and `Synced` [modes](developer-reference.md#81-durableoptions-and-durability); hnswlib with a lock of the caller's around every call, which it needs when it is added to and searched at once; USearch with such a lock and without.
+
+Every measurement is a process of its own with a fresh index; the libraries take turns, and the median of 3 runs is reported with its range. The settings are the same (`M` 16, `ef_construction` 200, `ef` 64), and the recall they give is shown beside the speed. Results go to `concurrent-load.md`, `.json` and two charts in `--out`.
+
+**Reading it:** the threads share the processor, so a library that adds fewer vectors has more time left for searches: look at both numbers (this is why `Synced`, which waits for the disk at every change, can search faster than an index in memory). How the writes come matters most for a library behind a lock: a batch holds the lock until it is done, and every search waits for it. It is one process called from Python; the GIL limits every library, and those that hold it during a call do not speed up with threads.
 
 ## Native comparison and profiling
 
@@ -102,9 +118,18 @@ On the branch: `README.md` (the latest run, the charts, a table of the last 30 r
 
 ## Real-dataset benchmark
 
-`.github/workflows/real-benchmarks.yml` runs `compare.py` on **SIFT1M** (`sift-128-euclidean`: 1,000,000 image descriptors, 128 dimensions, L2) and **GloVe** (`glove-100-angular`: 1,183,514 word vectors, 100 dimensions, cosine), with all 10,000 queries of each file, against hnswlib, FAISS (HNSW and IVF-PQ) and USearch. It runs on demand (*Actions > Real-dataset benchmark > Run workflow*, with the datasets and the number of queries as inputs) and on the 1st of each month, so the numbers follow the code. The datasets are downloaded once from ann-benchmarks and cached between runs. If that host refuses or is down, set the repository variable `BENCHMARK_DATASET_URL` to a mirror, with `{name}` where the dataset's name goes (for example `https://example.org/ann/{name}.hdf5`); locally, `compare.py --dataset-url` (or the environment variable `HNSW_BENCH_DATASET_URL`) does the same, and a file already in the cache folder is never downloaded again.
+`.github/workflows/real-benchmarks.yml` runs the complete comparison **every week**, in the night to Sunday (03:17 UTC; GitHub often starts it some hours later), and on demand (*Actions > Real-dataset benchmark > Run workflow*, with the datasets, the number of queries, and whether to measure the load as inputs):
 
-`bench/python/publish_comparison.py` publishes each run to the same **`benchmarks` branch** as the nightly benchmark, under `real-datasets/`: the [latest results](https://github.com/praknig/hnsw_lite/blob/benchmarks/real-datasets/README.md) (each dataset's summary table, charts and raw JSON, with the commit and the workflow run that produced them) and every earlier run in `real-datasets/history/`. A dataset rerun on its own keeps the others' latest results. The two workflows share a concurrency group, so they never push to the branch at the same time. Like the nightly benchmark, it uses `BENCHMARK_RUNNER` when set.
+| Part | Data | Compared |
+|---|---|---|
+| `compare.py` | **SIFT1M** (`sift-128-euclidean`: 1,000,000 image descriptors, 128 dimensions, L2), 10,000 queries | hnsw-lite (in memory, `open_mmap`), hnswlib, FAISS (HNSW and IVF-PQ), USearch, Voyager |
+| `compare.py` | **GloVe** (`glove-100-angular`: 1,183,514 word vectors, 100 dimensions, cosine), 10,000 queries | the same, and hnsw-lite without the exact copies |
+| `compare.py` | **Fashion-MNIST** (`fashion-mnist-784-euclidean`: 60,000 images, 784 dimensions, L2), 1,000 queries | hnsw-lite, hnswlib, FAISS HNSW, LanceDB, Chroma |
+| `concurrent_load.py` | the first 200,000 vectors of SIFT1M | [searches from several threads, alone and while others write](#searching-while-others-write) |
+
+A part that fails does not stop the others: what was measured is published, the rest keeps its last published results, and the job fails so that it is seen. The datasets are downloaded once from ann-benchmarks and cached between runs. If that host refuses or is down, set the repository variable `BENCHMARK_DATASET_URL` to a mirror, with `{name}` where the dataset's name goes (for example `https://example.org/ann/{name}.hdf5`); locally, `compare.py --dataset-url` (or the environment variable `HNSW_BENCH_DATASET_URL`) does the same, and a file already in the cache folder is never downloaded again.
+
+`bench/python/publish_comparison.py` publishes each run to the same **`benchmarks` branch** as the nightly benchmark, under `real-datasets/`: the [latest results](https://github.com/praknig/hnsw_lite/blob/benchmarks/real-datasets/README.md) (each part's summary table, charts and raw JSON, with the commit and the workflow run that produced them) and every earlier run in `real-datasets/history/`. A dataset rerun on its own keeps the others' latest results. The two workflows share a concurrency group, so they never push to the branch at the same time. Like the nightly benchmark, it uses `BENCHMARK_RUNNER` when set, and never commits to `master`: the README's charts are loaded from the `benchmarks` branch, so they change with every run.
 
 **What the published numbers show:** a fair comparison on one machine class (each summary names the CPU, the core count and every library's version), on data with real structure. **What they don't:** your hardware, your data or your filters. A shared cloud runner also adds some noise, so treat differences of a few percent as level, and rerun on your own machine (`python bench/python/compare.py --dataset sift-128-euclidean`) before deciding on numbers alone.
 

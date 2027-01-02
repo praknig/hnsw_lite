@@ -1,26 +1,34 @@
-# Real-dataset comparison: hnsw-lite against hnswlib, FAISS (HNSW and IVF-PQ) and
-# USearch on standard ann-benchmarks datasets (SIFT1M and GloVe by default), whose
-# files include the exact neighbors of every query. bench/python/compare.py measures
-# recall@10 against queries per second, build time, memory and filtered search;
-# bench/python/publish_comparison.py publishes the results to the benchmarks branch
-# (real-datasets/), next to the nightly benchmark. The datasets are cached between runs.
+# The complete comparison with other libraries, every week: bench/python/compare.py on
+# standard ann-benchmarks datasets, whose files include the exact neighbors of every query
+# (SIFT1M and GloVe against hnswlib, FAISS, USearch and Voyager; Fashion-MNIST against the
+# databases LanceDB and Chroma), then bench/python/concurrent_load.py (searches from
+# several threads, alone and while others write). bench/python/publish_comparison.py
+# publishes the results and charts to the benchmarks branch (real-datasets/), next to the
+# nightly benchmark. The README on master shows the charts straight from that branch, so
+# they update without any commit to master. The datasets are cached between runs.
 #
-# On demand (Actions -> Real-dataset benchmark -> Run workflow), and monthly so the
-# numbers follow the code. For a quieter, faster machine, set the repository variable
-# BENCHMARK_RUNNER to a larger runner's label, as for the nightly benchmark.
+# Weekly, in the night to Sunday, and on demand (Actions -> Real-dataset benchmark -> Run
+# workflow). A part that fails does not stop the others: what was measured is published,
+# a part without new results keeps its last published ones, and the job fails at the end.
+# For a quieter, faster machine, set the repository variable BENCHMARK_RUNNER to a larger
+# runner's label, as for the nightly benchmark.
 name: Real-dataset benchmark
 
 on:
   schedule:
-    - cron: "0 4 1 * *"  # 04:00 UTC on the 1st of each month
+    - cron: "17 3 * * 0"  # 03:17 UTC every Sunday (GitHub often starts it some hours later)
   workflow_dispatch:
     inputs:
       datasets:
         description: "ann-benchmarks datasets, separated by spaces"
-        default: "sift-128-euclidean glove-100-angular"
+        default: "sift-128-euclidean glove-100-angular fashion-mnist-784-euclidean"
       queries:
         description: "Queries per dataset (the files have 10,000)"
         default: "10000"
+      load:
+        description: "Also measure searches from several threads, alone and while others write"
+        type: boolean
+        default: true
 
 permissions:
   contents: write  # to push the benchmarks branch
@@ -35,7 +43,7 @@ jobs:
     runs-on: ${{ vars.BENCHMARK_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 345
     env:
-      DATASETS: ${{ inputs.datasets || 'sift-128-euclidean glove-100-angular' }}
+      DATASETS: ${{ inputs.datasets || 'sift-128-euclidean glove-100-angular fashion-mnist-784-euclidean' }}
       QUERIES: ${{ inputs.queries || '10000' }}
     steps:
       - uses: actions/checkout@v5
@@ -45,13 +53,14 @@ jobs:
           python-version: "3.12"
 
       - name: Build and install the package, and the libraries compared
-        run: python -m pip install . hnswlib faiss-cpu usearch h5py matplotlib psutil numpy
+        run: python -m pip install . hnswlib faiss-cpu usearch voyager lancedb chromadb h5py matplotlib psutil numpy
 
       - name: Cache the datasets
         uses: actions/cache@v4
         with:
           path: ~/.cache/hnsw-lite-bench
           key: ann-benchmarks-${{ env.DATASETS }}
+          restore-keys: ann-benchmarks-
 
       - name: Download the datasets
         # Before the comparison, with curl: some hosts refuse Python's default client
@@ -80,13 +89,31 @@ jobs:
         env:
           MIRROR: ${{ vars.BENCHMARK_DATASET_URL }}
 
-      - name: Run the comparison
+      - name: Compare the libraries
+        id: compare
+        continue-on-error: true  # publish what was measured; the last step fails the job
         env:
           HNSW_BENCH_DATASET_URL: ${{ vars.BENCHMARK_DATASET_URL }}
         run: |
+          failed=0
           for dataset in $DATASETS; do
-            python bench/python/compare.py --dataset "$dataset" --queries "$QUERIES" --out real-results
+            case $dataset in
+              fashion-mnist-*) libraries="hnsw-lite hnswlib faiss-hnsw lancedb chroma"; queries=1000 ;;  # the databases answer some hundred queries a second
+              *-angular)       libraries="hnsw-lite hnsw-lite-mmap hnsw-lite-lean hnswlib faiss-hnsw usearch voyager faiss-ivfpq"; queries=$QUERIES ;;
+              *)               libraries="hnsw-lite hnsw-lite-mmap hnswlib faiss-hnsw usearch voyager faiss-ivfpq"; queries=$QUERIES ;;
+            esac
+            # shellcheck disable=SC2086  # a list of names
+            python bench/python/compare.py --dataset "$dataset" --queries "$queries" --libraries $libraries --require-all --out real-results || failed=1
           done
+          exit $failed
+
+      - name: Measure searches from several threads, alone and while others write
+        id: load
+        if: ${{ !cancelled() && (github.event_name == 'schedule' || inputs.load) && steps.compare.conclusion == 'success' }}
+        continue-on-error: true
+        env:
+          HNSW_BENCH_DATASET_URL: ${{ vars.BENCHMARK_DATASET_URL }}
+        run: python bench/python/concurrent_load.py --out real-results
 
       - name: Check out the benchmarks branch
         run: |
@@ -123,3 +150,9 @@ jobs:
           name: real-dataset-results
           path: real-results/
           if-no-files-found: ignore
+
+      - name: Fail if any part failed
+        if: steps.compare.outcome == 'failure' || steps.load.outcome == 'failure'
+        run: |
+          echo "::error::Part of the benchmark failed (see the steps above); what was measured is published"
+          exit 1

@@ -153,7 +153,7 @@ def page(runs: list[dict], charts: list[str], real_datasets: bool = False) -> st
     lines = ["# hnsw-lite benchmarks", "",
              "Published by the nightly workflow (`.github/workflows/benchmark.yml`) from `bench/python/stress.py`. "
              "Every run is kept in `runs/`; this page shows the newest and the trends.", "",
-             *(["Comparisons on real datasets (SIFT1M, GloVe) against hnswlib, FAISS and USearch: "
+             *(["Comparisons with other libraries on real datasets, every week: "
                 "[real-datasets](real-datasets/README.md).", ""] if real_datasets else []),
              f"## Latest: {r['published_at'][:16].replace('T', ' ')} UTC, commit "
              + (f"[`{r['commit'][:7]}`]({r['commit_url']})" if r.get("commit_url") else f"`{r['commit'][:7]}`"), "",
